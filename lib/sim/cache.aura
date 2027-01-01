@@ -1,0 +1,428 @@
+;; lib/sim/cache.aura — Configurable set-associative cache over aura bus
+;;
+;; Features:
+;;   - Configurable size, associativity, line size, hit latency, write-back / write-through
+;;   - MSHR with miss coalescing for concurrent requests to the same cache line
+;;   - Pluggable replacement policy strategy slot: LRU, SRRIP (2-bit RRIP)
+;;   - Pluggable prefetcher strategy slot: none, next-line, stride
+;;   - Typed aura bus up-port (slave) and down-port (master)
+;;   - Deterministic hit-rate, MPKI, MSHR-coalesce, eviction, writeback & average-latency stats
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(export sim:cache-module-info
+        cache:make-lru cache:make-srrip
+        cache:make-no-prefetch cache:make-next-line-prefetcher cache:make-stride-prefetcher
+        cache:make-config cache:make cache:cache?
+        cache:name cache:up-port cache:down-port
+        cache:set-replacement! cache:set-prefetcher!
+        cache:probe cache:invalidate-line! cache:flush!
+        cache:stats cache:hit-rate cache:mpki cache:avg-latency)
+
+(define (sim:cache-module-info)
+  (list "cache" "set-associative cache with MSHR coalescing, LRU/SRRIP and next-line/stride prefetchers"))
+
+;; ── Replacement policy strategy slots ──
+;; Strategy vector: #(repl-strat name on-hit on-insert choose-victim)
+;; Each way metadata vector stores: #(valid? dirty? tag meta-val)
+
+(define (cache:make-lru)
+  (let ((clock (vector 0)))
+    (vector 'repl-strat 'lru
+            ;; on-hit(set-ways, way-idx)
+            (lambda (ways idx)
+              (let ((t (+ (vector-ref clock 0) 1)))
+                (vector-set! clock 0 t)
+                (vector-set! (vector-ref ways idx) 3 t)))
+            ;; on-insert(set-ways, way-idx)
+            (lambda (ways idx)
+              (let ((t (+ (vector-ref clock 0) 1)))
+                (vector-set! clock 0 t)
+                (vector-set! (vector-ref ways idx) 3 t)))
+            ;; choose-victim(set-ways) -> way-idx
+            (lambda (ways)
+              (let ((n (vector-length ways)))
+                (let loop ((i 0) (best-i 0) (best-t 999999999999))
+                  (if (>= i n)
+                      best-i
+                      (let ((w (vector-ref ways i)))
+                        (if (not (vector-ref w 0))
+                            i
+                            (let ((t (vector-ref w 3)))
+                              (if (< t best-t)
+                                  (loop (+ i 1) i t)
+                                  (loop (+ i 1) best-i best-t))))))))))))
+
+;; 2-bit SRRIP (Static Re-Reference Interval Prediction, max RRPV = 3)
+(define (cache:make-srrip)
+  (vector 'repl-strat 'srrip
+          ;; on-hit: set RRPV = 0 (near-immediate re-reference)
+          (lambda (ways idx)
+            (vector-set! (vector-ref ways idx) 3 0))
+          ;; on-insert: insert with long re-reference interval RRPV = 2 (scan-resistant!)
+          (lambda (ways idx)
+            (vector-set! (vector-ref ways idx) 3 2))
+          ;; choose-victim: invalid way first, else first way with RRPV == 3 (aging all ways if needed)
+          (lambda (ways)
+            (let ((n (vector-length ways)))
+              (let find-inv ((i 0))
+                (if (< i n)
+                    (if (not (vector-ref (vector-ref ways i) 0)) i (find-inv (+ i 1)))
+                    (let find-3 ()
+                      (let scan ((j 0))
+                        (if (< j n)
+                            (if (>= (vector-ref (vector-ref ways j) 3) 3)
+                                j
+                                (scan (+ j 1)))
+                            (begin
+                              (let age ((k 0))
+                                (if (< k n)
+                                    (let ((w (vector-ref ways k)))
+                                      (if (< (vector-ref w 3) 3)
+                                          (vector-set! w 3 (+ (vector-ref w 3) 1))
+                                          #f)
+                                      (age (+ k 1)))
+                                    #f))
+                              (find-3)))))))))))
+
+;; ── Prefetcher strategy slots ──
+;; Strategy vector: #(pf-strat name on-access)
+;; on-access(addr line-size hit?) -> list of prefetch line addresses
+
+(define (cache:make-no-prefetch)
+  (vector 'pf-strat 'none (lambda (addr line-size hit?) '())))
+
+(define (cache:make-next-line-prefetcher degree)
+  (let ((deg (if (> degree 0) degree 1)))
+    (vector 'pf-strat 'next-line
+            (lambda (addr line-size hit?)
+              (let ((base (* (quotient addr line-size) line-size)))
+                (let loop ((k 1) (acc '()))
+                  (if (> k deg)
+                      (reverse acc)
+                      (loop (+ k 1) (cons (+ base (* k line-size)) acc)))))))))
+
+(define (cache:make-stride-prefetcher entries degree)
+  (let* ((deg (if (> degree 0) degree 1))
+         (state (vector -1 0 0))) ;; #(last-line last-stride confidence)
+    (vector 'pf-strat 'stride
+            (lambda (addr line-size hit?)
+              (let* ((line (* (quotient addr line-size) line-size))
+                     (prev (vector-ref state 0))
+                     (pstr (vector-ref state 1))
+                     (conf (vector-ref state 2)))
+                (if (< prev 0)
+                    (begin (vector-set! state 0 line) '())
+                    (let ((s (- line prev)))
+                      (vector-set! state 0 line)
+                      (if (and (not (= s 0)) (= s pstr))
+                          (let ((nc (+ conf 1)))
+                            (vector-set! state 2 nc)
+                            (if (>= nc 1)
+                                (let loop ((k 1) (acc '()))
+                                  (if (> k deg)
+                                      (reverse acc)
+                                      (let ((tgt (+ line (* k s))))
+                                        (loop (+ k 1) (if (>= tgt 0) (cons tgt acc) acc)))))
+                                '()))
+                          (begin
+                            (vector-set! state 1 s)
+                            (vector-set! state 2 0)
+                            '())))))))))
+
+;; ── Cache config: #(cache-cfg name size-bytes assoc line-size hit-lat write-policy mshr-cap repl pf) ──
+(define (cache:make-config name size-bytes assoc line-size hit-lat write-policy mshr-cap repl pf)
+  (vector 'cache-cfg name size-bytes assoc line-size hit-lat write-policy mshr-cap
+          (if repl repl (cache:make-lru))
+          (if pf pf (cache:make-no-prefetch))))
+
+;; ── Cache object (16-slot vector) ──
+;; 0: 'sim-cache  1: cfg  2: num-sets  3: line-size  4: sets (vector of vector of ways)
+;; 5: mshr (hash: line-addr -> #(line-addr waiters-list is-write? is-prefetch?))
+;; 6: mshr-cap  7: up-port (slave)  8: down-port (master)
+;; 9: repl-strat  10: pf-strat
+;; 11: stats-vec #(0:accesses 1:hits 2:misses 3:mshr-coalesces 4:evictions 5:writebacks 6:prefetches 7:total-lat 8:completed)
+;; 12: on-evict-cb (#f or (lambda (line-addr dirty?) ...))
+(define (cache-make-sets num-sets assoc)
+  (let ((sets (make-vector num-sets #f)))
+    (let sloop ((s 0))
+      (if (< s num-sets)
+          (let ((ways (make-vector assoc #f)))
+            (let wloop ((w 0))
+              (if (< w assoc)
+                  (begin (vector-set! ways w (vector #f #f -1 0)) (wloop (+ w 1)))
+                  #f))
+            (vector-set! sets s ways)
+            (sloop (+ s 1)))
+          sets))))
+
+(define (cache-line-addr c addr)
+  (let ((ls (vector-ref c 3)))
+    (* (quotient addr ls) ls)))
+
+(define (cache-set-index c line-addr)
+  (remainder (quotient line-addr (vector-ref c 3)) (vector-ref c 2)))
+
+(define (cache-tag c line-addr)
+  (quotient (quotient line-addr (vector-ref c 3)) (vector-ref c 2)))
+
+(define (cache-find-way ways tag)
+  (let ((n (vector-length ways)))
+    (let loop ((i 0))
+      (if (>= i n)
+          -1
+          (let ((w (vector-ref ways i)))
+            (if (and (vector-ref w 0) (= (vector-ref w 2) tag))
+                i
+                (loop (+ i 1))))))))
+
+(define (cache:probe c addr)
+  (let* ((la (cache-line-addr c addr))
+         (ways (vector-ref (vector-ref c 4) (cache-set-index c la))))
+    (>= (cache-find-way ways (cache-tag c la)) 0)))
+
+(define (cache:invalidate-line! c addr)
+  (let* ((la (cache-line-addr c addr))
+         (ways (vector-ref (vector-ref c 4) (cache-set-index c la)))
+         (wi (cache-find-way ways (cache-tag c la))))
+    (if (>= wi 0)
+        (let* ((w (vector-ref ways wi))
+               (dirty? (vector-ref w 1)))
+          (vector-set! w 0 #f)
+          (vector-set! w 1 #f)
+          (vector-set! w 2 -1)
+          dirty?)
+        #f)))
+
+(define (cache:flush! c)
+  (let* ((sets (vector-ref c 4))
+         (ns (vector-length sets)))
+    (let sloop ((s 0))
+      (if (< s ns)
+          (let* ((ways (vector-ref sets s))
+                 (nw (vector-length ways)))
+            (let wloop ((w 0))
+              (if (< w nw)
+                  (let ((way (vector-ref ways w)))
+                    (vector-set! way 0 #f)
+                    (vector-set! way 1 #f)
+                    (vector-set! way 2 -1)
+                    (wloop (+ w 1)))
+                  #f))
+            (sloop (+ s 1)))
+          #t))))
+
+(define (cache-st-inc! c idx)
+  (let ((sv (vector-ref c 11)))
+    (vector-set! sv idx (+ (vector-ref sv idx) 1))))
+
+(define (cache-st-add! c idx delta)
+  (let ((sv (vector-ref c 11)))
+    (vector-set! sv idx (+ (vector-ref sv idx) delta))))
+
+;; Insert line into cache set, triggering eviction & writeback if needed
+(define (cache-install-line! c line-addr dirty?)
+  (let* ((sidx (cache-set-index c line-addr))
+         (tag (cache-tag c line-addr))
+         (ways (vector-ref (vector-ref c 4) sidx))
+         (existing (cache-find-way ways tag))
+         (repl (vector-ref c 9)))
+    (if (>= existing 0)
+        (begin
+          (if dirty? (vector-set! (vector-ref ways existing) 1 #t) #f)
+          ((vector-ref repl 2) ways existing)
+          #f)
+        (let* ((vic-idx ((vector-ref repl 4) ways))
+               (vic (vector-ref ways vic-idx))
+               (was-valid? (vector-ref vic 0))
+               (was-dirty? (vector-ref vic 1))
+               (old-tag (vector-ref vic 2))
+               (old-la (if was-valid? (* (+ (* old-tag (vector-ref c 2)) sidx) (vector-ref c 3)) -1)))
+          (if was-valid?
+              (begin
+                (cache-st-inc! c 4)
+                (if was-dirty?
+                    (begin
+                      (cache-st-inc! c 5)
+                      (let ((dp (vector-ref c 8)))
+                        (if (port:link dp)
+                            (bus:send! dp (bus:make-txn 'req old-la (vector-ref c 3)
+                                                        (vector-ref (vector-ref c 1) 1) 'lower 0 #f 'writeback))
+                            #f)))
+                    #f)
+                (let ((cb (vector-ref c 12)))
+                  (if cb (cb old-la was-dirty?) #f)))
+              #f)
+          (vector-set! vic 0 #t)
+          (vector-set! vic 1 dirty?)
+          (vector-set! vic 2 tag)
+          ((vector-ref repl 3) ways vic-idx)
+          old-la))))
+
+(define (cache-issue-prefetch! c pf-addr)
+  (let ((la (cache-line-addr c pf-addr))
+        (mshr (vector-ref c 5))
+        (dp (vector-ref c 8)))
+    (if (and (not (cache:probe c la))
+             (not (hash-has-key? mshr la))
+             (< (length (hash-keys mshr)) (vector-ref c 6))
+             (port:link dp))
+        (begin
+          (cache-st-inc! c 6)
+          (hash-set! mshr la (vector la '() #f #t))
+          (bus:send! dp (bus:make-txn 'req la (vector-ref c 3)
+                                      (vector-ref (vector-ref c 1) 1) 'lower 1 #f 'prefetch)))
+        #f)))
+
+(define (cache:make cfg)
+  (let* ((name (vector-ref cfg 1))
+         (sz (vector-ref cfg 2))
+         (assoc (vector-ref cfg 3))
+         (ls (vector-ref cfg 4))
+         (hit-lat (vector-ref cfg 5))
+         (wpol (vector-ref cfg 6))
+         (mshr-cap (vector-ref cfg 7))
+         (num-sets (let ((ns (quotient sz (* assoc ls)))) (if (> ns 0) ns 1)))
+         (c (make-vector 13 #f)))
+    (vector-set! c 0 'sim-cache)
+    (vector-set! c 1 cfg)
+    (vector-set! c 2 num-sets)
+    (vector-set! c 3 ls)
+    (vector-set! c 4 (cache-make-sets num-sets assoc))
+    (vector-set! c 5 (hash))
+    (vector-set! c 6 (if (> mshr-cap 0) mshr-cap 8))
+    (vector-set! c 9 (vector-ref cfg 8))
+    (vector-set! c 10 (vector-ref cfg 9))
+    (vector-set! c 11 (vector 0 0 0 0 0 0 0 0 0))
+    (vector-set! c 12 #f)
+    ;; Delayed hit response handler
+    (let ((hit-h (sim:register-handler!
+                   (lambda (tick payload)
+                     ;; payload = (cons req-txn arrival-tick)
+                     (let* ((req (car payload))
+                            (t0 (cdr payload)))
+                       (cache-st-add! c 7 (- tick t0))
+                       (cache-st-inc! c 8)
+                       (bus:respond! (vector-ref c 7) req #t (txn:meta req)))))))
+      ;; Up-port (slave): receives requests from CPU or upper-level cache
+      (let ((up-port (bus:make-port (string-append name ".up") 'slave 'req 64 64 1
+                       (lambda (tick txn)
+                         (let* ((meta (txn:meta txn))
+                                (addr (txn:addr txn))
+                                (la (cache-line-addr c addr))
+                                (is-wb? (eq? meta 'writeback))
+                                (is-pf? (eq? meta 'prefetch))
+                                (is-write? (or (eq? meta 'store) is-wb?)))
+                           (if is-wb?
+                               (cache-install-line! c la #t)
+                               (let* ((sidx (cache-set-index c la))
+                                      (tag (cache-tag c la))
+                                      (ways (vector-ref (vector-ref c 4) sidx))
+                                      (wi (cache-find-way ways tag)))
+                                 (if (not is-pf?) (cache-st-inc! c 0) #f)
+                                 (if (>= wi 0)
+                                     ;; Cache HIT!
+                                     (begin
+                                       (if (not is-pf?) (cache-st-inc! c 1) #f)
+                                       (if is-write?
+                                           (if (eq? wpol 'write-back)
+                                               (vector-set! (vector-ref ways wi) 1 #t)
+                                               ;; write-through forwards write downstream
+                                               (let ((dp (vector-ref c 8)))
+                                                 (if (port:link dp)
+                                                     (bus:send! dp (bus:make-txn 'req addr (txn:size txn) name 'lower 0 #f 'writeback))
+                                                     #f)))
+                                           #f)
+                                       ((vector-ref (vector-ref c 9) 2) ways wi)
+                                       (if (> hit-lat 0)
+                                           (sim:schedule hit-lat hit-h (cons txn tick))
+                                           (begin
+                                             (cache-st-inc! c 8)
+                                             (bus:respond! (vector-ref c 7) txn #t meta)))
+                                       ;; Trigger prefetcher on demand hit if configured
+                                       (if (not is-pf?)
+                                           (let ((pfs ((vector-ref (vector-ref c 10) 2) addr ls #t)))
+                                             (for-each (lambda (pa) (cache-issue-prefetch! c pa)) pfs))
+                                           #f))
+                                     ;; Cache MISS! Check MSHR for coalescing
+                                     (let ((mshr (vector-ref c 5)))
+                                       (if (not is-pf?) (cache-st-inc! c 2) #f)
+                                       (if (hash-has-key? mshr la)
+                                           ;; Coalesce into existing MSHR entry!
+                                           (let ((me (hash-ref mshr la)))
+                                             (cache-st-inc! c 3)
+                                             (vector-set! me 1 (cons (cons txn tick) (vector-ref me 1)))
+                                             (if is-write? (vector-set! me 2 #t) #f))
+                                           ;; Allocate new MSHR entry & send downstream bus request
+                                           (begin
+                                             (hash-set! mshr la (vector la (list (cons txn tick)) is-write? is-pf?))
+                                             (let ((dp (vector-ref c 8)))
+                                               (if (port:link dp)
+                                                   (bus:send! dp (bus:make-txn 'req la ls name 'lower 0 #f (if is-pf? 'prefetch 'fill)))
+                                                   ;; No lower port attached: immediate fill after hit-lat
+                                                   (sim:schedule (if (> hit-lat 0) hit-lat 1) hit-h (cons txn tick))))))
+                                       ;; Trigger prefetcher on demand miss
+                                       (if (not is-pf?)
+                                           (let ((pfs ((vector-ref (vector-ref c 10) 2) addr ls #f)))
+                                             (for-each (lambda (pa) (cache-issue-prefetch! c pa)) pfs))
+                                           #f)))))))))
+            ;; Down-port (master): receives fill responses from lower-level cache or DRAM
+            (down-port (bus:make-port (string-append name ".down") 'master 'req 64 64 1
+                         (lambda (tick txn)
+                           (let* ((la (cache-line-addr c (txn:addr txn)))
+                                  (mshr (vector-ref c 5)))
+                             (if (hash-has-key? mshr la)
+                                 (let* ((me (hash-ref mshr la))
+                                        (waiters (reverse (vector-ref me 1)))
+                                        (dirty? (and (vector-ref me 2) (eq? wpol 'write-back))))
+                                   (hash-remove! mshr la)
+                                   (cache-install-line! c la dirty?)
+                                   (for-each (lambda (w)
+                                               (let ((req (car w)) (t0 (cdr w)))
+                                                 (cache-st-add! c 7 (- tick t0))
+                                                 (cache-st-inc! c 8)
+                                                 (bus:respond! (vector-ref c 7) req #t (txn:meta req))))
+                                             waiters))
+                                 #f))))))
+        (vector-set! c 7 up-port)
+        (vector-set! c 8 down-port)))
+    c))
+
+(define (cache:cache? x) (and (vector? x) (= (vector-length x) 13) (eq? (vector-ref x 0) 'sim-cache)))
+(define (cache:name c) (vector-ref (vector-ref c 1) 1))
+(define (cache:up-port c) (vector-ref c 7))
+(define (cache:down-port c) (vector-ref c 8))
+(define (cache:set-replacement! c strat) (vector-set! c 9 strat) c)
+(define (cache:set-prefetcher! c strat) (vector-set! c 10 strat) c)
+
+(define (cache:hit-rate c)
+  (let* ((sv (vector-ref c 11))
+         (acc (vector-ref sv 0)))
+    (if (> acc 0) (/ (* (vector-ref sv 1) 1.0) acc) 0.0)))
+
+(define (cache:mpki c insts)
+  (let ((sv (vector-ref c 11)))
+    (if (> insts 0) (/ (* (vector-ref sv 2) 1000.0) insts) 0.0)))
+
+(define (cache:avg-latency c)
+  (let* ((sv (vector-ref c 11))
+         (comp (vector-ref sv 8)))
+    (if (> comp 0) (/ (* (vector-ref sv 7) 1.0) comp) 0.0)))
+
+(define (cache:stats c)
+  (let ((sv (vector-ref c 11)))
+    (list (cons 'name (cache:name c))
+          (cons 'repl (vector-ref (vector-ref c 9) 1))
+          (cons 'prefetcher (vector-ref (vector-ref c 10) 1))
+          (cons 'accesses (vector-ref sv 0))
+          (cons 'hits (vector-ref sv 1))
+          (cons 'misses (vector-ref sv 2))
+          (cons 'hit-rate (cache:hit-rate c))
+          (cons 'mshr-coalesces (vector-ref sv 3))
+          (cons 'evictions (vector-ref sv 4))
+          (cons 'writebacks (vector-ref sv 5))
+          (cons 'prefetches (vector-ref sv 6))
+          (cons 'avg-latency (cache:avg-latency c)))))

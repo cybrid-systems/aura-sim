@@ -1,0 +1,131 @@
+;; tests/test_cache.aura — M2 Cache model tests (MSHR, LRU/SRRIP, next-line/stride prefetchers)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/cache" all:)
+
+;; Helper: run sequential address stream through cache connected to backing memory slave
+(define (run-trace addrs cfg mem-lat . opt-gap)
+  (let ((gap (if (null? opt-gap) 0 (car opt-gap))))
+  (sim:reset! 77)
+  (bus:reset-ids!)
+  (let* ((c (cache:make cfg))
+         (done (vector 0))
+         (lat-sum (vector 0))
+         (idx (vector 0))
+         (n (length addrs))
+         (vec (list->vector addrs))
+         (cpu-port (bus:make-port "cpu.req" 'master 'req 64 64 1 #f))
+         (mem-port (bus:make-port "dram.up" 'slave 'req 64 64 1 #f))
+         (mem-reqs (vector 0)))
+    (port:set-handler! mem-port
+      (lambda (tick txn)
+        (vector-set! mem-reqs 0 (+ (vector-ref mem-reqs 0) 1))
+        (bus:respond! mem-port txn #t (txn:meta txn))))
+    ;; Pointer-chase style: issue next request only after previous completes!
+    (port:set-handler! cpu-port
+      (lambda (tick txn)
+        (vector-set! done 0 (+ (vector-ref done 0) 1))
+        (vector-set! lat-sum 0 (+ (vector-ref lat-sum 0) (- tick (txn:meta txn))))
+        (let ((i (vector-ref idx 0)))
+          (if (< i n)
+              (begin
+                (vector-set! idx 0 (+ i 1))
+                (if (> gap 0)
+                    (sim:schedule gap
+                      (sim:register-handler!
+                        (lambda (t2 p2)
+                          (bus:send! cpu-port (bus:make-txn 'req (vector-ref vec i) 8 'cpu 'l1 0 #f t2))))
+                      #f)
+                    (bus:send! cpu-port (bus:make-txn 'req (vector-ref vec i) 8 'cpu 'l1 0 #f tick))))
+              (sim:stop 'trace-done)))))
+    (bus:connect cpu-port (cache:up-port c) 1 64)
+    (bus:connect (cache:down-port c) mem-port mem-lat 64)
+    ;; Kick off first request at tick 1
+    (let ((kick (sim:register-handler!
+                  (lambda (tick p)
+                    (vector-set! idx 0 1)
+                    (bus:send! cpu-port (bus:make-txn 'req (vector-ref vec 0) 8 'cpu 'l1 0 #f tick))))))
+      (sim:schedule 1 kick #f)
+      (sim:run 500000)
+      (list c (/ (* (vector-ref lat-sum 0) 1.0) (vector-ref done 0)) (vector-ref mem-reqs 0))))))
+
+;; Helper: generate repeated cyclic pointer-chase addresses of k lines
+(define (make-chase-addrs num-lines rounds)
+  (let loop ((r 0) (acc '()))
+    (if (>= r rounds)
+        (reverse acc)
+        (let inner ((i 0) (a acc))
+          (if (>= i num-lines)
+              (loop (+ r 1) a)
+              (inner (+ i 1) (cons (* i 64) a)))))))
+
+(test:begin "cache")
+
+(test:case "pointer-chase latency matches configured hit-lat vs miss-lat"
+  (lambda ()
+    ;; 1KB cache = 16 lines of 64B, 4-way, hit-lat=2, mem-lat=30
+    (let* ((cfg-fit (cache:make-config "L1D" 1024 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch)))
+           (cfg-thr (cache:make-config "L1D" 1024 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch)))
+           ;; 8 lines fits in 16-line cache -> mostly hits (roundtrip ~ 1+2+1 = 4 ticks)
+           (r-fit (run-trace (make-chase-addrs 8 10) cfg-fit 30))
+           ;; 32 lines thrashes 16-line LRU cache -> 100% misses (roundtrip ~ 1+30+30+1 = 62 ticks)
+           (r-thr (run-trace (make-chase-addrs 32 4) cfg-thr 30)))
+      (test:assert-true (> (cache:hit-rate (car r-fit)) 0.85) "fitting working set has >85% hit rate")
+      (test:assert-true (< (cadr r-fit) 15.0) "fitting chase latency near hit latency")
+      (test:assert-true (< (cache:hit-rate (car r-thr)) 0.05) "thrashing working set misses")
+      (test:assert-true (> (cadr r-thr) 55.0) "thrashing chase latency reflects mem-lat"))))
+
+(test:case "next-line and stride prefetchers boost sequential stream hit rate"
+  (lambda ()
+    ;; Sequential stream: 64 distinct cache lines, spaced by 64B (with gap between accesses so prefetch lands)
+    (let ((stream (let loop ((i 0) (acc '()))
+                    (if (>= i 40) (reverse acc) (loop (+ i 1) (cons (* i 64) acc))))))
+      (let* ((r-none (run-trace stream (cache:make-config "L1" 8192 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch)) 8 20))
+             (r-nl   (run-trace stream (cache:make-config "L1" 8192 4 64 2 'write-back 8 (cache:make-lru) (cache:make-next-line-prefetcher 2)) 8 20))
+             (r-str  (run-trace stream (cache:make-config "L1" 8192 4 64 2 'write-back 8 (cache:make-lru) (cache:make-stride-prefetcher 16 2)) 8 20)))
+        (test:assert-true (< (cache:hit-rate (car r-none)) 0.05) "no-prefetch misses cold stream")
+        (test:assert-true (> (cache:hit-rate (car r-nl)) 0.5) "next-line prefetcher boosts hit rate")
+        (test:assert-true (> (cache:hit-rate (car r-str)) 0.5) "stride prefetcher boosts hit rate")))))
+
+(test:case "SRRIP resists scan thrashing better than LRU on hot+scan workload"
+  (lambda ()
+    ;; 4-way 1-set cache (256B = 4 lines of 64B):
+    ;; Touch hot lines 0, 1 twice (so SRRIP sets RRPV=0), then scan 4 cold lines 4,5,6,7, then re-access 0, 1!
+    (let ((trace (list 0 64 0 64 256 320 384 448 0 64)))
+      (let* ((r-lru   (run-trace trace (cache:make-config "L1" 256 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch)) 20))
+             (r-srrip (run-trace trace (cache:make-config "L1" 256 4 64 2 'write-back 8 (cache:make-srrip) (cache:make-no-prefetch)) 20)))
+        (test:assert-true (> (cache:hit-rate (car r-srrip)) (cache:hit-rate (car r-lru)))
+                          "SRRIP preserves hot lines across scan better than LRU")))))
+
+(test:case "MSHR coalesces concurrent misses to the same cache line into 1 downstream bus request"
+  (lambda ()
+    (sim:reset! 99)
+    (bus:reset-ids!)
+    (let* ((cfg (cache:make-config "L1D" 4096 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch)))
+           (c (cache:make cfg))
+           (resps (vector 0))
+           (down-reqs (vector 0))
+           (cpu-port (bus:make-port "cpu.m" 'master 'req 64 64 1
+                       (lambda (tick txn) (vector-set! resps 0 (+ (vector-ref resps 0) 1)))))
+           (mem-port (bus:make-port "mem.s" 'slave 'req 64 64 1 #f)))
+      (port:set-handler! mem-port
+        (lambda (tick txn)
+          (vector-set! down-reqs 0 (+ (vector-ref down-reqs 0) 1))
+          (bus:respond! mem-port txn #t (txn:meta txn))))
+      (bus:connect cpu-port (cache:up-port c) 1 64)
+      (bus:connect (cache:down-port c) mem-port 20 64)
+      ;; Send 4 concurrent requests to offsets 0, 8, 16, 24 of the SAME 64B cache line!
+      (let ((kick (sim:register-handler!
+                    (lambda (tick p)
+                      (bus:send! cpu-port (bus:make-txn 'req 0 8 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 8 8 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 16 8 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 24 8 'cpu 'l1 0 #f 'load))))))
+        (sim:schedule 1 kick #f)
+        (sim:run 500)
+        (test:assert-eq (vector-ref resps 0) 4 "all 4 coalesced requests answered")
+        (test:assert-eq (vector-ref down-reqs 0) 1 "only 1 downstream bus request issued")
+        (test:assert-eq (cdr (assoc 'mshr-coalesces (cache:stats c))) 3 "3 MSHR coalesces recorded")))))
+
+(test:finish)
