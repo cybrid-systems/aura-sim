@@ -1,0 +1,40 @@
+;; tests/test_dse_pareto.aura — Verify #48 multi-objective evaluation (IPC, MPKI, latency, energy, area) & Pareto frontier
+(require "lib/sim/test" all:)
+(require "lib/sim/dse_pareto" all:)
+
+(test:begin "test_dse_pareto")
+
+(test:case "multi-objective-pareto-frontier-5-objectives"
+  (lambda ()
+    (let* ((cfg (dse-mo:make-config
+                  '((ipc . max) (mpki . min) (latency-cycles . min) (energy-nj . min) (area-mm2 . min))
+                  'DDR5))
+           ;; 5 predictor/cache design points across area-vs-performance trade-off + 1 strictly dominated design
+           (c-tiny   (dse-mo:evaluate-objectives cfg "tiny-static"
+                       '((insts . 10000) (cycles . 14000) (misses . 400) (dram-reads . 400)
+                         (sram-bits . 512) (cam-entries . 16) (logic-kgates . 2))))
+           (c-bimod  (dse-mo:evaluate-objectives cfg "bimodal-2kb"
+                       '((insts . 10000) (cycles . 10500) (misses . 180) (dram-reads . 180)
+                         (sram-bits . 16384) (cam-entries . 64) (logic-kgates . 8))))
+           (c-gshare (dse-mo:evaluate-objectives cfg "gshare-8kb"
+                       '((insts . 10000) (cycles . 8500) (misses . 75) (dram-reads . 75)
+                         (sram-bits . 65536) (cam-entries . 128) (logic-kgates . 16))))
+           (c-tage   (dse-mo:evaluate-objectives cfg "tage-64kb"
+                       '((insts . 10000) (cycles . 7600) (misses . 30) (dram-reads . 30)
+                         (sram-bits . 524288) (cam-entries . 256) (logic-kgates . 45))))
+           ;; Strictly dominated by gshare-8kb on EVERY single objective (lower IPC, higher MPKI, higher latency, higher energy, larger area!)
+           (c-bad    (dse-mo:evaluate-objectives cfg "bloated-bad"
+                       '((insts . 10000) (cycles . 9500) (misses . 120) (dram-reads . 120)
+                         (sram-bits . 131072) (cam-entries . 256) (logic-kgates . 30))))
+           (all-c    (list c-tiny c-bimod c-gshare c-tage c-bad))
+           (front    (dse-mo:pareto-frontier cfg all-c))
+           (f-names  (map (lambda (x) (cdr (assoc 'name x))) front)))
+      (test:assert-true (dse-mo:dominates? cfg c-gshare c-bad) "gshare-8kb strictly dominates bloated-bad")
+      (test:assert-eq 4 (length front) "Exactly 4 Pareto-optimal designs (bloated-bad pruned)")
+      (test:assert-true (not (member "bloated-bad" f-names)) "Dominated design excluded from Pareto frontier")
+      (test:assert-true (< (cdr (assoc 'area-mm2 c-tiny)) (cdr (assoc 'area-mm2 c-tage))) "Tiny area < TAGE area")
+      (test:assert-true (> (cdr (assoc 'ipc c-tage)) (cdr (assoc 'ipc c-tiny))) "TAGE IPC > Tiny IPC")
+      (display (list 'BENCH_DSE_PARETO 'frontier-size (length front) 'frontier (dse-mo:format-frontier front)))
+      (newline))))
+
+(test:finish)

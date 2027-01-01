@@ -1,0 +1,121 @@
+;; lib/sim/dse_pareto.aura — Multi-Objective DSE Evaluation (IPC, MPKI, Latency, Energy, Area) & Pareto Frontier
+;; Pure Aura, zero third-party dependencies.
+;; Reuses lib/sim/dram_power.aura for DRAM energy and documents a transparent 7nm SRAM+logic area model.
+
+(require "lib/sim/dram_power" all:)
+
+(export sim:dse-pareto-module-info
+        dse-mo:make-config
+        dse-mo:estimate-area-mm2
+        dse-mo:evaluate-objectives
+        dse-mo:dominates?
+        dse-mo:pareto-frontier
+        dse-mo:scalar-score
+        dse-mo:format-frontier)
+
+(define (sim:dse-pareto-module-info)
+  (list "dse_pareto" "configurable multi-objective evaluation (IPC, MPKI, latency, energy, area) and Pareto frontier"))
+
+;; ── Area Estimation Model (7nm FinFET analytical proxy, see docs/dse_area_model.md) ──
+;; sram-bits:    total SRAM storage bits (e.g. predictor tables, cache arrays, prefetch tables)
+;;               7nm 6T SRAM ~ 0.032 um^2/bit = 3.2e-8 mm^2/bit (with ~1.35x peripheral/decoder overhead -> 4.32e-8 mm^2/bit)
+;; cam-entries:  associative/CAM entries (BTB, MSHR, scheduler queue, TLB) ~ 1.2e-4 mm^2/entry
+;; logic-kgates: estimated control/ALU gate count in kilo-gates (7nm ~ 1.0e-4 mm^2/kgate)
+(define (dse-mo:estimate-area-mm2 sram-bits cam-entries logic-kgates)
+  (+ (* sram-bits 0.0000000432)
+     (* cam-entries 0.00012)
+     (* logic-kgates 0.0001)))
+
+;; ── Configurable Multi-Objective Spec ──
+;; objectives: list of (metric-sym . 'max|'min)
+;;   default: '((ipc . max) (mpki . min) (latency-cycles . min) (energy-nj . min) (area-mm2 . min))
+;; dram-std: 'DDR5 | 'LPDDR5 | 'HBM3
+(define (dse-mo:make-config objectives dram-std)
+  (list (cons 'objectives objectives)
+        (cons 'dram-std dram-std)
+        (cons 'power-table (power:standard-table dram-std))))
+
+;; Compute full 5-objective vector from raw microarchitectural counters + area spec
+;; raw alist: (insts . N) (cycles . C) (misses . M) (dram-reads . R) (sram-bits . B) (cam-entries . E) (logic-kgates . G)
+(define (dse-mo:evaluate-objectives cfg name raw)
+  (let* ((pt     (cdr (assoc 'power-table cfg)))
+         (insts  (cdr (assoc 'insts raw)))
+         (cycles (cdr (assoc 'cycles raw)))
+         (misses (cdr (assoc 'misses raw)))
+         (drds   (cdr (assoc 'dram-reads raw)))
+         (sbits  (cdr (assoc 'sram-bits raw)))
+         (cams   (cdr (assoc 'cam-entries raw)))
+         (kgates (cdr (assoc 'logic-kgates raw)))
+         (ipc    (/ (* 1.0 insts) (* 1.0 cycles)))
+         (mpki   (* 1000.0 (/ (* 1.0 misses) (* 1.0 insts))))
+         (lat    (* 1.0 cycles))
+         ;; Energy: DRAM RD + ACT/PRE amortized (1 ACT per 8 RDs) + 64B I/O + core dynamic energy (0.18 nJ/inst)
+         (e-rd   (power:param-get pt 'e-rd-pj))
+         (e-act  (power:param-get pt 'e-act-pj))
+         (e-pre  (power:param-get pt 'e-pre-pj))
+         (e-io   (power:param-get pt 'e-io-pj-per-bit))
+         (dram-pj (+ (* drds (+ e-rd (* 512.0 e-io)))
+                     (* (/ (* 1.0 drds) 8.0) (+ e-act e-pre))))
+         (core-nj (* insts 0.18))
+         (energy-nj (+ core-nj (/ dram-pj 1000.0)))
+         (area-mm2  (dse-mo:estimate-area-mm2 sbits cams kgates)))
+    (list (cons 'name name)
+          (cons 'ipc ipc)
+          (cons 'mpki mpki)
+          (cons 'latency-cycles lat)
+          (cons 'energy-nj energy-nj)
+          (cons 'area-mm2 area-mm2))))
+
+;; Check whether candidate A Pareto-dominates candidate B under cfg's configured objectives
+(define (dse-mo:dominates? cfg a b)
+  (let ((objs (cdr (assoc 'objectives cfg))))
+    (let loop ((os objs) (strictly-better #f))
+      (if (null? os)
+          strictly-better
+          (let* ((k   (caar os))
+                 (dir (cdar os))
+                 (va  (cdr (assoc k a)))
+                 (vb  (cdr (assoc k b))))
+            (if (eq? dir 'max)
+                (if (< va vb)
+                    #f
+                    (loop (cdr os) (or strictly-better (> va vb))))
+                (if (> va vb)
+                    #f
+                    (loop (cdr os) (or strictly-better (< va vb))))))))))
+
+;; Maintain & extract exact non-dominated Pareto frontier
+(define (dse-mo:pareto-frontier cfg candidates)
+  (let loop ((xs candidates) (front '()))
+    (if (null? xs)
+        (reverse front)
+        (let* ((cand (car xs))
+               (dom? (let chk ((ys candidates))
+                       (cond
+                         ((null? ys) #f)
+                         ((dse-mo:dominates? cfg (car ys) cand) #t)
+                         (else (chk (cdr ys)))))))
+          (loop (cdr xs) (if dom? front (cons cand front)))))))
+
+;; Weighted scalarization helper for ranking Pareto points (weights alist: (metric . weight))
+(define (dse-mo:scalar-score cfg cand weights)
+  (let ((objs (cdr (assoc 'objectives cfg))))
+    (let loop ((os objs) (acc 0.0))
+      (if (null? os)
+          acc
+          (let* ((k (caar os))
+                 (dir (cdar os))
+                 (w-pair (assoc k weights))
+                 (w (if w-pair (cdr w-pair) 1.0))
+                 (v (cdr (assoc k cand))))
+            (loop (cdr os) (+ acc (if (eq? dir 'max) (* w v) (* -1.0 w v)))))))))
+
+(define (dse-mo:format-frontier frontier)
+  (map (lambda (c)
+         (list (cdr (assoc 'name c))
+               (cons 'ipc (cdr (assoc 'ipc c)))
+               (cons 'mpki (cdr (assoc 'mpki c)))
+               (cons 'lat (cdr (assoc 'latency-cycles c)))
+               (cons 'e-nj (cdr (assoc 'energy-nj c)))
+               (cons 'area-mm2 (cdr (assoc 'area-mm2 c)))))
+       frontier))
