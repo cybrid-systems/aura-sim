@@ -1,0 +1,31 @@
+;; tests/test_pim_metrics.aura — Verify PIM data-movement, effective BW, energy & CPU comparison reports
+(require "lib/sim/test" all:)
+(require "lib/sim/pim_metrics" all:)
+
+(test:begin "test_pim_metrics")
+
+(test:case "bank-pim-hbm3-vs-pure-cpu-vec-mac"
+  (lambda ()
+    (let* ((cpu (pim-met:run-cpu-vec-mac! 4096 8 'HBM3))
+           (pim (pim-met:run-bank-pim-vec-mac! 4096 8 8 'HBM3))
+           (rep (pim-met:compare-report cpu pim)))
+      (test:assert-true (cdr (assoc 'result-match rep)) "CPU and Bank-PIM dot-product results match")
+      (test:assert-true (> (cdr (assoc 'speedup rep)) 2.0) "Bank-PIM speedup > 2.0x on HBM3")
+      (test:assert-true (> (cdr (assoc 'host-traffic-reduction-pct rep)) 95.0) "Host<->mem traffic reduced > 95%")
+      (test:assert-true (> (cdr (assoc 'energy-savings-pct rep)) 30.0) "Total energy savings > 30% on HBM3")
+      (test:assert-true (> (cdr (assoc 'eff-bw-pim-gbps rep)) (cdr (assoc 'eff-bw-cpu-gbps rep))) "Effective BW higher with PIM")
+      (test:assert-eq 65536 (cdr (assoc 'in-mem-bytes-pim rep)) "64 KB internal memory bytes accounted")
+      (display (list 'BENCH_BANK_PIM_HBM3 rep)) (newline))))
+
+(test:case "channel-pim-ddr5-vs-pure-cpu-vec-mac"
+  (lambda ()
+    (let* ((cpu (pim-met:run-cpu-vec-mac! 4096 8 'DDR5))
+           (pim (pim-met:run-channel-pim-vec-mac! 4096 8 4 'DDR5))
+           (rep (pim-met:compare-report cpu pim)))
+      (test:assert-true (cdr (assoc 'result-match rep)) "CPU and Channel-PIM dot-product results match")
+      (test:assert-true (> (cdr (assoc 'speedup rep)) 1.5) "Channel-PIM speedup > 1.5x on DDR5")
+      (test:assert-true (> (cdr (assoc 'host-traffic-reduction-pct rep)) 95.0) "Host<->mem traffic reduced > 95%")
+      (test:assert-true (> (cdr (assoc 'energy-savings-pct rep)) 50.0) "Total energy savings > 50%")
+      (display (list 'BENCH_CHANNEL_PIM_DDR5 rep)) (newline))))
+
+(test:finish)

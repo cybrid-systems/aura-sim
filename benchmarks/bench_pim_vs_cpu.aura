@@ -1,0 +1,13 @@
+;; benchmarks/bench_pim_vs_cpu.aura — PIM vs Pure-CPU Vector MAC Comparison Report
+(require "lib/sim/pim_metrics" all:)
+
+(define cpu-hbm  (pim-met:run-cpu-vec-mac! 4096 8 'HBM3))
+(define bpim-hbm (pim-met:run-bank-pim-vec-mac! 4096 8 8 'HBM3))
+(define rep-hbm  (pim-met:compare-report cpu-hbm bpim-hbm))
+
+(define cpu-ddr5  (pim-met:run-cpu-vec-mac! 4096 8 'DDR5))
+(define cpim-ddr5 (pim-met:run-channel-pim-vec-mac! 4096 8 4 'DDR5))
+(define rep-ddr5  (pim-met:compare-report cpu-ddr5 cpim-ddr5))
+
+(display (list 'REPORT_BANK_PIM_HBM3 rep-hbm)) (newline)
+(display (list 'REPORT_CHANNEL_PIM_DDR5 rep-ddr5)) (newline)
