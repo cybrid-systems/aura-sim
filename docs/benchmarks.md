@@ -74,3 +74,17 @@ Verification gates kept 100% green after all optimizations:
 | Interp (`aura-6440snap --preset dev`) | **119,053–120,006 inst/s** (15.7x) | **20,181 inst/s** (2.95x) | **26,898 inst/s** (4.16x) | **29,433 inst/s** (4.56x; steady-state ~5.1x) | Active; interpreter ceiling reached |
 | `--jit` | Blocked | Blocked | Blocked | Blocked | Waiting on [aura#6367](https://github.com/cybrid-systems/aura/issues/6367) (plus `#6362`, `#6363`) |
 | AOT | Blocked | Blocked | Blocked | Blocked | Waiting on `aura#6364`, `#6365`, `#6366` |
+
+### Release `-O3` Interpreter Primitive Verification ([cybrid-systems/aura#6368](https://github.com/cybrid-systems/aura/issues/6368))
+Confirmed `aura-6440snap` is a genuine Release build (`CMAKE_BUILD_TYPE=Release`, `-O3 -DNDEBUG`) and compared side-by-side against the official `aura v0.3.17` (`linux-x86_64`) release binary (`N = 200,000` tight loop):
+
+| Primitive | `aura v0.3.17` Release (`--preset dev`) | `aura 6440e12` (`--preset dev`) | `aura 6440e12` (default) |
+|---|---:|---:|---:|
+| `empty-loop` | 250 ns/op | 165 ns/op | 155 ns/op |
+| `vector-ref` | 360 ns/op | 225 ns/op | 230 ns/op |
+| `vector-set!` | 3,760 ns/op | 2,445 ns/op | 2,670 ns/op |
+| `bitwise-and` | 2,215 ns/op | 2,135 ns/op | 2,720 ns/op |
+| `bytes-ref 'u32le` | 2,870 ns/op | 2,695 ns/op | 2,950 ns/op |
+| `closure-call` | 3,030 ns/op | 4,525 ns/op | 3,220 ns/op |
+
+Filed upstream perf issue [cybrid-systems/aura#6368](https://github.com/cybrid-systems/aura/issues/6368).

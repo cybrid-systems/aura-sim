@@ -1,0 +1,52 @@
+;; tests/test_trace_io.aura — M2 Trace Output & ChampSim Format Trace tests
+(require "lib/sim/test" all:)
+(require "lib/sim/cache_hierarchy" all:)
+(require "lib/sim/trace_io" all:)
+
+(test:begin "trace_io")
+
+(test:case "binary 64-byte ChampSim input_instr encode/decode roundtrip (in-memory & file)"
+  (lambda ()
+    (let* ((r1 (traceio:make-champsim-rec 4194304 0 0 (list 1 0) (list 2 3 0 0) (list 0 0) (list 65536 0 0 0)))
+           (r2 (traceio:make-champsim-rec 4194308 1 1 (list 0 0) (list 1 0 0 0) (list 65600 0) (list 0 0 0 0)))
+           (recs (list r1 r2))
+           (bv (traceio:encode-champsim recs))
+           (path "/tmp/test_aura_sim_champsim.trace"))
+      (test:assert-eq (bytes-length bv) 128 "2 ChampSim records = 128 bytes exact")
+      (traceio:write-champsim! path recs)
+      (let ((back (traceio:read-champsim path)))
+        (test:assert-eq (length back) 2 "read back 2 records")
+        (test:assert-eq (traceio:cs-ip (car back)) 4194304 "r1 ip exact")
+        (test:assert-eq (traceio:cs-is-branch (cadr back)) 1 "r2 is_branch exact")
+        (test:assert-eq (traceio:cs-branch-taken (cadr back)) 1 "r2 branch_taken exact")
+        (test:assert-eq (car (traceio:cs-src-mem (car back))) 65536 "r1 src_mem[0] exact")
+        (test:assert-eq (car (traceio:cs-dst-mem (cadr back))) 65600 "r2 dst_mem[0] exact")))))
+
+(test:case "text memory trace export and parse roundtrip"
+  (lambda ()
+    (let* ((evts (list (vector 'load 4096 8 1000) (vector 'store 4160 8 1004) (vector 'load 4096 8 1008)))
+           (txt (traceio:format-mem-trace evts))
+           (back (traceio:parse-mem-trace txt)))
+      (test:assert-eq (length back) 3 "parsed 3 memory events")
+      (test:assert-eq (vector-ref (car back) 0) 'load "event 0 is load")
+      (test:assert-eq (vector-ref (cadr back) 0) 'store "event 1 is store")
+      (test:assert-eq (vector-ref (cadr back) 1) 4160 "event 1 addr 4160"))))
+
+(test:case "replaying the same ChampSim trace twice on cache_hierarchy produces 100% identical stats"
+  (lambda ()
+    (let* ((recs (let loop ((i 0) (acc '()))
+                   (if (>= i 24)
+                       (reverse acc)
+                       (let ((addr (+ 4096 (* (remainder i 6) 64))))
+                         (loop (+ i 1)
+                               (cons (traceio:make-champsim-rec (+ 4194304 (* i 4)) 0 0 '(1 0) '(2 0 0 0) '(0 0) (list addr 0 0 0))
+                                     acc))))))
+           (spec (hier:default-spec))
+           (run1 (traceio:replay-champsim-on-hierarchy! spec recs 808))
+           (run2 (traceio:replay-champsim-on-hierarchy! spec recs 808)))
+      (test:assert-eq (cdr (assoc 'events run1)) 24 "24 memory events replayed")
+      (test:assert-eq run1 run2 "identical deterministic cache hierarchy results across runs")
+      (test:assert-true (> (cdr (assoc 'hit-rate (cdr (assoc 'l1d (cdr (assoc 'hierarchy run1)))))) 0.7)
+                        "6-line repeating ChampSim trace hits in L1D"))))
+
+(test:finish)

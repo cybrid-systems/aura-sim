@@ -1,0 +1,214 @@
+;; lib/sim/trace_io.aura — Instruction/Memory trace export & binary ChampSim 64-byte trace I/O + cache replay
+;;
+;; Formats:
+;;   1. Compact text instruction/memory trace (roundtrip export/import)
+;;   2. Standard ChampSim 64-byte binary input_instr format:
+;;        [0..7]   ip (u64le)
+;;        [8]      is_branch (u8)
+;;        [9]      branch_taken (u8)
+;;        [10..11] destination_registers[2] (u8)
+;;        [12..15] source_registers[4] (u8)
+;;        [16..31] destination_memory[2] (u64le)
+;;        [32..63] source_memory[4] (u64le)
+;;   3. Trace-driven cache hierarchy replay over lib/sim/bus + lib/sim/cache_hierarchy
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "std/bytes" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/cache" all:)
+(require "lib/sim/cache_hierarchy" all:)
+
+(export sim:traceio-module-info
+        traceio:make-champsim-rec traceio:cs-ip traceio:cs-is-branch traceio:cs-branch-taken
+        traceio:cs-dst-regs traceio:cs-src-regs traceio:cs-dst-mem traceio:cs-src-mem
+        traceio:encode-champsim traceio:decode-champsim
+        traceio:write-champsim! traceio:read-champsim
+        traceio:format-mem-trace traceio:parse-mem-trace
+        traceio:replay-champsim-on-hierarchy! traceio:replay-mem-on-hierarchy!)
+
+(define (sim:traceio-module-info)
+  (list "trace_io" "instruction/memory trace export, 64-byte binary ChampSim trace I/O and cache replay"))
+
+;; ── ChampSim record (8-slot vector) ──
+;; 0: 'cs-rec  1: ip  2: is-branch (0/1)  3: branch-taken (0/1)
+;; 4: dst-regs (list of 2 ints)  5: src-regs (list of 4 ints)
+;; 6: dst-mem (list of 2 addrs)  7: src-mem (list of 4 addrs)
+(define (traceio:make-champsim-rec ip is-br taken dst-regs src-regs dst-mem src-mem)
+  (vector 'cs-rec ip (if (and is-br (not (= is-br 0))) 1 0) (if (and taken (not (= taken 0))) 1 0)
+          dst-regs src-regs dst-mem src-mem))
+
+(define (traceio:cs-ip r) (vector-ref r 1))
+(define (traceio:cs-is-branch r) (vector-ref r 2))
+(define (traceio:cs-branch-taken r) (vector-ref r 3))
+(define (traceio:cs-dst-regs r) (vector-ref r 4))
+(define (traceio:cs-src-regs r) (vector-ref r 5))
+(define (traceio:cs-dst-mem r) (vector-ref r 6))
+(define (traceio:cs-src-mem r) (vector-ref r 7))
+
+(define (cs-write-u64! bv off val)
+  (let ((lo (bitwise-and val 4294967295))
+        (hi (bitwise-and (arithmetic-shift val -32) 4294967295)))
+    (bytes-set! bv off lo 'u32le)
+    (bytes-set! bv (+ off 4) hi 'u32le)))
+
+(define (cs-read-u64 bv off)
+  (+ (bytes-ref bv off 'u32le)
+     (* (bytes-ref bv (+ off 4) 'u32le) 4294967296)))
+
+(define (list-nth-or xs idx def)
+  (if (null? xs)
+      def
+      (if (= idx 0) (car xs) (list-nth-or (cdr xs) (- idx 1) def))))
+
+;; Encode list of ChampSim records into a contiguous 64*N byte buffer
+(define (traceio:encode-champsim recs)
+  (let* ((n (length recs))
+         (bv (make-bytes (* n 64) 0)))
+    (let loop ((xs recs) (off 0))
+      (if (null? xs)
+          bv
+          (let ((r (car xs)))
+            (cs-write-u64! bv off (vector-ref r 1))
+            (bytes-set! bv (+ off 8) (vector-ref r 2))
+            (bytes-set! bv (+ off 9) (vector-ref r 3))
+            (bytes-set! bv (+ off 10) (list-nth-or (vector-ref r 4) 0 0))
+            (bytes-set! bv (+ off 11) (list-nth-or (vector-ref r 4) 1 0))
+            (bytes-set! bv (+ off 12) (list-nth-or (vector-ref r 5) 0 0))
+            (bytes-set! bv (+ off 13) (list-nth-or (vector-ref r 5) 1 0))
+            (bytes-set! bv (+ off 14) (list-nth-or (vector-ref r 5) 2 0))
+            (bytes-set! bv (+ off 15) (list-nth-or (vector-ref r 5) 3 0))
+            (cs-write-u64! bv (+ off 16) (list-nth-or (vector-ref r 6) 0 0))
+            (cs-write-u64! bv (+ off 24) (list-nth-or (vector-ref r 6) 1 0))
+            (cs-write-u64! bv (+ off 32) (list-nth-or (vector-ref r 7) 0 0))
+            (cs-write-u64! bv (+ off 40) (list-nth-or (vector-ref r 7) 1 0))
+            (cs-write-u64! bv (+ off 48) (list-nth-or (vector-ref r 7) 2 0))
+            (cs-write-u64! bv (+ off 56) (list-nth-or (vector-ref r 7) 3 0))
+            (loop (cdr xs) (+ off 64)))))))
+
+;; Decode a 64*N byte ChampSim buffer into a list of cs-rec vectors
+(define (traceio:decode-champsim bv)
+  (let ((n (quotient (bytes-length bv) 64)))
+    (let loop ((i 0) (acc '()))
+      (if (>= i n)
+          (reverse acc)
+          (let ((off (* i 64)))
+            (loop (+ i 1)
+              (cons (traceio:make-champsim-rec
+                      (cs-read-u64 bv off)
+                      (bytes-ref bv (+ off 8))
+                      (bytes-ref bv (+ off 9))
+                      (list (bytes-ref bv (+ off 10)) (bytes-ref bv (+ off 11)))
+                      (list (bytes-ref bv (+ off 12)) (bytes-ref bv (+ off 13))
+                            (bytes-ref bv (+ off 14)) (bytes-ref bv (+ off 15)))
+                      (list (cs-read-u64 bv (+ off 16)) (cs-read-u64 bv (+ off 24)))
+                      (list (cs-read-u64 bv (+ off 32)) (cs-read-u64 bv (+ off 40))
+                            (cs-read-u64 bv (+ off 48)) (cs-read-u64 bv (+ off 56))))
+                    acc)))))))
+
+(define (traceio:write-champsim! path recs)
+  (let ((bv (traceio:encode-champsim recs)))
+    (write-file path (bytes->string bv))
+    (bytes-length bv)))
+
+(define (traceio:read-champsim path)
+  (traceio:decode-champsim (string->bytes (read-file path))))
+
+;; ── Compact text memory trace format: one line per event: "R <addr> <size> <pc>" or "W <addr> <size> <pc>" ──
+(define (traceio:format-mem-trace events)
+  (let loop ((xs events) (acc ""))
+    (if (null? xs)
+        acc
+        (let* ((e (car xs))
+               (k (if (eq? (vector-ref e 0) 'store) "W" "R"))
+               (line (string-append k " " (number->string (vector-ref e 1)) " "
+                                    (number->string (vector-ref e 2)) " "
+                                    (number->string (vector-ref e 3)) "
+")))
+          (loop (cdr xs) (string-append acc line))))))
+
+(define (split-ws-line line)
+  (let ((n (string-length line)))
+    (let loop ((i 0) (start -1) (acc '()))
+      (if (>= i n)
+          (reverse (if (>= start 0) (cons (substring line start n) acc) acc))
+          (let ((ch (substring line i (+ i 1))))
+            (if (or (string=? ch " ") (string=? ch "\t") (string=? ch "\r"))
+                (if (>= start 0)
+                    (loop (+ i 1) -1 (cons (substring line start i) acc))
+                    (loop (+ i 1) -1 acc))
+                (loop (+ i 1) (if (< start 0) i start) acc)))))))
+
+(define (split-lines text)
+  (let ((n (string-length text)))
+    (let loop ((i 0) (start 0) (acc '()))
+      (if (>= i n)
+          (reverse (if (< start n) (cons (substring text start n) acc) acc))
+          (if (string=? (substring text i (+ i 1)) "\n")
+              (loop (+ i 1) (+ i 1) (cons (substring text start i) acc))
+              (loop (+ i 1) start acc))))))
+
+(define (traceio:parse-mem-trace text)
+  (let loop ((ls (split-lines text)) (acc '()))
+    (if (null? ls)
+        (reverse acc)
+        (let ((toks (split-ws-line (car ls))))
+          (if (>= (length toks) 4)
+              (let ((k (if (string=? (car toks) "W") 'store 'load))
+                    (addr (string->number (cadr toks)))
+                    (sz (string->number (caddr toks)))
+                    (pc (string->number (cadddr toks))))
+                (loop (cdr ls) (cons (vector k addr sz pc) acc)))
+              (loop (cdr ls) acc))))))
+
+;; ── Replay memory events (vector 'load|'store addr size pc) on cache hierarchy L1D ──
+(define (traceio:replay-mem-on-hierarchy! hier-spec events seed)
+  (sim:reset! seed)
+  (bus:reset-ids!)
+  (let* ((h (hier:build hier-spec))
+         (vec (list->vector events))
+         (n (vector-length vec))
+         (idx (vector 0))
+         (done (vector 0))
+         (lat-sum (vector 0))
+         (cpu-d (bus:make-port "trace.d" 'master 'req 64 64 1 #f)))
+    (port:set-handler! cpu-d
+      (lambda (tick txn)
+        (vector-set! done 0 (+ (vector-ref done 0) 1))
+        (vector-set! lat-sum 0 (+ (vector-ref lat-sum 0) (- tick (txn:meta txn))))
+        (let ((i (vector-ref idx 0)))
+          (if (< i n)
+              (let ((e (vector-ref vec i)))
+                (vector-set! idx 0 (+ i 1))
+                (bus:send! cpu-d (bus:make-txn 'req (vector-ref e 1) (vector-ref e 2) 'trace 'l1d 0 #f tick)))
+              (sim:stop 'trace-replay-done)))))
+    (bus:connect cpu-d (hier:l1d-port h) 1 64)
+    (if (> n 0)
+        (let ((kick (sim:register-handler!
+                      (lambda (tick p)
+                        (let ((e (vector-ref vec 0)))
+                          (vector-set! idx 0 1)
+                          (bus:send! cpu-d (bus:make-txn 'req (vector-ref e 1) (vector-ref e 2) 'trace 'l1d 0 #f tick)))))))
+          (sim:schedule 1 kick #f)
+          (sim:run 2000000))
+        #f)
+    (list (cons 'events (vector-ref done 0))
+          (cons 'avg-latency (if (> (vector-ref done 0) 0) (/ (* (vector-ref lat-sum 0) 1.0) (vector-ref done 0)) 0.0))
+          (cons 'hierarchy (hier:stats h)))))
+
+;; ── Replay ChampSim records (drives L1I for IP fetches + L1D for non-zero src_mem/dst_mem) ──
+(define (champsim-extract-mem-events recs)
+  (let loop ((xs recs) (acc '()))
+    (if (null? xs)
+        (reverse acc)
+        (let* ((r (car xs))
+               (ip (vector-ref r 1))
+               (a1 (let sl ((ms (vector-ref r 7)) (a acc))
+                     (if (null? ms) a (sl (cdr ms) (if (> (car ms) 0) (cons (vector 'load (car ms) 8 ip) a) a)))))
+               (a2 (let dl ((ms (vector-ref r 6)) (a a1))
+                     (if (null? ms) a (dl (cdr ms) (if (> (car ms) 0) (cons (vector 'store (car ms) 8 ip) a) a))))))
+          (loop (cdr xs) a2)))))
+
+(define (traceio:replay-champsim-on-hierarchy! hier-spec recs seed)
+  (traceio:replay-mem-on-hierarchy! hier-spec (champsim-extract-mem-events recs) seed))

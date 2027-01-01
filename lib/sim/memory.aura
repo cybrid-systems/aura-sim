@@ -60,6 +60,7 @@
          (cur (vector-ref m 5))
          (next (+ cur aligned)))
     (vector-set! m 5 next)
+    (mem:bump-version! m)
     cur))
 
 (define (mem:has-code-page-in-range? m addr len)
