@@ -1,0 +1,23 @@
+;; tests/test_evo_algos_opt.aura — Verify #83 lib/contrib/aura-evo-algos full integration + std/gate
+(require "lib/sim/test" all:)
+(require "lib/sim/evo_algos_opt" all:)
+
+(test:begin "test_evo_algos_opt")
+
+(test:case "all-7-evo-algo-families-integrated-and-gated"
+  (lambda ()
+    (let ((r (evo-algos:run-all-benchmarks)))
+      (test:assert-true (> (cdr (assq 'pso-best-mips r)) (cdr (assq 'default-knob-mips r))) "PSO beats default knobs")
+      (test:assert-true (> (cdr (assq 'abc-best-mips r)) (cdr (assq 'default-knob-mips r))) "ABC beats default knobs")
+      (test:assert-true (> (cdr (assq 'fss-best-mips r)) (cdr (assq 'default-knob-mips r))) "FSS beats default knobs")
+      (test:assert-true (>= (cdr (assq 'pareto-front-size r)) 2) "Pareto archive maintains non-dominated front")
+      (test:assert-true (> (cdr (assq 'qd-coverage r)) 0.0) "MAP-Elites populates workload cells")
+      (test:assert-eq 3 (cdr (assq 'portfolio-members r)) "Portfolio holds 3 simulator variants")
+      (test:assert-true (cdr (assq 'negative-normal-ok r)) "Normal behavior passes negative detector")
+      (test:assert-true (cdr (assq 'negative-drift-rejected r)) "Drifting behavior rejected by negative detector")
+      (test:assert-true (cdr (assq 'gate-kept-clean r)) "std/gate KEEPS clean improved candidate")
+      (test:assert-true (cdr (assq 'gate-rejected-drift r)) "std/gate ROLLBACKS drifting candidate")
+      (display (cons 'BENCH_EVO_ALGOS r))
+      (newline))))
+
+(test:finish)
