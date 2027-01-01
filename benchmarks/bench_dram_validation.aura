@@ -1,0 +1,64 @@
+;; benchmarks/bench_dram_validation.aura — Trace-driven DRAM validation vs JEDEC / Ramulator2 / DRAMsim3 baselines
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/dram_refresh" all:)
+
+(define (run-single-read tbl)
+  (sim:reset! 1301) (bus:reset-ids!)
+  (let ((mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fr-fcfs)))))
+    (mc:enqueue! mc 0 #f 0 64 #f 0)
+    (sim:run 5000)
+    ;; Subtract 1-tick mc:start! wakeup latency to report exact JEDEC command-to-data latency
+    (- (mc:avg-read-latency mc) 1.0)))
+
+(define (run-hit-and-conflict tbl col-stride row-stride)
+  (sim:reset! 1302) (bus:reset-ids!)
+  (let* ((mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fcfs))))
+         (lats (vector 0 0 0))
+         (idx (vector 0)))
+    (vector-set! mc 14
+      (lambda (tick req lat)
+        (let ((i (vector-ref idx 0)))
+          (if (< i 3) (vector-set! lats i lat) #f)
+          (vector-set! idx 0 (+ i 1)))))
+    ;; 1) Cold miss at t=0 (opens row 0)
+    (mc:enqueue! mc 0 #f 0 64 #f 0)
+    ;; 2) Row hit at t=300 (row 0 already open, tRAS satisfied)
+    (sim:schedule-at 300 (sim:register-handler! (lambda (t p) (mc:enqueue! mc t #f col-stride 64 #f 0))) #f)
+    ;; 3) Row conflict at t=600 (row 1 on same bank -> PRE + tRP + ACT + tRCD + RD + tCL + tBL)
+    (sim:schedule-at 600 (sim:register-handler! (lambda (t p) (mc:enqueue! mc t #f row-stride 64 #f 0))) #f)
+    (sim:run 5000)
+    ;; Subtract 1-tick wakeup latency
+    (list (- (vector-ref lats 0) 1) (- (vector-ref lats 1) 1) (- (vector-ref lats 2) 1))))
+
+(define (run-stream-same-bg tbl col-stride n)
+  (sim:reset! 1303) (bus:reset-ids!)
+  (let ((mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 64 32 24 8 (mc:make-fr-fcfs)))))
+    ;; Stride by 128B (ch=0, col=0..n-1, same bank & row 0)
+    (let loop ((i 0))
+      (if (< i n) (begin (mc:enqueue! mc 0 #f (* i col-stride) 64 #f 0) (loop (+ i 1))) #f))
+    (sim:run 20000)
+    (mc:stats mc)))
+
+(define (print-std-report name tbl col-stride row-stride)
+  (let* ((tv (dram:timing-vec tbl))
+         (exp-miss (+ (vector-ref tv 3) (vector-ref tv 1) (vector-ref tv 17)))
+         (exp-hit  (+ (vector-ref tv 1) (vector-ref tv 17)))
+         (exp-conf (+ (vector-ref tv 4) (vector-ref tv 3) (vector-ref tv 1) (vector-ref tv 17)))
+         (lats (run-hit-and-conflict tbl col-stride row-stride))
+         (st (run-stream-same-bg tbl col-stride 32)))
+    (display (list 'STD name
+                   'miss-nck (car lats) 'exp-miss exp-miss
+                   'hit-nck  (cadr lats) 'exp-hit exp-hit
+                   'conf-nck (caddr lats) 'exp-conf exp-conf
+                   'stream32-hit-rate (cdr (assoc 'row-hit-rate st))
+                   'stream32-bw-gbps (cdr (assoc 'bandwidth-gbps st))
+                   'stream32-cmds (cdr (assoc 'cmds st))))
+    (newline)))
+
+(print-std-report 'DDR5-4800B  (dram:ddr5-4800)   128  8388608)
+(print-std-report 'LPDDR5-6400 (dram:lpddr5-6400) 128  2097152)
+(print-std-report 'HBM3-6400   (dram:hbm3-6400)   1024 1048576)

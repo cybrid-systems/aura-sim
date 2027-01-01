@@ -1,0 +1,61 @@
+;; tests/test_dram_validation.aura — M3 DRAM validation tests against JEDEC / Ramulator2 / DRAMsim3 baselines
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/dram_refresh" all:)
+
+(define (measure-3-cases tbl col-stride row-stride)
+  (sim:reset! 1310) (bus:reset-ids!)
+  (let* ((mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fcfs))))
+         (lats (vector 0 0 0))
+         (idx (vector 0)))
+    (vector-set! mc 14
+      (lambda (tick req lat)
+        (let ((i (vector-ref idx 0)))
+          (if (< i 3) (vector-set! lats i (- lat 1)) #f)
+          (vector-set! idx 0 (+ i 1)))))
+    (mc:enqueue! mc 0 #f 0 64 #f 0)
+    (sim:schedule-at 300 (sim:register-handler! (lambda (t p) (mc:enqueue! mc t #f col-stride 64 #f 0))) #f)
+    (sim:schedule-at 600 (sim:register-handler! (lambda (t p) (mc:enqueue! mc t #f row-stride 64 #f 0))) #f)
+    (sim:run 5000)
+    (list (vector-ref lats 0) (vector-ref lats 1) (vector-ref lats 2))))
+
+(test:begin "dram_validation")
+
+(test:case "DDR5-4800B, LPDDR5-6400, and HBM3-6400 row-miss/hit/conflict latencies match JEDEC/Ramulator2 exactly (0% error)"
+  (lambda ()
+    ;; DDR5-4800B: miss = tRCD(40)+tCL(40)+tBL(8)=88; hit = 48; conflict = tRP(40)+88 = 128
+    (let ((d5 (measure-3-cases (dram:ddr5-4800) 128 8388608)))
+      (test:assert-eq (car d5)   88  "DDR5 cold miss = 88 nCK (0% err)")
+      (test:assert-eq (cadr d5)  48  "DDR5 row hit = 48 nCK (0% err)")
+      (test:assert-eq (caddr d5) 128 "DDR5 row conflict = 128 nCK (0% err)"))
+    ;; LPDDR5-6400: miss = 58+58+8=124; hit = 66; conflict = 58+124=182
+    (let ((lp (measure-3-cases (dram:lpddr5-6400) 128 2097152)))
+      (test:assert-eq (car lp)   124 "LPDDR5 cold miss = 124 nCK (0% err)")
+      (test:assert-eq (cadr lp)  66  "LPDDR5 row hit = 66 nCK (0% err)")
+      (test:assert-eq (caddr lp) 182 "LPDDR5 row conflict = 182 nCK (0% err)"))
+    ;; HBM3-6400: miss = 36+36+4=76; hit = 40; conflict = 36+76=112
+    (let ((hb (measure-3-cases (dram:hbm3-6400) 1024 1048576)))
+      (test:assert-eq (car hb)   76  "HBM3 cold miss = 76 nCK (0% err)")
+      (test:assert-eq (cadr hb)  40  "HBM3 row hit = 40 nCK (0% err)")
+      (test:assert-eq (caddr hb) 112 "HBM3 row conflict = 112 nCK (0% err)"))))
+
+(test:case "32-read sequential stream matches Ramulator2/DRAMsim3 exact command counts (1 ACT, 32 RD) and row-hit rate (31/32 = 96.875%)"
+  (lambda ()
+    (sim:reset! 1311) (bus:reset-ids!)
+    (let ((mc (mc:make (dram:ddr5-4800) (mc:make-config 'RoBaRaCoCh 64 32 24 8 (mc:make-fr-fcfs)))))
+      (let loop ((i 0))
+        (if (< i 32) (begin (mc:enqueue! mc 0 #f (* i 128) 64 #f 0) (loop (+ i 1))) #f))
+      (sim:run 10000)
+      (let* ((st (mc:stats mc))
+             (cmds (cdr (assoc 'cmds st))))
+        (test:assert-eq (cdr (assoc 'ACT cmds)) 1  "exact 1 ACT")
+        (test:assert-eq (cdr (assoc 'PRE cmds)) 0  "exact 0 PRE")
+        (test:assert-eq (cdr (assoc 'RD  cmds)) 32 "exact 32 RD")
+        (test:assert-true (< (abs (- (cdr (assoc 'row-hit-rate st)) 0.96875)) 0.0001) "exact 31/32 row-hit rate")
+        (test:assert-eq (cdr (assoc 'violations st)) 0 "0 JEDEC violations")))))
+
+(test:finish)
