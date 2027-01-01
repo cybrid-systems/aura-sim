@@ -481,6 +481,8 @@
            (else 0))))
       ((= pa 150994944) (phys-w8 ram uart gs pa val)) ;; PL011 UARTDR 32-bit write
       ((= pa 134217728) (aset! gs 116 (u32 val)) 0)   ;; GICD_CTLR
+      ((= pa 134217992) (if (not (= (bitwise-and (u32 val) 65536) 0)) (aset! gs 127 1) 0) 0) ;; GICD_ISENABLER[2] SPI 48 (INTID 80)
+      ((= pa 134218120) (if (not (= (bitwise-and (u32 val) 65536) 0)) (aset! gs 127 0) 0) 0) ;; GICD_ICENABLER[2] SPI 48 (INTID 80)
       ((= pa 134873108) (aset! gs 117 (u32 val)) 0)   ;; GICR_WAKER
       (else
        (phys-w16 ram uart gs pa val)
@@ -592,9 +594,12 @@
     ((= key 50789) (aset! gs 81 0) 7) ;; ICC_SRE_EL1
     ((= key 50784) ;; ICC_IAR1_EL1
      (aset! gs 81 0)
-     (if (not (= (bitwise-and (aref gs 83) 1) 0))
-         (begin (aset! gs 83 (bitwise-and (aref gs 83) (u32 (bitwise-not 1)))) 27)
-         1023))
+     (cond
+       ((not (= (bitwise-and (aref gs 83) 1) 0))
+        (aset! gs 83 (bitwise-and (aref gs 83) (u32 (bitwise-not 1)))) 27)
+       ((not (= (bitwise-and (aref gs 83) 2) 0))
+        (aset! gs 83 (bitwise-and (aref gs 83) (u32 (bitwise-not 2)))) 80)
+       (else 1023)))
     ((= key 49712) (aset! gs 81 0) (aref gs 114)) ;; ICC_PMR_EL1
     ((= key 50791) (aset! gs 81 0) (aref gs 115)) ;; ICC_IGRPEN1_EL1
     (else
@@ -696,6 +701,15 @@
                             0))
                       (begin (aset! gs 111 (bitwise-and ctl 3)) 0)))
                 0))
+          ;; GICv3 SPI 48 (INTID 80) delivery for URMA completion IRQ when enabled & unmasked
+          (if (and (= (aref gs 124) 1)
+                   (= (aref gs 127) 1)
+                   (= (bitwise-and (aref gs 83) 2) 0)
+                   (= (bitwise-and (aref gs 33) 128) 0))
+              (begin
+                (aset! gs 83 (bitwise-ior (aref gs 83) 2))
+                (a64-exception gs 1 0 0 0))
+              0)
           ;; Instruction fetch with VMSAv8-64 MMU translation
           (let* ((pc-lo (aref gs 32))
                  (pc-hi (aref gs 80))
