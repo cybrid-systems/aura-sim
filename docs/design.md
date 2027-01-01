@@ -23,6 +23,8 @@
 15. [风险与对策](#15-风险与对策)
 16. [工程约束](#16-工程约束)
 17. [术语](#17-术语)
+18. [灵衢（UnifiedBus，UB）总线仿真](#18-灵衢unifiedbusub总线仿真)
+19. [参考资料](#19-参考资料)
 
 ---
 
@@ -674,3 +676,193 @@ flowchart TB
 | LP | 并行离散事件仿真中的逻辑进程 |
 | PIM | 存内处理（processing in memory） |
 | DSE | 设计空间探索（design space exploration） |
+| 灵衢 / UB | 华为 UnifiedBus，面向超节点的统一互联协议 |
+| URMA | UB 的异步远程内存访问编程模型 |
+| UMMU | UB Memory Management Unit，负责跨节点地址翻译和权限校验 |
+| Jetty | URMA 的基本通信单元 |
+
+---
+
+## 18. 灵衢（UnifiedBus，UB）总线仿真
+
+> 本章设计 aura-sim 对华为灵衢（UnifiedBus，UB）互联协议的仿真。事实均来自公开资料，来源见 [19. 参考资料](#19-参考资料)。标注 **（待核实）** 的内容来自二手整理或尚未对照规范原文；标注 **（提议）** 的是 aura-sim 计划新增的设计。
+
+### 18.1 背景
+
+- 2025 年 9 月 18 日，华为在全联接大会上发布灵衢面向超节点的协议，并开放灵衢 2.0 技术规范，包括《灵衢基础规范 2.0》《灵衢固件规范 2.0》《灵衢使能操作系统参考设计 2.0》和《基于灵衢的超节点参考架构白皮书》（[IT之家](https://www.ithome.com/0/883/849.htm)）。灵衢社区官网为 [unifiedbus.com](https://www.unifiedbus.com/zh)；官网资讯显示 2026 年 9 月 18 日上线了《灵衢基础规范 2.1》和《灵衢兼容性测试规范 2.0》卷一。
+- 李博杰在博客中说明，UB 的目标是打破“总线”与“网络”的分裂：超节点内部用类似总线的互联，超节点之间用类似网络的互联，但对应用呈现统一的内存语义（[The Thinking Behind Unified Bus](https://01.me/en/2025/09/a-story-of-unified-bus/)）。
+- 对 aura-sim 的意义：ARM64 全系统仿真从单节点扩展到超节点和多节点，需要一个统一承载 load/store、消息、一致性和池化内存的互联模型。UB 正好是这类互联，且规范和开源实现都已公开，便于对照验证。
+
+### 18.2 协议栈与关键概念（来自公开资料）
+
+**分层。** ns-3-ub 的说明称其按《灵衢基础规范》实现了功能层、事务层、传输层、网络层和数据链路层的协议框架（[ns-3-ub README](https://raw.gitcode.com/gcw_DONdqpaL/ns-3-ub/raw/main/README_en.md)）。一篇二手整理补充了物理层，并概述各层职责（[掘金：UnifiedBus 灵衢互联全景](https://juejin.cn/post/7685342914482143241)，**待核实**）：
+
+| 层 | 职责概述 | 来源 |
+|---|---|---|
+| 物理层 | SerDes、多种 FEC 模式、可降速/降 lane | 掘金整理（待核实） |
+| 数据链路层 | CRC、点对点重传、信用流控、虚通道 | 掘金整理；ns-3-ub 列出 CBFC、PFC 和最多 16 个 VL |
+| 网络层 | UB Domain 内和跨 Domain 路由，支持标准 IP 与短网络地址 CNA（16/24 位），逐包/逐流多路径负载均衡 | 掘金整理；ns-3-ub 列出 IPv4 格式头、16 位 CNA 头、ECMP、自适应路由 |
+| 传输层 | RTP 可靠传输、CTP 轻量级、UTP 不可靠无连接 | 掘金整理；ns-3-ub 实现 RTP，UTP/CTP 列为未完成 |
+| 事务层 | 内存、消息、维护、管理四类操作；服务模式 ROI、ROT、ROL、UNO；事务序 NO、RO、SO | 掘金整理；ns-3-ub；OpenURMA |
+| 功能层 | Load/Store 与 URMA 两种编程入口 | ns-3-ub；内存池化解读文章 |
+
+**两种编程语义。**
+- **Load/Store 同步语义**：CPU 的一条访存指令可以触发远端内存读写。发起侧的 UB Decoder 把本地物理地址反向翻译为远端描述信息，对端 UMMU 做地址翻译和权限校验后访问内存（[灵衢社区：大规模 AI 集群内存访问机制技术深度解读](https://www.unifiedbus.com/zh/news/large-scale-ai-cluster-memory-access-mechanism-technology)）。该文还提到，LD-ST 路径可使用一致性访问语义和 TP Bypass 等低开销路径，访问粒度可以细到单个 cache line。
+- **URMA 异步语义**：以 Jetty 为基本通信单元，操作为 Write（含 with ImmediateData/Notify）、Read、Send、Atomic 等，完成后通过完成队列通知（同上；掘金整理）。
+
+**地址与权限。**
+- UMMU（UB Memory Management Unit）被描述为“CPU MMU 跨节点语义的延伸”，负责地址翻译和权限校验（同上）。
+- 该文描述 UMMU 的四步硬件验证：按 DEID 查 TECT，按 TokenID 查 TCT，按 UBA 走 MATT 多级页表得到物理地址，按 UBA 查 MAPT 比对 TokenValue 和权限。
+- Entity/EID：功能实体是通信基本单元，EID 有 128 位和 20 位压缩两种格式；CNA 是网络地址（掘金整理，**待核实**）。
+- UBFM（UB Fabric Manager）负责上电后的枚举、分配 CNA 与 EID、生成并下发路由表等全局管理（内存池化解读文章）。
+
+**状态解耦。** OpenURMA 论文指出，UB 把连接状态拆成表示本地应用端点的 Jetty 和表示到远端主机传输连接的 TP Channel，使状态规模从 O(N×M) 降为 O(N+M)；并把控制器放在片上总线而不是 PCIe 之后，使 CPU 的 load/store 能直接访问远端内存（[OpenURMA, arXiv:2605.28717](https://arxiv.org/abs/2605.28717)）。
+
+**事务头。** OpenURMA 给出的封装格式包含 NTH（24 位 CNA）、RTPH 或 UTPH、BTAH，以及可选的 MAETAH、TVETAH、MTETAH 和原子操作数（[OpenURMA README](https://github.com/bojieli/OpenURMA)）。内存池化解读文章说明 MAETAH 承载 UBA 与 TokenID，TVETAH 承载 32 位权限凭证。
+
+**拓扑。** UB-Mesh 论文提出分层局部化的 nD-FullMesh 数据中心网络，UB-Mesh-Pod 基于 4D-FullMesh，通过 UB 互联 NPU、CPU、低 radix 交换机（LRS）、高 radix 交换机（HRS）和 NIC，并提出 All-Path-Routing（APR）路由机制（[UB-Mesh, arXiv:2503.20377](https://arxiv.org/abs/2503.20377)）。ns-3-ub 的示例包含 2 节点、CLOS 和 2D-FullMesh 4x4 拓扑。
+
+**公开的带宽与时延数字。**
+
+| 数字 | 内容 | 来源 |
+|---|---|---|
+| ≈500 ns vs 2186 ns | OpenURMA 中 64 字节远端取数：UB load/store 路径约 500 ns，匹配的 RoCEv2 RC 基线 2186 ns，低 4.37 倍 | [OpenURMA 论文](https://arxiv.org/abs/2605.28717)（OpenURMA 自身的仿真/实现结果，不是华为产品实测） |
+| 2.80× | 同一场景下吞吐高于基线 | 同上 |
+| 2.04× / 7.2% / 95%+ | UB-Mesh 相比传统 Clos 的成本效率提升、可用性提升和训练线性度 | [UB-Mesh 论文](https://arxiv.org/abs/2503.20377) |
+| 1.6 Tbit/s 每端口、176 端口、RTT 低至 2 μs | UnifiedBus LinkDevice（机柜间互联设备） | [华为新闻 2026/09](https://www.huawei.com/en/news/2026/9/hc-lingqu-agent-ai) |
+| 单芯片互联带宽 2 TB/s、18 个 400 Gbps 端口、RTT 3 μs | 昇腾 950 与 Atlas 950 SuperPoD | 掘金整理（**待核实**） |
+
+这些数字的测量条件各不相同，aura-sim 只把它们作为对照参考，引用时注明来源和条件。
+
+### 18.3 李博杰的相关项目与资料
+
+- **OpenURMA**（[github.com/bojieli/OpenURMA](https://github.com/bojieli/OpenURMA)，Apache-2.0）：UB 协议的 clean-room 开放实现。
+  - 按 *UB-Base-Specification 2.0.1* 实现事务层（BTAH/ATAH、18 个事务操作码、ROI/ROT/ROL/UNO 四种服务模式、NO/RO/SO 三种执行序、Fence、两种完成序）和传输层（RTP 的 PSN/Go-Back-N、UNO 模式的 UTP）。
+  - 三种形态：Alveo U50 上的可综合 RTL、周期级的两节点 SystemC 仿真器、在全系统 gem5 中运行 ARM 客户机并驱动 SystemC NIC 的框架；每种都有匹配的 OpenRoCE（RoCEv2 RC）基线。
+  - 能运行未经修改的 openEuler UMDK 软件栈，负载包括 `urma_perftest`、URPC、KV 存储、分布式原子计数器和两节点场景。
+  - 包含 load/store 引擎（把 CPU 原生 load/store 转成总线事务，TP Bypass）和 C-AQM 交换机模型。
+  - 不实现 UB 物理层和链路层，而是把 UB 报文封装在以太网中。
+- **博客**：[The Thinking Behind Unified Bus](https://01.me/en/2025/09/a-story-of-unified-bus/)，介绍 UB 的设计动机、Jetty 的设计演变、拥塞控制（C-AQM）等。作者说明自己参与过 UB 早期设计，文章不作为权威指南。
+- **ns-3-ub**（[gitcode.com/open-usim/ns-3-ub](https://gitcode.com/open-usim/ns-3-ub)，GPL-2.0）：基于 ns-3 的 UB 网络仿真模块，覆盖功能层到数据链路层，支持 Load/Store 与 URMA、C-AQM/DCQCN 拥塞控制、CBFC/PFC 流控、多种路由和负载均衡，以及故障注入；物理层细节、内存管理和控制面等列为未实现。**本次检索没有找到证据表明 ns-3-ub 由李博杰开发或维护**，因此只把它作为公开的 UB 网络仿真参考。
+
+### 18.4 UB 协议栈到 aura bus 组件的映射
+
+```mermaid
+flowchart LR
+  subgraph NODE["ARM64 节点"]
+    CPU["ARM64 核 / cache"] --> DEC["UB Decoder<br/>PA → 远端描述"]
+    CPU --> JTY["Jetty / URMA 接口"]
+    UMMU["UMMU<br/>翻译 + 权限"] --> MEM["本地内存 / DRAM / PIM"]
+  end
+  DEC --> TA["事务层<br/>服务模式 · 事务序 · Fence"]
+  JTY --> TA
+  TA --> TP["传输层<br/>RTP / CTP / UTP · TP Bypass"]
+  TP --> NL["网络层<br/>CNA 路由 · 多路径"]
+  NL --> DL["数据链路层<br/>信用流控 · VL"]
+  DL --> LK["UB Link / UB Switch"]
+  LK --> DL2["远端数据链路层"]
+  DL2 --> NL2["远端网络层"] --> TP2["远端传输层"] --> TA2["远端事务层"] --> UMMU2["远端 UMMU"]
+```
+
+**（提议）** 每一层实现为一个 aura bus 组件，层与层之间用类型化端口连接：
+
+| UB 层/模块 | aura-sim 组件（提议名） | aura bus 端口 | 说明 |
+|---|---|---|---|
+| UB Decoder、Load/Store 引擎 | `ub-decoder` | 上游接 cache/总线的 `req`/`resp`，下游接事务层 | 判断地址是否属于远端映射，生成内存语义事务 |
+| Jetty、URMA 接口 | `ub-jetty` | MMIO `req`/`resp`，完成通知 | 异步提交、完成队列、Jetty 资源 |
+| 事务层 | `ub-transaction` | 事务端口 | 服务模式、事务序、Fence、完成序 |
+| 传输层 | `ub-transport` | 报文端口 | RTP 可靠传输与重传、TP Bypass、TP Channel/TPG |
+| 网络层 | `ub-network`、`ub-switch` | 报文端口 | CNA 路由、多路径、拥塞标记 |
+| 数据链路层 | `ub-datalink` | 链路端口 | 信用流控（CBFC）、PFC、虚通道 |
+| 物理层 | `ub-link` | 链路端口 | 先抽象为固定延迟和带宽的链路，细节后续补充 |
+| UMMU | `ub-ummu` | `req`/`resp`，下游接内存控制器 | 地址翻译、TokenValue 与权限检查 |
+| UBFM | 配置阶段的静态配置 | 无 | 先用配置 DSL 静态给出 CNA、EID、路由表，不仿真固件 |
+
+- UB 报文和事务作为 aura bus 事务的 payload 传递，沿用 aura bus 的时间戳、事务 id 和反压机制；信用流控直接映射到 aura bus 的信用机制。
+- 路由、仲裁、拥塞控制和负载均衡都是策略插槽，可以运行中热替换，也可以被演化循环改写。
+
+### 18.5 内存语义远端访问与跨节点一致性
+
+- **远端 load/store 路径（提议）**：核发出访存 → 本地 cache 未命中或该地址被标记为远端 → `ub-decoder` 生成远端读/写事务 → 经事务层、传输层、网络层到达远端 → 远端 `ub-ummu` 翻译和校验 → 访问远端内存 → 响应沿原路返回 → 核解除等待。
+- **权限失败**：UMMU 校验失败时返回错误响应，并计入统计；具体的错误报告方式以规范为准（**待核实**）。
+- **一致性**：公开解读文章提到 LD-ST 路径“可参与”缓存一致性，取决于一致性域与地址属性配置，但没有给出跨节点一致性协议的细节（**待核实**）。aura-sim 分两步：
+  1. 先做非一致的远端访问：远端映射配置为不可缓存或由软件显式维护一致性，对应 openEuler OBMM 提供的“一致性维护接口”（[操作系统灵衢组件](https://www.unifiedbus.com/zh/software/ub-os-component)）。
+  2. 再根据规范原文补充跨节点一致性模型，并与节点内的 MESI/MOESI 衔接。
+- **原子操作**：支持远端原子事务（如 CAS、FetchAdd），先保证功能正确，再评估时序。
+
+### 18.6 面向超节点规模的拓扑与交换模型
+
+- **拓扑生成（提议）**：配置 DSL 支持直接连接、CLOS、nD-FullMesh（含 2D-FullMesh 和 4D-FullMesh）和 UB-Mesh 分层结构。
+- **交换机模型（提议）**：`ub-switch` 包含输入/输出队列、虚通道、仲裁（SP、DWRR）、路由表查找和拥塞标记。规范未规定的交换机内部策略，ns-3-ub 也说明是“参考实现”，aura-sim 同样把它们做成可替换的策略插槽。
+- **路由与负载均衡**：最短路径、ECMP、逐包喷洒、负载感知自适应路由；APR 作为 UB-Mesh 的参考路由。
+- **规模**：先支持两节点和单机柜规模，再扩展到超节点规模。大规模仿真依赖多节点 PDES（18.9）。
+
+### 18.7 与 ARM64 全系统、DRAM 和 PIM 的集成
+
+- **ARM64 全系统**：
+  - `ub-decoder` 挂在 ARM64 节点的一致性互连或系统总线上，远端内存映射出现在客户机物理地址空间中。
+  - URMA 接口以 MMIO 设备形式暴露，完成通知通过中断（GICv3）上报。
+  - 设备树中描述 UB 控制器和远端内存区域。
+  - 功能模式下 UB 路径只保证功能正确和粗略延迟；时序模式下经过完整协议栈。
+  - 目标是能在客户机中运行 openEuler 的 UB 相关软件栈；具体支持程度取决于驱动和固件接口，**待评估**。
+- **DRAM**：远端访问最终落到远端节点的内存控制器和 DRAM 模型，远端内存的排队和时序计入端到端延迟。
+- **内存池化**：
+  - 支持把远端节点的内存导出并映射到本地地址空间（类似 openEuler OBMM 的 EXPORT/IMPORT）。
+  - 池化内存节点可以作为独立的内存节点存在，没有本地计算核。
+  - 与 CXL 类内存解耦对比：在同一平台上比较本地 DRAM、UB 池化内存和（后续可选的）CXL 模型的延迟与带宽。CXL 模型不在当前范围内。
+- **PIM**：远端 PIM 节点可以通过 UB 接收内存语义访问或 URMA 命令，把 PIM 计算放到内存池一侧；统计跨节点搬运量和 PIM 节点内部的搬运量。
+
+### 18.8 统计与追踪
+
+- 端到端延迟分解：本地 cache/总线、UB Decoder、各协议层、链路、交换机排队、远端 UMMU、远端内存。
+- 链路和交换机：利用率、队列深度、信用耗尽、拥塞标记次数、重传次数。
+- 事务：按类型（load/store、URMA read/write/send/atomic）统计数量、大小分布和完成延迟。
+- 追踪沿用 aura-sim 的事件追踪，事务 id 贯穿协议栈各层。
+
+### 18.9 多节点 PDES
+
+- 每个节点（或每个机柜）作为一个 LP，UB 交换机也可以单独作为 LP。
+- LP 之间通过 channel 传递带时间戳的 UB 报文，lookahead 取链路最小延迟。
+- 并行结果必须与串行结果一致，纳入确定性回归测试。
+- 并行度自适应宿主机资源。
+
+### 18.10 验证
+
+- **对照规范**：按《灵衢基础规范》逐层检查报文格式、状态机和行为；具体章节号在实现时对照原文填写。
+- **对照 OpenURMA**：在两节点场景下比较 64 字节远端 load/store 的延迟分解和吞吐，参考其约 500 ns 的结果，注意其建模假设。
+- **对照 ns-3-ub**：在相同拓扑（2 节点、CLOS、2D-FullMesh 4x4）和流量模式下比较延迟、吞吐、拥塞控制和流控行为。ns-3-ub 只作为外部工具运行，不作为依赖。
+- **对照公开数字**：与 18.2 表中的公开数字比较时，注明测量条件和差异来源。
+- **确定性**：同一配置重复运行结果一致，串行与并行一致。
+
+### 18.11 DSE 用例
+
+- **路由**：演化路由和多路径负载均衡策略，目标是吞吐、尾延迟和链路利用率均衡。
+- **拥塞控制**：演化或调优拥塞控制参数和策略，对照 C-AQM、DCQCN 等基线。
+- **拓扑**：比较 CLOS、nD-FullMesh、UB-Mesh 等拓扑在不同流量模式（All-Reduce、All-to-All、内存池化访问）下的性能和成本。
+- **内存池化放置**：演化远端内存的放置和一致性配置。
+- 所有用例沿用第 12 章的演化循环、沙箱评估和实验记录。
+
+### 18.12 风险
+
+| 风险 | 对策 |
+|---|---|
+| 规范细节多，部分行为规范未定义（如 TP Channel 建立流程） | 先实现数据面的核心路径；规范留白处采用明确记录的简化模型 |
+| 跨节点一致性细节不明确 | 先做非一致访问，再按规范原文补充 |
+| 超节点规模仿真量大 | 多节点 PDES；必要时用流量模型代替详细核模型 |
+| 公开数字测量条件不同 | 对照时记录条件，只比较可比的指标 |
+| 许可证 | OpenURMA（Apache-2.0）和 ns-3-ub（GPL-2.0）只作为外部对照工具运行，不复制其代码，遵守 aura-sim 不引入第三方库的约束 |
+
+---
+
+## 19. 参考资料
+
+- 灵衢社区官网：<https://www.unifiedbus.com/zh>
+- IT之家：华为发布灵衢面向超节点的协议并开放灵衢 2.0 技术规范（2025-09-18）：<https://www.ithome.com/0/883/849.htm>
+- 灵衢社区：大规模 AI 集群内存访问机制技术深度解读（内存池化、UMMU、UB Decoder、UBFM）：<https://www.unifiedbus.com/zh/news/large-scale-ai-cluster-memory-access-mechanism-technology>
+- 灵衢社区：操作系统灵衢组件：<https://www.unifiedbus.com/zh/software/ub-os-component>
+- 华为新闻：UnifiedBus 产品与 LinkDevice 规格（2026-09）：<https://www.huawei.com/en/news/2026/9/hc-lingqu-agent-ai>
+- UB-Mesh 论文：<https://arxiv.org/abs/2503.20377>
+- 李博杰：The Thinking Behind Unified Bus：<https://01.me/en/2025/09/a-story-of-unified-bus/>
+- 李博杰：OpenURMA：<https://github.com/bojieli/OpenURMA>；论文：<https://arxiv.org/abs/2605.28717>
+- ns-3-ub：<https://gitcode.com/open-usim/ns-3-ub>；README（英文）：<https://raw.gitcode.com/gcw_DONdqpaL/ns-3-ub/raw/main/README_en.md>
+- 掘金：UnifiedBus 灵衢互联全景（二手整理，部分内容待核实）：<https://juejin.cn/post/7685342914482143241>
