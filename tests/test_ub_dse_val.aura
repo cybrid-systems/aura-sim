@@ -1,0 +1,42 @@
+;; tests/test_ub_dse_val.aura — M9 UB tests for #72 (Validation/Determinism) & #73 (Real Evolutionary Pareto DSE)
+(load "lib/sim/ub_validation.aura")
+(load "lib/sim/ub_dse.aura")
+
+(define pass-count 0)
+(define fail-count 0)
+(define (check name cond)
+  (if cond
+    (set! pass-count (+ pass-count 1))
+    (begin (set! fail-count (+ fail-count 1))
+           (display (string-append "FAIL: " name "\n")))))
+
+;; #72: Run full UB validation suite TWICE and verify 100% deterministic identical results
+(let ((r1 (ubval:run-suite!))
+      (r2 (ubval:run-suite!)))
+  (check "72: deterministic repeatability" (equal? r1 r2))
+  (check "72: CBFC zero drops"           (= (cdr (assoc 'link-drops r1)) 0))
+  (check "72: CBFC delivered all 4 pkts" (= (cdr (assoc 'link-deliv r1)) 4))
+  (check "72: PIM beats host pull lat"   (< (cdr (assoc 'pim-lat-ns r1)) (cdr (assoc 'host-lat-ns r1))))
+  (check "72: 8-node PDES exact"         (cdr (assoc 'pdes-exact r1)))
+  (display (string-append "[ub_val] host_lat=" (number->string (cdr (assoc 'host-lat-ns r1)))
+                          "ns pim_lat=" (number->string (cdr (assoc 'pim-lat-ns r1)))
+                          "ns caqm_q=" (number->string (cdr (assoc 'caqm-maxq r1)))
+                          " dcqcn_q=" (number->string (cdr (assoc 'dcqcn-maxq r1))) "\n")))
+
+;; #73: Real evolutionary Pareto DSE over UB CC configs
+(let* ((dse  (ubdse:run-search! 800 100))
+       (base (cdr (assoc 'baseline dse)))
+       (best (cdr (assoc 'best dse)))
+       (par  (cdr (assoc 'pareto dse))))
+  (display (string-append "[ub_dse] evaluated=" (number->string (cdr (assoc 'evaluated dse)))
+                          " pareto_n=" (number->string (length par))
+                          " baseline=(" (symbol->string (car base)) " ticks=" (number->string (list-ref base 4))
+                          " maxq=" (number->string (list-ref base 5)) " score=" (number->string (list-ref base 7)) ")"
+                          " best=(" (symbol->string (car best)) " ticks=" (number->string (list-ref best 4))
+                          " maxq=" (number->string (list-ref best 5)) " score=" (number->string (list-ref best 7)) ")\n"))
+  (check "73: evaluated 10 real configs" (= (cdr (assoc 'evaluated dse)) 10))
+  (check "73: Pareto front non-empty"    (>= (length par) 1))
+  (check "73: best strictly improves baseline score" (> (list-ref best 7) (list-ref base 7))))
+
+(display (string-append "[test_ub_dse_val] " (number->string pass-count) " passed, " (number->string fail-count) " failed\n"))
+(if (> fail-count 0) (error "test_ub_dse_val failed") #t)

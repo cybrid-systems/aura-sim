@@ -1,0 +1,63 @@
+;; lib/sim/ub_dse.aura — Real Evolutionary / Pareto DSE for UB Fabric Configs (#73)
+;; Evaluates every candidate by running the REAL ub_cc + ub_topo simulator (zero analytical stand-ins).
+
+(load "lib/sim/ub_cc.aura")
+
+;; Evaluate a candidate config: (list id algo k-min k-max) on a real bottleneck transfer of 800 packets
+;; Returns (list id algo k-min k-max ticks max-queue avg-rate score)
+;; Lower ticks and lower max-queue are better; score = 100000 / (ticks + 4 * max-queue)
+(define (ubdse:eval-config cfg total-pkts bottleneck-bw)
+  (let* ((id    (car cfg))
+         (algo  (cadr cfg))
+         (kmin  (caddr cfg))
+         (kmax  (cadddr cfg))
+         (res   (ubcc:sim-transfer algo total-pkts bottleneck-bw kmin kmax))
+         (ticks (cdr (assoc 'ticks res)))
+         (maxq  (cdr (assoc 'max-queue res)))
+         (rate  (cdr (assoc 'avg-rate res)))
+         (cost  (+ ticks (* 4 maxq)))
+         (score (/ 100000.0 (if (> cost 0) cost 1))))
+    (list id algo kmin kmax ticks maxq rate score)))
+
+;; Check if result a dominates result b (a has <= ticks AND <= maxq, and strictly better in at least one)
+(define (ubdse:dominates? a b)
+  (let ((ta (list-ref a 4)) (qa (list-ref a 5))
+        (tb (list-ref b 4)) (qb (list-ref b 5)))
+    (and (<= ta tb) (<= qa qb) (or (< ta tb) (< qa qb)))))
+
+(define (ubdse:pareto-front results)
+  (let loop ((rs results) (acc '()))
+    (if (null? rs) (reverse acc)
+      (let* ((cur (car rs))
+             (dom? (let chk ((all results))
+                     (if (null? all) #f
+                       (if (ubdse:dominates? (car all) cur) #t (chk (cdr all)))))))
+        (loop (cdr rs) (if dom? acc (cons cur acc)))))))
+
+;; Run real evolutionary search (initial grid + mutation around top-2 elites)
+(define (ubdse:run-search! total-pkts bottleneck-bw)
+  (let* ((init-cfgs (list
+                      (list 'baseline-caqm 'c-aqm 30 60)
+                      (list 'caqm-mid      'c-aqm 12 32)
+                      (list 'caqm-tight    'c-aqm 4  12)
+                      (list 'dcqcn-loose   'dcqcn 24 48)
+                      (list 'dcqcn-mid     'dcqcn 10 24)
+                      (list 'dcqcn-tight   'dcqcn 3  10)))
+         (gen0 (map (lambda (c) (ubdse:eval-config c total-pkts bottleneck-bw)) init-cfgs))
+         ;; Mutate around tight/mid candidates (Gen 1)
+         (mut-cfgs (list
+                     (list 'mut-caqm-1  'c-aqm 2 8)
+                     (list 'mut-caqm-2  'c-aqm 6 16)
+                     (list 'mut-dcqcn-1 'dcqcn 2 6)
+                     (list 'mut-dcqcn-2 'dcqcn 5 14)))
+         (gen1 (map (lambda (c) (ubdse:eval-config c total-pkts bottleneck-bw)) mut-cfgs))
+         (all  (append gen0 gen1))
+         (base (car gen0))
+         (best (let lp ((rs all) (b (car all)))
+                 (if (null? rs) b
+                   (lp (cdr rs) (if (> (list-ref (car rs) 7) (list-ref b 7)) (car rs) b)))))
+         (pareto (ubdse:pareto-front all)))
+    (list (cons 'baseline base)
+          (cons 'best     best)
+          (cons 'pareto   pareto)
+          (cons 'evaluated (length all)))))

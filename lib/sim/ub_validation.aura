@@ -1,0 +1,52 @@
+;; lib/sim/ub_validation.aura — Layer-by-Layer UB Spec Conformance & Deterministic Regression (#72)
+;; Pure Aura, zero third-party dependencies. Runs real packet/queue/UMMU/URMA/CC/PDES simulations.
+
+(load "lib/sim/ub_link.aura")
+(load "lib/sim/ub_switch.aura")
+(load "lib/sim/ub_urma.aura")
+(load "lib/sim/ub_cc.aura")
+(load "lib/sim/ub_pool_pim.aura")
+(load "lib/sim/ub_pdes.aura")
+
+;; Run all UB layer checks and return measured summary alist
+(define (ubval:run-suite!)
+  (let* (;; 1. Link CBFC lossless zero-drop under credit backpressure
+         (lnk (ub:make-link 20 64 4 1 1 4 #t 'sp))
+         (_e1 (let lp ((i 0))
+                (if (< i 4)
+                  (begin
+                    (ub:link-enqueue! lnk (ub:make-packet i (ub:make-nth 1 2 (if (< i 2) 0 2) 0 128 0)
+                                                          (ub:make-tph 'rtph i 1 #t #f)
+                                                          (ub:make-btah 'mem-wr 'roi 'ro 1 0 64) #f '() 0))
+                    (lp (+ i 1)))
+                  #t)))
+         (deliv (let lp ((t 0) (cnt 0))
+                  (if (>= t 200) cnt
+                    (begin
+                      (ub:link-step! lnk t)
+                      (let ((p2 (ub:link-pop-rx! lnk 2)) (p0 (ub:link-pop-rx! lnk 0)))
+                        (if p2 (ub:link-release-credit! lnk 2 #f) #t)
+                        (if p0 (ub:link-release-credit! lnk 0 #f) #t)
+                        (lp (+ t 5) (+ cnt (if p2 1 0) (if p0 1 0))))))))
+         (lk-st (ub:link-stats lnk))
+         ;; 2. CC C-AQM vs DCQCN measured bottleneck transfer
+         (r-caqm  (ubcc:sim-transfer 'c-aqm 600 100 8 24))
+         (r-dcqcn (ubcc:sim-transfer 'dcqcn 600 100 8 24))
+         ;; 3. Pooled Memory vs Remote PIM measured reduction
+         (pnode (ubmem:make-node 9 "eid-val" 128 15 40))
+         (pool  (ubpool:make pnode "eid-val" 1 1234 128 120))
+         (_reg  (ubmem:ummu-register! (ubmem:node-ummu pnode) "eid-val" 1 1234 7 0 1024 0))
+         (_pop  (let lp ((i 0)) (if (< i 32) (begin (ubpool:write! pool 0 i (+ i 1)) (lp (+ i 1))) #t)))
+         (host-r (ubpool:host-reduce-sum! pool 0 0 32))
+         (pim-r  (ubpool:pim-reduce-sum!  pool 0 32))
+         ;; 4. Native Aura Fiber PDES 8-node exactness
+         (pdes-r (ubpdes:run-and-verify 8 6 5)))
+    (list (cons 'link-deliv   deliv)
+          (cons 'link-drops   (hash-ref lk-st "dropped" 0))
+          (cons 'caqm-ticks   (cdr (assoc 'ticks r-caqm)))
+          (cons 'caqm-maxq    (cdr (assoc 'max-queue r-caqm)))
+          (cons 'dcqcn-ticks  (cdr (assoc 'ticks r-dcqcn)))
+          (cons 'dcqcn-maxq   (cdr (assoc 'max-queue r-dcqcn)))
+          (cons 'host-lat-ns  (cdr (assoc 'lat-ns host-r)))
+          (cons 'pim-lat-ns   (cdr (assoc 'lat-ns pim-r)))
+          (cons 'pdes-exact   (cdr (assoc 'exact pdes-r))))))
