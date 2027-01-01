@@ -224,7 +224,7 @@
            (th (sim:register-handler!
                  (lambda (tick p)
                    (mc:tick! mc tick)
-                   (if (or (pair? (vector-ref mc 3)) (pair? (vector-ref mc 4)) (vector-ref mc 9))
+                   (if (or (pair? (vector-ref mc 3)) (pair? (vector-ref mc 4)))
                        (sim:schedule 1 (vector-ref th-box 0) #f)
                        (vector-set! mc 12 #f))))))
       (vector-set! th-box 0 th)

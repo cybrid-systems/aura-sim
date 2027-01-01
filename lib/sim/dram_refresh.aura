@@ -1,0 +1,182 @@
+;; lib/sim/dram_refresh.aura — Cycle-accurate DRAM refresh manager (all-bank, per-bank, postpone/pull-in)
+;;
+;; Hooks directly into mem_controller via mc:set-pre-tick-hook! and issues PREab/REFab or PRE/REFpb
+;; through lib/sim/dram_device, blocking conflicting requests for exact JEDEC tRFC / tRFCpb cycles.
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+
+(export sim:dram-refresh-module-info
+        refresh:make-config refresh:make refresh:attach!
+        refresh:tick! refresh:stats refresh:theoretical-overhead refresh:measured-overhead)
+
+(define (sim:dram-refresh-module-info)
+  (list "dram_refresh" "JEDEC tREFI all-bank and per-bank DRAM refresh manager with postpone and pull-in"))
+
+;; ── Config: #(ref-cfg mode max-postpone max-pull-in) ──
+;; mode: 'all-bank | 'per-bank
+(define (refresh:make-config mode max-postpone max-pull-in)
+  (vector 'ref-cfg
+          (if (eq? mode 'per-bank) 'per-bank 'all-bank)
+          (if (>= max-postpone 1) max-postpone 8)
+          (if (>= max-pull-in 0) max-pull-in 0)))
+
+;; ── Refresh manager state (13-slot vector) ──
+;; 0: 'sim-refresh  1: mc  2: cfg  3: interval (tREFI or tREFIpb)  4: duration (tRFC or tRFCpb)
+;; 5: next-ref-tick  6: pending-debt  7: pull-in-credit
+;; 8: pb-bank-cursor (round-robin across bg*bk)  9: ref-count  10: busy-cycles
+;; 11: postponed-count  12: pulled-in-count
+(define (refresh:make mc cfg)
+  (let* ((tbl (mc:timing-table mc))
+         (tv (dram:timing-vec tbl))
+         (mode (vector-ref cfg 1))
+         (interval (if (eq? mode 'per-bank) (vector-ref tv 21) (vector-ref tv 20)))
+         (dur      (if (eq? mode 'per-bank) (vector-ref tv 19) (vector-ref tv 18))))
+    (vector 'sim-refresh mc cfg interval dur interval 0 0 0 0 0 0 0)))
+
+;; Try to issue a single refresh on (ch=0, rk=0) — precharging first if needed.
+;; Returns #t if a PRE/PREab/REFab/REFpb command was issued this cycle, #f otherwise.
+(define (refresh-try-issue! rm dev tick)
+  (let* ((cfg (vector-ref rm 2))
+         (mode (vector-ref cfg 1))
+         (tbl (dram-dev:timing-table dev))
+         (ov (dram:org-vec tbl))
+         (n-bg (vector-ref ov 2))
+         (n-bk (vector-ref ov 3)))
+    (if (eq? mode 'all-bank)
+        (let ((chk (dram-dev:can-issue? dev tick 'REFab 0 0 0 0 0)))
+          (if (eq? chk #t)
+              (begin
+                (dram-dev:issue! dev tick 'REFab 0 0 0 0 0)
+                (vector-set! rm 9 (+ (vector-ref rm 9) 1))
+                (vector-set! rm 10 (+ (vector-ref rm 10) (vector-ref rm 4)))
+                'ref)
+              (if (eq? (cdr chk) 'rank-not-idle-for-REFab)
+                  (if (eq? (dram-dev:can-issue? dev tick 'PREab 0 0 0 0 0) #t)
+                      (begin (dram-dev:issue! dev tick 'PREab 0 0 0 0 0) 'pre)
+                      #f)
+                  #f)))
+        ;; Per-bank refresh: rotate through (bg, bk)
+        (let* ((cur (vector-ref rm 8))
+               (tot-b (* n-bg n-bk))
+               (bg (quotient cur n-bk))
+               (bk (remainder cur n-bk))
+               (chk (dram-dev:can-issue? dev tick 'REFpb 0 0 bg bk 0)))
+          (if (eq? chk #t)
+              (begin
+                (dram-dev:issue! dev tick 'REFpb 0 0 bg bk 0)
+                (vector-set! rm 8 (remainder (+ cur 1) tot-b))
+                (vector-set! rm 9 (+ (vector-ref rm 9) 1))
+                (vector-set! rm 10 (+ (vector-ref rm 10) (vector-ref rm 4)))
+                'ref)
+              (if (eq? (cdr chk) 'bank-not-idle-for-REFpb)
+                  (if (eq? (dram-dev:can-issue? dev tick 'PRE 0 0 bg bk 0) #t)
+                      (begin (dram-dev:issue! dev tick 'PRE 0 0 bg bk 0) 'pre)
+                      #f)
+                  #f))))))
+
+;; Per-cycle refresh hook invoked by mem_controller before normal scheduling
+(define (refresh:tick! rm mc tick)
+  (let* ((cfg (vector-ref rm 2))
+         (max-post (vector-ref cfg 2))
+         (max-pull (vector-ref cfg 3))
+         (interval (vector-ref rm 3))
+         (dev (mc:device mc)))
+    ;; Accumulate refresh debt every tREFI / tREFIpb ticks
+    (let acc-loop ()
+      (if (>= tick (vector-ref rm 5))
+          (begin
+            (vector-set! rm 5 (+ (vector-ref rm 5) interval))
+            (if (> (vector-ref rm 7) 0)
+                (vector-set! rm 7 (- (vector-ref rm 7) 1))
+                (vector-set! rm 6 (+ (vector-ref rm 6) 1)))
+            (acc-loop))
+          #f))
+    (let ((debt (vector-ref rm 6))
+          (idle? (mc:idle? mc)))
+      (cond
+        ;; Mandatory refresh: debt hit max-postpone limit -> preempt demand traffic!
+        ((>= debt max-post)
+         (let ((r (refresh-try-issue! rm dev tick)))
+           (if (eq? r 'ref) (begin (vector-set! rm 6 (- debt 1)) #t) (if (eq? r 'pre) #t #f))))
+        ;; Opportunistic debt paydown when idle (or normal priority if max-post == 1)
+        ((and (> debt 0) idle?)
+         (let ((r (refresh-try-issue! rm dev tick)))
+           (if (eq? r 'ref) (begin (vector-set! rm 6 (- debt 1)) #t) (if (eq? r 'pre) #t #f))))
+        ;; Demand traffic present with debt < max-postpone -> postpone refresh!
+        ((and (> debt 0) (not idle?))
+         (vector-set! rm 11 (+ (vector-ref rm 11) 1))
+         #f)
+        ;; Pull-in when idle and pull-in enabled
+        ((and (= debt 0) idle? (> max-pull 0) (< (vector-ref rm 7) max-pull)
+              (>= tick (- (vector-ref rm 5) (quotient interval 2))))
+         (let ((r (refresh-try-issue! rm dev tick)))
+           (if (eq? r 'ref)
+               (begin
+                 (vector-set! rm 7 (+ (vector-ref rm 7) 1))
+                 (vector-set! rm 12 (+ (vector-ref rm 12) 1))
+                 #t)
+               (if (eq? r 'pre) #t #f))))
+        (else #f)))))
+
+(define (refresh:attach! rm)
+  (let* ((mc (vector-ref rm 1))
+         (cfg (vector-ref rm 2))
+         (max-pull (vector-ref cfg 3))
+         (intv (vector-ref rm 3))
+         (w-box (vector 0))
+         (wake-h (sim:register-handler!
+                   (lambda (tick payload)
+                     (refresh:tick! rm mc tick)
+                     ;; If debt still > 0 (e.g., PREab just issued, waiting tRP for REFab), wake after 1 cycle via mc:start!
+                     (if (> (vector-ref rm 6) 0)
+                         (sim:schedule 1 (vector-ref w-box 0) #f)
+                         (let* ((nxt (vector-ref rm 5))
+                                (target (if (and (> max-pull 0) (< (vector-ref rm 7) max-pull))
+                                            (let ((pi (- nxt (quotient intv 2))))
+                                              (if (> pi tick) pi nxt))
+                                            nxt)))
+                           (if (> target tick)
+                               (sim:schedule-at target (vector-ref w-box 0) #f)
+                               (sim:schedule 1 (vector-ref w-box 0) #f))))))))
+    (vector-set! w-box 0 wake-h)
+    (mc:set-pre-tick-hook! mc (lambda (m tick) (refresh:tick! rm m tick)))
+    (let ((first-t (if (> max-pull 0) (quotient intv 2) intv)))
+      (sim:schedule-at first-t wake-h #f))
+    rm))
+
+;; Theoretical refresh overhead = tRFC / tREFI (all-bank) or tRFCpb / (tREFIpb * num-banks) (per-bank)
+(define (refresh:theoretical-overhead rm)
+  (let* ((cfg (vector-ref rm 2))
+         (mode (vector-ref cfg 1))
+         (dur (vector-ref rm 4))
+         (intv (vector-ref rm 3)))
+    (if (eq? mode 'all-bank)
+        (/ (* dur 1.0) intv)
+        (let* ((ov (dram:org-vec (mc:timing-table (vector-ref rm 1))))
+               (nb (* (vector-ref ov 2) (vector-ref ov 3))))
+          (/ (* dur 1.0) (* intv nb))))))
+
+(define (refresh:measured-overhead rm total-cycles)
+  (if (> total-cycles 0)
+      (let* ((cfg (vector-ref rm 2))
+             (mode (vector-ref cfg 1))
+             (busy (vector-ref rm 10)))
+        (if (eq? mode 'all-bank)
+            (/ (* busy 1.0) total-cycles)
+            (let* ((ov (dram:org-vec (mc:timing-table (vector-ref rm 1))))
+                   (nb (* (vector-ref ov 2) (vector-ref ov 3))))
+              (/ (* busy 1.0) (* total-cycles nb)))))
+      0.0))
+
+(define (refresh:stats rm total-cycles)
+  (list (cons 'mode (vector-ref (vector-ref rm 2) 1))
+        (cons 'ref-count (vector-ref rm 9))
+        (cons 'busy-cycles (vector-ref rm 10))
+        (cons 'postponed-ticks (vector-ref rm 11))
+        (cons 'pulled-in (vector-ref rm 12))
+        (cons 'theoretical-overhead (refresh:theoretical-overhead rm))
+        (cons 'measured-overhead (refresh:measured-overhead rm total-cycles))))

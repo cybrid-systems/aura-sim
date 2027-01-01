@@ -185,6 +185,7 @@
                               (bs (bank-sync-state! b tick)))
                          (cond
                            ((eq? bs 'refreshing) (cons 'violation 'bank-refreshing))
+                           ((eq? bs 'precharging) (cons 'violation 'already-precharging))
                            ((or (eq? bs 'active) (eq? bs 'activating))
                             (cond
                               ((< (- tick (vector-ref b 3)) tRAS) (cons 'violation 'tRAS))

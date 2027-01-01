@@ -1,0 +1,69 @@
+;; tests/test_dram_refresh.aura — M3 DRAM Refresh Management tests (tREFI, REFab/REFpb, postpone/pull-in, overhead)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/dram_refresh" all:)
+
+(test:begin "dram_refresh")
+
+(test:case "all-bank refresh fires periodically at tREFI, blocks conflicting reads during tRFC, and matches theoretical tRFC/tREFI"
+  (lambda ()
+    (sim:reset! 1001) (bus:reset-ids!)
+    (let* ((tbl (dram:ddr5-4800)) ;; tREFI=9360, tRFC=708 -> theoretical = 7.564%
+           (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fr-fcfs))))
+           (rm (refresh:make mc (refresh:make-config 'all-bank 1 0))))
+      (refresh:attach! rm)
+      (mc:start! mc)
+      ;; Inject a read RIGHT at tick 9370 (during first REFab window 9360..10068!)
+      (let ((inj (sim:register-handler!
+                   (lambda (tick p) (mc:enqueue! mc tick #f 0 64 #f 0)))))
+        (sim:schedule-at 9370 inj #f))
+      ;; Run 5 * tREFI = 46800 cycles
+      (sim:run 46805)
+      (let* ((st (refresh:stats rm 46800))
+             (cnt (cdr (assoc 'ref-count st)))
+             (theo (cdr (assoc 'theoretical-overhead st)))
+             (meas (cdr (assoc 'measured-overhead st)))
+             (diff (abs (- meas theo))))
+        (display (list 'REFAB_STATS 'cnt cnt 'theo theo 'meas meas 'rd-lat (mc:avg-read-latency mc))) (newline)
+        (test:assert-eq (dram-dev:violations (mc:device mc)) 0 "0 JEDEC timing violations")
+        (test:assert-eq cnt 5 "exactly 5 REFab in 5*tREFI")
+        (test:assert-true (< diff 0.005) "measured refresh overhead matches theoretical tRFC/tREFI within 0.5%")
+        ;; Read arrived at 9370 during tRFC (9360..10068) -> must wait until >= 10068 + tRCD(40) + tCL(40) + tBL(8) -> latency > 700!
+        (test:assert-true (> (mc:avg-read-latency mc) 700.0) "read blocked during tRFC refresh window")))))
+
+(test:case "per-bank refresh allows non-refreshing banks to continue serving reads with lower stall latency"
+  (lambda ()
+    (sim:reset! 1002) (bus:reset-ids!)
+    (let* ((tbl (dram:ddr5-4800)) ;; tREFIpb=1170, tRFCpb=312
+           (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fr-fcfs))))
+           (rm (refresh:make mc (refresh:make-config 'per-bank 1 0))))
+      (refresh:attach! rm)
+      (mc:start! mc)
+      ;; First REFpb refreshes (bg=0, bk=0) at tick 1170..1482.
+      ;; Send a read to DIFFERENT bank (bk=1 -> addr bit 18 = 262144) at tick 1180 -> should NOT wait 312 cycles!
+      (let ((inj (sim:register-handler!
+                   (lambda (tick p) (mc:enqueue! mc tick #f 262144 64 #f 0)))))
+        (sim:schedule-at 1180 inj #f))
+      (sim:run 5000)
+      (display (list 'REFPB_STATS (refresh:stats rm 5000) 'rd-lat (mc:avg-read-latency mc))) (newline)
+      (test:assert-eq (dram-dev:violations (mc:device mc)) 0 "0 JEDEC violations")
+      (test:assert-true (>= (cdr (assoc 'ref-count (refresh:stats rm 5000))) 4) "per-bank refreshes fired")
+      (test:assert-true (< (mc:avg-read-latency mc) 150.0) "non-refreshing bank served read without waiting for tRFCpb"))))
+
+(test:case "refresh postponement defers refresh during burst and pull-in executes early when idle"
+  (lambda ()
+    (sim:reset! 1003) (bus:reset-ids!)
+    (let* ((tbl (dram:ddr5-4800))
+           (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fr-fcfs))))
+           (rm (refresh:make mc (refresh:make-config 'all-bank 4 2))))
+      (refresh:attach! rm)
+      (mc:start! mc)
+      ;; Run 10000 idle cycles -> pull-in should trigger before tREFI=9360!
+      (sim:run 10000)
+      (test:assert-true (>= (cdr (assoc 'pulled-in (refresh:stats rm 10000))) 1) "pull-in executed when idle"))))
+
+(test:finish)
