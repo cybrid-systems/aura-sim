@@ -79,4 +79,16 @@
 (assert-true! "sieve_heldout exact checksum SIEVE_CHK=0x8c4c" (string=? (a64se:res-stdout r-sieve) "SIEVE_CHK=0x8c4c\n"))
 (assert-true! "sieve_heldout >= 1.6M insts" (>= (a64se:res-insts r-sieve) 1600000))
 (display (string-append "[PASS] sieve_heldout.elf: insts=" (number->string (a64se:res-insts r-sieve)) " MIPS=" (number->string (a64se:res-mips r-sieve)) " stdout=" (a64se:res-stdout r-sieve)))
+
+;; 5. Register-indexed STRB/LDRB/LDRSW + post-index STRB + SBFIZ lockstep on qsort_heldout.elf
+(define r-qsort (a64se:run-elf! eng "workloads/arm64/qsort_heldout.elf" 5000000))
+(define i-qsort (run-interp-elf "workloads/arm64/qsort_heldout.elf" 5000000))
+(assert-eq! "qsort_heldout halt=1 (exit)" (a64se:res-halt r-qsort) 1)
+(assert-eq! "qsort_heldout exit=0"        (a64se:res-exit r-qsort) 0)
+(assert-true! "qsort_heldout exact checksum QSORT_CHK=0xa7befbd5" (string=? (a64se:res-stdout r-qsort) "QSORT_CHK=0xa7befbd5\n"))
+(assert-true! "qsort_heldout stdout lockstep" (string=? (a64se:res-stdout r-qsort) (caddr i-qsort)))
+(assert-eq!   "qsort_heldout insts lockstep"  (a64se:res-insts r-qsort) (car i-qsort))
+(display (string-append "[PASS] qsort_heldout.elf: insts=" (number->string (a64se:res-insts r-qsort))
+                        " MIPS=" (number->string (a64se:res-mips r-qsort))
+                        " lockstep=EXACT stdout=" (a64se:res-stdout r-qsort)))
 (display "PASS: test_arm64_csub_se\n")
