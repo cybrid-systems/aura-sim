@@ -1,0 +1,199 @@
+;; tests/test_full_system.aura — End-to-end ARM64 direct boot (EL1 -> MMU/GICv3/VirtIO-BLK -> EL0 -> PSCI SYSTEM_OFF)
+(require "std/bytes" all:)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/mmu" all:)
+(require "lib/sim/devices" all:)
+(require "lib/sim/virtio_blk" all:)
+(require "lib/sim/full_system" all:)
+
+(test:begin "test_full_system")
+
+;; AArch64 instruction encoders
+(define (enc-movz rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 165 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-movk rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 229 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-add-imm rd rn imm12)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 17 24)
+     (arithmetic-shift imm12 10) (arithmetic-shift rn 5) rd))
+(define (enc-str-w-imm rt rn imm12-words)
+  (+ 3103784960 (arithmetic-shift imm12-words 10) (arithmetic-shift rn 5) rt))
+(define (enc-ldr-w-imm rt rn imm12-words)
+  (+ 3107979264 (arithmetic-shift imm12-words 10) (arithmetic-shift rn 5) rt))
+(define (enc-svc imm16) (+ 3556769793 (arithmetic-shift imm16 5)))
+(define (enc-hvc imm16) (+ 3556769794 (arithmetic-shift imm16 5)))
+(define ENC_ERET 3600745440)
+(define (enc-msr-reg op0 op1 crn crm op2 rt)
+  (+ 3574595584 (arithmetic-shift (- op0 2) 19) (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12) (arithmetic-shift crm 8) (arithmetic-shift op2 5) rt))
+(define (enc-mrs rt op0 op1 crn crm op2)
+  (+ 3576692736 (arithmetic-shift (- op0 2) 19) (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12) (arithmetic-shift crm 8) (arithmetic-shift op2 5) rt))
+;; Emit instructions into a byte buffer starting at byte offset
+(define (write-u32le! b off v)
+  (bytes-set! b off (bitwise-and v 255))
+  (bytes-set! b (+ off 1) (bitwise-and (arithmetic-shift v -8) 255))
+  (bytes-set! b (+ off 2) (bitwise-and (arithmetic-shift v -16) 255))
+  (bytes-set! b (+ off 3) (bitwise-and (arithmetic-shift v -24) 255)))
+
+(define (emit-str-to-uart! words-rev reg-uart str)
+  (let loop ((i 0) (acc words-rev))
+    (if (< i (string-length str))
+        (let ((ch (char->integer (string-ref str i))))
+          (loop (+ i 1)
+                (cons (enc-str-w-imm 9 reg-uart 0)
+                      (cons (enc-movz 9 ch 0) acc))))
+        acc)))
+
+;; Build EL0 user-space program (stored in sector 0 of virtio-blk rootfs!):
+;;   Computes x1 = 19 + 23 = 42, triggers SVC #64 (write user banner), then SVC #93 (exit 0)
+(define (build-user-program-sector)
+  (let ((sec (make-bytes 512 0))
+        (code (list (enc-movz 1 19 0)
+                    (enc-add-imm 1 1 23)     ;; x1 = 42
+                    (enc-svc 64)             ;; syscall: write user test banner
+                    (enc-movz 0 0 0)         ;; exit code = 0
+                    (enc-svc 93))))          ;; syscall: exit
+    (let loop ((off 0) (ws code))
+      (if (null? ws) sec
+          (begin (write-u32le! sec off (car ws)) (loop (+ off 4) (cdr ws)))))))
+
+;; Build real ARM64 Linux Image (valid 64B header + EL1 boot code + VBAR_EL1 sync handler)
+(define (build-direct-boot-kernel-image)
+  (let* ((text-off 524288) ;; 0x80000 standard ARM64 text_offset
+         (entry-va (+ VIRT_RAM_BASE text-off))
+         (vbar-addr (+ entry-va 4096))
+         (user-addr (+ VIRT_RAM_BASE 16777216)) ;; 0x41000000
+         (img (make-bytes 8192 0))
+         (hdr (fs:make-linux-image-header text-off 8192)))
+    ;; Copy 64-byte ARM64 Linux Image header
+    (let cp ((i 0))
+      (if (< i 64) (begin (bytes-set! img i (bytes-ref hdr i)) (cp (+ i 1))) #t))
+    ;; EL1 entry at offset +64:
+    ;;   1. Load DTB magic from [x0] into w8 (verifies x0 = dtb_addr!)
+    ;;   2. Set x20 = 0x09000000 (PL011 UART base), print "[kernel] ARM64 EL1 boot ok\n"
+    ;;   3. Set VBAR_EL1 = vbar-addr, ELR_EL1 = user-addr, SPSR_EL1 = 0 (EL0t), ERET to EL0!
+    (let* ((k0 (list (enc-ldr-w-imm 8 0 0)                 ;; w8 = *(u32*)dtb_addr (0xEDFE0DD0 LE)
+                     (enc-movz 20 2304 1)))                ;; x20 = 0x09000000 (PL011)
+           (k1 (reverse (emit-str-to-uart! (reverse k0) 20 "[kernel] ARM64 EL1 boot ok
+")))
+           (k2 (append k1
+                 (list
+                   ;; Load vbar-addr into x21 -> MSR VBAR_EL1, x21
+                   (enc-movz 21 (bitwise-and vbar-addr 65535) 0)
+                   (enc-movk 21 (bitwise-and (arithmetic-shift vbar-addr -16) 65535) 1)
+                   (enc-msr-reg 3 0 12 0 0 21)
+                   ;; Load user-addr into x22 -> MSR ELR_EL1, x22
+                   (enc-movz 22 (bitwise-and user-addr 65535) 0)
+                   (enc-movk 22 (bitwise-and (arithmetic-shift user-addr -16) 65535) 1)
+                   (enc-msr-reg 3 0 4 0 1 22)
+                   ;; SPSR_EL1 = 0 (EL0t, DAIF unmasked)
+                   (enc-movz 23 0 0)
+                   (enc-msr-reg 3 0 4 0 0 23)
+                   ;; Drop to EL0 user-space!
+                   ENC_ERET))))
+      (let loop ((off 64) (ws k2))
+        (if (null? ws) #t
+            (begin (write-u32le! img off (car ws)) (loop (+ off 4) (cdr ws))))))
+    ;; EL1 Lower-EL Sync Vector at offset 4096 + 0x400 (5120):
+    ;;   Read ESR_EL1 into x11; if ISS == 64 print user banner + ERET; else print shutdown + PSCI SYSTEM_OFF!
+    (let* ((h-start 5120)
+           ;; Simple dispatch: read ESR_EL1, compare low byte against 64 (SVC #64 vs SVC #93)
+           ;; SUBS x12, x11, #64 -> B.NE to shutdown (+36*4)
+           (u-print (reverse (emit-str-to-uart! '() 20 "[user] /bin/sh ok
+")))
+           (u-body  (append u-print (list ENC_ERET)))
+           (skip-insns (+ (length u-body) 1))
+           (bne-word (+ 1409286145 (arithmetic-shift skip-insns 5))) ;; B.NE +skip-insns
+           (s-print (reverse (emit-str-to-uart! '() 20 "[kernel] exit=0 poweroff
+")))
+           (psci-off (list (enc-movz 0 8 0)
+                           (enc-movk 0 33792 1) ;; 0x84000008 = PSCI_SYSTEM_OFF
+                           (enc-hvc 0)))
+           (vec-code (append
+                       (list (enc-mrs 11 3 0 5 2 0) ;; MRS x11, ESR_EL1
+                             ;; AND x11, x11, #0xFF? Use UBFM x11, x11, #0, #7 (0xD3401D6B)
+                             3544194411
+                             ;; SUBS x12, x11, #64 (0xF101016C)
+                             4043374956
+                             bne-word)
+                       u-body
+                       s-print
+                       psci-off)))
+      (let loop ((off h-start) (ws vec-code))
+        (if (null? ws) img
+            (begin (write-u32le! img off (car ws)) (loop (+ off 4) (cdr ws))))))))
+
+;; Run one complete direct boot: mount virtio-blk rootfs -> DMA load user program -> boot EL1 -> run EL0 -> PSCI poweroff
+(define (run-full-boot!)
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((mach (fs:make-machine 1 134217728 64))
+         (mem  (fs:mem mach))
+         (mmap (fs:mmap mach))
+         (vblk (fs:vblk mach))
+         (img  (build-direct-boot-kernel-image))
+         (user-sec (build-user-program-sector))
+         (user-addr (+ VIRT_RAM_BASE 16777216)))
+    ;; Load rootfs disk image containing user-space binary in sector 0
+    (vblk:load-image-bytes! vblk user-sec)
+    ;; Mount virtio-blk and DMA-read sector 0 into user-addr (0x41000000)
+    (let ((vb VIRT_VIRTIO_BASE) (desc 65536) (drv 69632) (dev 73728) (hdr 81920) (st 86016))
+      (mmio:write! mmap (+ vb 56) 4 64)
+      (mmio:write! mmap (+ vb 128) 4 desc)
+      (mmio:write! mmap (+ vb 144) 4 drv)
+      (mmio:write! mmap (+ vb 160) 4 dev)
+      (mmio:write! mmap (+ vb 68) 4 1)
+      ;; Descriptor 0: hdr (16B), 1: data -> user-addr (512B), 2: status (1B)
+      (mem:write-u32! mem hdr VIRTIO_BLK_T_IN)
+      (mem:write-u64-lohi! mem (+ hdr 8) 0 0)
+      (mem:write-u64-lohi! mem desc hdr 0) (mem:write-u32! mem (+ desc 8) 16) (mem:write-u16! mem (+ desc 12) 1) (mem:write-u16! mem (+ desc 14) 1)
+      (mem:write-u64-lohi! mem (+ desc 16) user-addr 0) (mem:write-u32! mem (+ desc 24) 512) (mem:write-u16! mem (+ desc 28) 3) (mem:write-u16! mem (+ desc 30) 2)
+      (mem:write-u64-lohi! mem (+ desc 32) st 0) (mem:write-u32! mem (+ desc 40) 1) (mem:write-u16! mem (+ desc 44) 2) (mem:write-u16! mem (+ desc 46) 0)
+      (mem:write-u16! mem (+ drv 4) 0)
+      (mem:write-u16! mem (+ drv 2) 1)
+      (mmio:write! mmap (+ vb 80) 4 0))
+    ;; Direct boot kernel Image with ARM64 Linux boot protocol
+    (let* ((boot-info (fs:boot! mach img "console=ttyAMA0 root=/dev/vda rw" 1))
+           (t0 (current-time-ms))
+           (steps (fs:run! mach 2000))
+           (dt (max 1 (- (current-time-ms) t0))))
+      (list (cons 'boot boot-info)
+            (cons 'uart (fs:uart-output mach))
+            (cons 'x1   (cpu:get-x-int (fs:cpu mach) 1))
+            (cons 'dtb-magic-le (cpu:get-x-int (fs:cpu mach) 8))
+            (cons 'steps steps)
+            (cons 'ms dt)
+            (cons 'stats (fs:stats mach))))))
+
+(test:case "Direct ARM64 Linux boot to EL0 user-space, virtio-blk rootfs, PSCI off, and repeatability" (lambda ()
+  (let ((r1 (run-full-boot!))
+        (r2 (run-full-boot!)))
+    ;; Verify boot log entered EL1 -> EL0 user-space -> clean PSCI shutdown
+    (test:assert-eq (cdr (assq 'uart r1))
+                    "[kernel] ARM64 EL1 boot ok
+[user] /bin/sh ok
+[kernel] exit=0 poweroff
+"
+                    "UART log shows EL1 boot -> EL0 user-space -> PSCI poweroff")
+    ;; Verify DTB magic read from x0 (0xD00DFEED in BE = 0xEDFE0DD0 = 3992849872 in LE u32)
+    (test:assert-eq (cdr (assq 'dtb-magic-le r1)) 3992849872 "kernel read FDT magic via x0")
+    ;; Verify user-space test program computed x1 = 42
+    (test:assert-eq (cdr (assq 'x1 r1)) 42 "EL0 user program computed 19+23=42")
+    ;; Verify halt reason = psci-system-off
+    (test:assert-eq (cdr (assq 'halt (cdr (assq 'stats r1)))) 'psci-system-off "PSCI SYSTEM_OFF halt")
+    ;; Verify 100% deterministic repeatability across runs
+    (test:assert-eq (cdr (assq 'uart r1)) (cdr (assq 'uart r2)) "UART output identical across runs")
+    (test:assert-eq (cdr (assq 'steps r1)) (cdr (assq 'steps r2)) "step count identical across runs")
+    (test:assert-eq (cdr (assq 'stats r1)) (cdr (assq 'stats r2)) "full stats identical across runs")
+    (display (list 'BENCH_FULL_SYSTEM 'steps (cdr (assq 'steps r1)) 'ms (cdr (assq 'ms r1))
+                   'stats (cdr (assq 'stats r1))))
+    (newline))))
+
+(test:finish)

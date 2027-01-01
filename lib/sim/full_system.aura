@@ -1,0 +1,173 @@
+;; lib/sim/full_system.aura — Direct ARM64 Linux Boot Full-System Machine
+;;
+;; Follows the official ARM64 Linux boot convention (Documentation/arch/arm64/booting.rst)
+;; and QEMU ARM64 'virt' machine layout without firmware (TF-A/U-Boot optional):
+;;   - Loads ARM64 Linux Image (validates 64-byte header magic 0x644D5241 "ARM\x64")
+;;   - Places generated FDT/DTB v17 in RAM and passes physical address in x0 (x1=x2=x3=0)
+;;   - Enters kernel at EL1h with SCTLR_EL1.M=0 and DAIF masked
+;;   - Wires PL011 UART, GICv3, Generic Timer, PSCI v1.1, VirtIO-MMIO block rootfs (DMA port),
+;;     Stage-1 4KB MMU, and deterministic external input log.
+
+(require "std/bytes" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/mmu" all:)
+(require "lib/sim/devices" all:)
+(require "lib/sim/virtio_blk" all:)
+
+(export sim:full-system-module-info
+        ARM64_IMAGE_MAGIC
+        fs:parse-linux-image-header fs:make-linux-image-header
+        fs:make-machine fs:load-linux-image! fs:boot!
+        fs:cpu fs:sys fs:mem fs:mmu fs:mmap fs:gic fs:uart fs:timer fs:psci fs:vblk fs:extlog
+        fs:step! fs:run! fs:uart-output fs:stats)
+
+(define (sim:full-system-module-info)
+  (list "full_system" "ARM64 direct Linux boot full-system machine (QEMU virt compatible)"))
+
+;; "ARM\x64" little-endian u32 = 0x644D5241 = 1682788929
+(define ARM64_IMAGE_MAGIC 1682788929)
+
+(define (fs-read-u32le b off)
+  (+ (bytes-ref b off)
+     (arithmetic-shift (bytes-ref b (+ off 1)) 8)
+     (arithmetic-shift (bytes-ref b (+ off 2)) 16)
+     (arithmetic-shift (bytes-ref b (+ off 3)) 24)))
+
+(define (fs-write-u32le! b off v)
+  (bytes-set! b off (bitwise-and v 255))
+  (bytes-set! b (+ off 1) (bitwise-and (arithmetic-shift v -8) 255))
+  (bytes-set! b (+ off 2) (bitwise-and (arithmetic-shift v -16) 255))
+  (bytes-set! b (+ off 3) (bitwise-and (arithmetic-shift v -24) 255)))
+
+;; Build a valid 64-byte ARM64 Linux Image header (code0 = B +64 = 0x14000010)
+(define (fs:make-linux-image-header text-offset image-size)
+  (let ((hdr (make-bytes 64 0)))
+    (fs-write-u32le! hdr 0 335544336) ;; B +0x40 (skip 64-byte header to entry)
+    (fs-write-u32le! hdr 8 text-offset)
+    (fs-write-u32le! hdr 16 image-size)
+    (fs-write-u32le! hdr 24 10)       ;; flags: LE, 4K pages, anywhere
+    (fs-write-u32le! hdr 56 ARM64_IMAGE_MAGIC)
+    hdr))
+
+(define (fs:parse-linux-image-header img-bytes)
+  (if (< (bytes-length img-bytes) 64)
+      (error "fs:parse-linux-image-header: image smaller than 64 bytes")
+      #t)
+  (let ((magic (fs-read-u32le img-bytes 56)))
+    (if (not (= magic ARM64_IMAGE_MAGIC))
+        (error "fs:parse-linux-image-header: invalid ARM64 Image magic (expected 0x644D5241)")
+        #t)
+    (list (cons 'code0       (fs-read-u32le img-bytes 0))
+          (cons 'text-offset (fs-read-u32le img-bytes 8))
+          (cons 'image-size  (fs-read-u32le img-bytes 16))
+          (cons 'flags       (fs-read-u32le img-bytes 24))
+          (cons 'magic       magic))))
+
+;; ── Full-System Machine vector (13 slots) ──
+;;  0: 'fs-machine
+;;  1: cpu   2: sys   3: mem   4: mmu   5: mmap
+;;  6: gic   7: uart  8: timer 9: psci 10: vblk
+;; 11: extlog 12: ram-size
+(define (fs:make-machine . args)
+  (let* ((n-cpus   (if (>= (length args) 1) (car args) 1))
+         (ram-size (if (>= (length args) 2) (cadr args) 134217728)) ;; 128 MB default
+         (disk-sec (if (>= (length args) 3) (caddr args) 256))
+         (mem  (mem:make))
+         (c    (cpu:make mem))
+         (s    (sys:attach! c (sys:make 0)))
+         (m    (mmu:attach! c s (mmu:make 32 64 4)))
+         (mmap (mmio:make-map))
+         (gic  (gic:make n-cpus))
+         (uart (pl011:make gic IRQ_PL011))
+         (tmr  (timer:make gic 0 62500000))
+         (psci (psci:make-handler))
+         (vblk (vblk:make mem gic IRQ_VIRTIO_BASE disk-sec 2))
+         (elog (extlog:make)))
+    (dev:register-virt-mmio! mmap gic uart)
+    (vblk:attach-mmio! vblk mmap VIRT_VIRTIO_BASE)
+    (dev:wire-sysregs! c s gic tmr psci)
+    ;; Wire MMIO router transparently into guest physical memory
+    (mem:set-mmio! mem
+      (lambda (addr sz) (mmio:read! mmap addr sz))
+      (lambda (addr sz val) (mmio:write! mmap addr sz val)))
+    (vector 'fs-machine c s mem m mmap gic uart tmr psci vblk elog ram-size)))
+
+(define (fs:cpu m)    (vector-ref m 1))
+(define (fs:sys m)    (vector-ref m 2))
+(define (fs:mem m)    (vector-ref m 3))
+(define (fs:mmu m)    (vector-ref m 4))
+(define (fs:mmap m)   (vector-ref m 5))
+(define (fs:gic m)    (vector-ref m 6))
+(define (fs:uart m)   (vector-ref m 7))
+(define (fs:timer m)  (vector-ref m 8))
+(define (fs:psci m)   (vector-ref m 9))
+(define (fs:vblk m)   (vector-ref m 10))
+(define (fs:extlog m) (vector-ref m 11))
+(define (fs:uart-output m) (pl011:tx-output (vector-ref m 7)))
+
+;; Load ARM64 Linux Image into guest RAM at VIRT_RAM_BASE + text_offset
+(define (fs:load-linux-image! mach img-bytes)
+  (let* ((hdr (fs:parse-linux-image-header img-bytes))
+         (toff (cdr (assq 'text-offset hdr)))
+         (load-addr (+ VIRT_RAM_BASE toff))
+         (mem (fs:mem mach))
+         (n (bytes-length img-bytes)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (mem:write-u8! mem (+ load-addr i) (bytes-ref img-bytes i))
+                 (loop (+ i 1)))
+          (list (cons 'entry load-addr) (cons 'size n) (cons 'header hdr))))))
+
+;; Direct boot per ARM64 Linux convention:
+;;   - Loads kernel Image, builds & loads FDT/DTB v17 at VIRT_RAM_BASE + 0x04000000 (64MB)
+;;   - Sets x0 = dtb_addr, x1 = x2 = x3 = 0, EL1h, MMU off, DAIF masked, PC = entry
+(define (fs:boot! mach img-bytes bootargs . args)
+  (let* ((n-cpus (if (null? args) 1 (car args)))
+         (info (fs:load-linux-image! mach img-bytes))
+         (entry (cdr (assq 'entry info)))
+         (dtb-addr (+ VIRT_RAM_BASE 67108864)) ;; 0x44000000
+         (dtb (fdt:build-virt-dtb n-cpus (vector-ref mach 12) bootargs))
+         (dtb-len (fdt:load-into-mem! (fs:mem mach) dtb-addr dtb))
+         (c (fs:cpu mach))
+         (s (fs:sys mach)))
+    (sys:set-el! c s 1 1)
+    (sys:set-daif! s 15)
+    (sys:write-reg-int! c s SYSREG_SCTLR_EL1 12912696) ;; M=0
+    (cpu:set-x-int! c 0 dtb-addr)
+    (cpu:set-x-int! c 1 0)
+    (cpu:set-x-int! c 2 0)
+    (cpu:set-x-int! c 3 0)
+    (cpu:set-pc! c entry)
+    (list (cons 'entry entry) (cons 'dtb-addr dtb-addr) (cons 'dtb-bytes dtb-len))))
+
+(define (fs:step! mach)
+  (let ((c (fs:cpu mach))
+        (s (fs:sys mach))
+        (tmr (fs:timer mach)))
+    (timer:tick! tmr 1)
+    (sys:step! c s)))
+
+(define (fs:run! mach max-steps)
+  (let loop ((n 0))
+    (if (or (>= n max-steps) (cpu:halted? (fs:cpu mach)))
+        n
+        (begin
+          (fs:step! mach)
+          (loop (+ n 1))))))
+
+(define (fs:stats mach)
+  (list (cons 'insts  (cpu:inst-count (fs:cpu mach)))
+        (cons 'halt   (cpu:halt-reason (fs:cpu mach)))
+        (cons 'sys    (sys:stats (fs:sys mach)))
+        (cons 'mmu    (mmu:stats (fs:mmu mach)))
+        (cons 'mmio   (mmio:stats (fs:mmap mach)))
+        (cons 'uart   (pl011:stats (fs:uart mach)))
+        (cons 'gic    (gic:stats (fs:gic mach)))
+        (cons 'timer  (timer:stats (fs:timer mach)))
+        (cons 'psci   (psci:stats (fs:psci mach)))
+        (cons 'vblk   (vblk:stats (fs:vblk mach)))))

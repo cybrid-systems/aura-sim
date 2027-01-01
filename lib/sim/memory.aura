@@ -12,6 +12,7 @@
         mem:read-u64 mem:write-u64!
         mem:read-bytes mem:write-bytes! mem:zero-fill! mem:read-cstr
         mem:brk mem:set-brk! mem:mmap-alloc!
+        mem:set-mmio! mem:pages-hash
         mem:attach-bus-port!)
 
 (define (sim:memory-module-info)
@@ -43,9 +44,14 @@
           (make-vector 64 #f)
           (make-vector 64 #f)
           (make-hash)
-          (make-hash)))
+          (make-hash)
+          #f))
 
 (define (mem:page-count m) (vector-ref m 2))
+(define (mem:pages-hash m) (vector-ref m 1))
+(define (mem:set-mmio! m read-fn write-fn)
+  (vector-set! m 11 (if read-fn (vector read-fn write-fn) #f))
+  #t)
 (define (mem:version m) (vector-ref m 3))
 (define (mem:bump-version! m)
   (let ((v (+ (vector-ref m 3) 1)))
@@ -125,22 +131,28 @@
           np))))
 
 (define (mem:read-u8 m addr)
-  (let* ((pnum (arithmetic-shift addr -12))
+  (let ((mh (vector-ref m 11)))
+    (if (and mh (< addr 268435456) (>= addr 134217728))
+        (let ((v ((vector-ref mh 0) addr 1))) (if v (bitwise-and v 255) 0))
+        (let* ((pnum (arithmetic-shift addr -12))
          (idx (bitwise-and pnum 63))
          (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
                 (vector-ref (vector-ref m 7) idx)
                 (mem:miss-ro m pnum idx))))
-    (if p (bytes-ref p (bitwise-and addr 4095)) 0)))
+    (if p (bytes-ref p (bitwise-and addr 4095)) 0)))))
 
 (define (mem:write-u8! m addr val)
-  (let* ((pnum (arithmetic-shift addr -12))
+  (let ((mh (vector-ref m 11)))
+    (if (and mh (< addr 268435456) (>= addr 134217728))
+        ((vector-ref mh 1) addr 1 (bitwise-and val 255))
+        (let* ((pnum (arithmetic-shift addr -12))
          (idx (bitwise-and pnum 63))
          (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
                 (begin
                   (if (vector-ref (vector-ref m 8) idx) (mem:check-smc! m addr) #f)
                   (vector-ref (vector-ref m 7) idx))
                 (mem:miss-rw m pnum idx))))
-    (bytes-set! p (bitwise-and addr 4095) (bitwise-and val 255))))
+    (bytes-set! p (bitwise-and addr 4095) (bitwise-and val 255))))))
 
 (define (mem:read-u16 m addr)
   (let ((off (bitwise-and addr 4095)))
@@ -171,7 +183,10 @@
           (mem:write-u8! m (+ addr 1) (bitwise-and (arithmetic-shift v -8) 255))))))
 
 (define (mem:read-u32 m addr)
-  (let ((off (bitwise-and addr 4095)))
+  (let ((mh (vector-ref m 11)))
+    (if (and mh (< addr 268435456) (>= addr 134217728))
+        (let ((v ((vector-ref mh 0) addr 4))) (if v (bitwise-and v 4294967295) 0))
+        (let ((off (bitwise-and addr 4095)))
     (if (<= off 4092)
         (let* ((pnum (arithmetic-shift addr -12))
                (idx (bitwise-and pnum 63))
@@ -183,10 +198,13 @@
           (bitwise-ior (mem:read-u8 m addr)
                        (arithmetic-shift (mem:read-u8 m (+ addr 1)) 8))
           (bitwise-ior (arithmetic-shift (mem:read-u8 m (+ addr 2)) 16)
-                       (arithmetic-shift (mem:read-u8 m (+ addr 3)) 24))))))
+                       (arithmetic-shift (mem:read-u8 m (+ addr 3)) 24))))))))
 
 (define (mem:write-u32! m addr val)
-  (let ((off (bitwise-and addr 4095))
+  (let ((mh (vector-ref m 11)))
+    (if (and mh (< addr 268435456) (>= addr 134217728))
+        ((vector-ref mh 1) addr 4 (bitwise-and val 4294967295))
+        (let ((off (bitwise-and addr 4095))
         (v (bitwise-and val 4294967295)))
     (if (<= off 4092)
         (let* ((pnum (arithmetic-shift addr -12))
@@ -201,7 +219,7 @@
           (mem:write-u8! m addr (bitwise-and v 255))
           (mem:write-u8! m (+ addr 1) (bitwise-and (arithmetic-shift v -8) 255))
           (mem:write-u8! m (+ addr 2) (bitwise-and (arithmetic-shift v -16) 255))
-          (mem:write-u8! m (+ addr 3) (bitwise-and (arithmetic-shift v -24) 255))))))
+          (mem:write-u8! m (+ addr 3) (bitwise-and (arithmetic-shift v -24) 255))))))))
 
 (define (mem:read-u64-lo m addr) (mem:read-u32 m addr))
 (define (mem:read-u64-hi m addr) (mem:read-u32 m (+ addr 4)))
