@@ -19,7 +19,11 @@
         port:set-handler! port:link
         bus:connect bus:link? link:latency link:bandwidth
         link:sent-count link:recv-count
-        bus:send! bus:respond!)
+        bus:send! bus:respond!
+        bus:enable-backpressure! bus:return-credit!
+        bp:credits bp:queue-len bp:queue-full-count
+        bp:credit-exhausted-count bp:retry-count
+        bp:total-queue-latency bp:max-queue-depth)
 
 (define (sim:bus-module-info)
   (list "bus" "aura bus transaction interconnect (typed ports, latency/bandwidth)"))
@@ -219,30 +223,205 @@
       0
       (quotient (+ size (- bw 1)) bw)))
 
-;; Send transaction from port out across its attached link
+;; Send transaction from port out across its attached link.
+;; Without backpressure: returns arrive-tick.
+;; With backpressure: returns arrive-tick (sent), 'queued (buffered), or 'queue-full (sender stalled).
 (define (bus:send! from-port txn)
   (let ((lnk (vector-ref from-port 8)))
     (if (not lnk)
         (error (string-append "bus:send!: port " (vector-ref from-port 1) " is not connected"))
         '())
-    (let* ((side (vector-ref from-port 9))
-           (now (sim:now))
-           (lat (vector-ref lnk 3))
-           (bw (vector-ref lnk 4))
-           (nf-slot (if (= side 0) 5 6))
-           (handler-id (if (= side 0) (vector-ref lnk 7) (vector-ref lnk 8)))
-           (start-tick (let ((nf (vector-ref lnk nf-slot)))
-                         (if (> nf now) nf now)))
-           (ser (bus-ser-ticks (vector-ref txn 4) bw))
-           (wire-done (+ start-tick ser))
-           (arrive-tick (+ wire-done lat))
-           (prio (- 0 (vector-ref txn 8))))
-      (vector-set! lnk nf-slot wire-done)
-      (vector-set! lnk 9 (+ (vector-ref lnk 9) 1))
-      (vector-set! lnk 11 (+ (vector-ref lnk 11) (- arrive-tick now)))
-      (sim:schedule-at-prio arrive-tick prio handler-id txn)
-      arrive-tick)))
+    (let ((side (vector-ref from-port 9))
+          (bp (vector-ref lnk 12)))
+      (if (not bp)
+          (bus-wire-transmit! lnk side txn)
+          (let ((dir (vector-ref bp (if (= side 0) 1 2))))
+            (let ((credits (vector-ref dir 6)))
+              (if (> credits 0)
+                  (begin
+                    (vector-set! dir 6 (- credits 1))
+                    (bus-wire-transmit! lnk side txn))
+                  (begin
+                    (vector-set! dir 10 (+ (vector-ref dir 10) 1))
+                    (if (bus-bp-enqueue! dir txn (sim:now))
+                        'queued
+                        'queue-full)))))))))
 
 (define (bus:respond! from-port req-txn payload meta)
   (let ((resp (bus:make-response req-txn payload meta)))
     (bus:send! from-port resp)))
+
+;; ══════════════════════════════════════════════════════════════════════════
+;; Backpressure: credit flow control, deterministic retry & queue statistics
+;; ══════════════════════════════════════════════════════════════════════════
+;;
+;; Per-direction backpressure state (15-slot vector):
+;;  0: 'sim-bp-dir
+;;  1: send-q-cap       2: send-q-buf (ring vector of txns)
+;;  3: send-q-ticks     (ring vector of enqueue ticks)
+;;  4: send-q-head      5: send-q-len
+;;  6: credits          7: max-credits (recv-q-depth)
+;;  8: retry-delay
+;;  9: queue-full-count
+;; 10: credit-exhausted-count
+;; 11: retry-count
+;; 12: total-queue-latency
+;; 13: max-queue-depth
+;; 14: retry-handler-id (registered on kernel)
+
+(define (bus-make-bp-dir lnk side send-cap recv-cap retry-delay)
+  (if (<= send-cap 0) (error "bus:enable-backpressure!: send-queue-depth must be > 0") '())
+  (if (<= recv-cap 0) (error "bus:enable-backpressure!: recv-queue-depth must be > 0") '())
+  (if (<= retry-delay 0) (error "bus:enable-backpressure!: retry-delay must be > 0") '())
+  (let ((d (make-vector 15 #f)))
+    (vector-set! d 0 'sim-bp-dir)
+    (vector-set! d 1 send-cap)
+    (vector-set! d 2 (make-vector send-cap #f))
+    (vector-set! d 3 (make-vector send-cap 0))
+    (vector-set! d 4 0)
+    (vector-set! d 5 0)
+    (vector-set! d 6 recv-cap)
+    (vector-set! d 7 recv-cap)
+    (vector-set! d 8 retry-delay)
+    (vector-set! d 9 0)
+    (vector-set! d 10 0)
+    (vector-set! d 11 0)
+    (vector-set! d 12 0)
+    (vector-set! d 13 0)
+    (vector-set! d 14
+      (sim:register-handler!
+        (lambda (tick txn)
+          ;; Deterministic retry dispatch directly onto wire
+          (bus-wire-transmit! lnk side txn))))
+    d))
+
+(define (bus-bp-enqueue! dir txn now)
+  (let ((len (vector-ref dir 5))
+        (cap (vector-ref dir 1)))
+    (if (>= len cap)
+        (begin
+          (vector-set! dir 9 (+ (vector-ref dir 9) 1))
+          #f)
+        (let* ((head (vector-ref dir 4))
+               (tail (modulo (+ head len) cap))
+               (new-len (+ len 1)))
+          (vector-set! (vector-ref dir 2) tail txn)
+          (vector-set! (vector-ref dir 3) tail now)
+          (vector-set! dir 5 new-len)
+          (if (> new-len (vector-ref dir 13))
+              (vector-set! dir 13 new-len)
+              '())
+          #t))))
+
+(define (bus-bp-dequeue! dir now)
+  (let ((len (vector-ref dir 5)))
+    (if (= len 0)
+        #f
+        (let* ((head (vector-ref dir 4))
+               (cap (vector-ref dir 1))
+               (buf (vector-ref dir 2))
+               (tbuf (vector-ref dir 3))
+               (txn (vector-ref buf head))
+               (enq-t (vector-ref tbuf head)))
+          (vector-set! buf head #f)
+          (vector-set! dir 4 (modulo (+ head 1) cap))
+          (vector-set! dir 5 (- len 1))
+          (vector-set! dir 12 (+ (vector-ref dir 12) (- now enq-t)))
+          txn))))
+
+;; Low-level wire transmit (used by both plain bus:send! and backpressure drain/retry)
+(define (bus-wire-transmit! lnk side txn)
+  (let* ((now (sim:now))
+         (lat (vector-ref lnk 3))
+         (bw (vector-ref lnk 4))
+         (nf-slot (if (= side 0) 5 6))
+         (handler-id (if (= side 0) (vector-ref lnk 7) (vector-ref lnk 8)))
+         (start-tick (let ((nf (vector-ref lnk nf-slot)))
+                       (if (> nf now) nf now)))
+         (ser (bus-ser-ticks (vector-ref txn 4) bw))
+         (wire-done (+ start-tick ser))
+         (arrive-tick (+ wire-done lat))
+         (prio (- 0 (vector-ref txn 8))))
+    (vector-set! lnk nf-slot wire-done)
+    (vector-set! lnk 9 (+ (vector-ref lnk 9) 1))
+    (vector-set! lnk 11 (+ (vector-ref lnk 11) (- arrive-tick now)))
+    (sim:schedule-at-prio arrive-tick prio handler-id txn)
+    arrive-tick))
+
+;; Enable credit + retry backpressure on both directions of a link.
+;; Receiver's on-recv handler may return 'retry to trigger deterministic retry;
+;; otherwise it accepts the transaction and should call (bus:return-credit! recv-port)
+;; when buffer space is freed.
+(define (bus:enable-backpressure! lnk send-q-depth recv-q-depth retry-delay)
+  (let ((dir0 (bus-make-bp-dir lnk 0 send-q-depth recv-q-depth retry-delay))
+        (dir1 (bus-make-bp-dir lnk 1 send-q-depth recv-q-depth retry-delay))
+        (port-a (vector-ref lnk 1))
+        (port-b (vector-ref lnk 2)))
+    (let ((bp (make-vector 3 #f)))
+      (vector-set! bp 0 'sim-bp)
+      (vector-set! bp 1 dir0)
+      (vector-set! bp 2 dir1)
+      (vector-set! lnk 12 bp)
+      ;; Wrap delivery handlers so 'retry from receiver schedules deterministic retry
+      (vector-set! lnk 7
+        (sim:register-handler!
+          (lambda (tick txn)
+            (let ((h (vector-ref port-b 7)))
+              (let ((res (if h (h tick txn) #t)))
+                (if (eq? res 'retry)
+                    (begin
+                      (vector-set! dir0 11 (+ (vector-ref dir0 11) 1))
+                      (sim:schedule-at-prio (+ tick (vector-ref dir0 8))
+                                            (- 0 (vector-ref txn 8))
+                                            (vector-ref dir0 14)
+                                            txn))
+                    (vector-set! lnk 10 (+ (vector-ref lnk 10) 1))))))))
+      (vector-set! lnk 8
+        (sim:register-handler!
+          (lambda (tick txn)
+            (let ((h (vector-ref port-a 7)))
+              (let ((res (if h (h tick txn) #t)))
+                (if (eq? res 'retry)
+                    (begin
+                      (vector-set! dir1 11 (+ (vector-ref dir1 11) 1))
+                      (sim:schedule-at-prio (+ tick (vector-ref dir1 8))
+                                            (- 0 (vector-ref txn 8))
+                                            (vector-ref dir1 14)
+                                            txn))
+                    (vector-set! lnk 10 (+ (vector-ref lnk 10) 1))))))))
+      bp)))
+
+;; Receiver returns 1 credit to sender on the opposite side of the link;
+;; if sender has buffered txns, immediately drains the next one deterministically.
+(define (bus:return-credit! recv-port)
+  (let* ((lnk (vector-ref recv-port 8))
+         (bp (if lnk (vector-ref lnk 12) #f)))
+    (if (not bp)
+        #f
+        (let* ((recv-side (vector-ref recv-port 9))
+               (sender-side (if (= recv-side 0) 1 0))
+               (dir (vector-ref bp (if (= sender-side 0) 1 2)))
+               (now (sim:now)))
+          (let ((queued (bus-bp-dequeue! dir now)))
+            (if queued
+                ;; Credit immediately consumed by queued head txn
+                (bus-wire-transmit! lnk sender-side queued)
+                (let ((c (+ (vector-ref dir 6) 1))
+                      (mc (vector-ref dir 7)))
+                  (vector-set! dir 6 (if (> c mc) mc c))
+                  #t)))))))
+
+(define (bus-bp-dir-for port)
+  (let* ((lnk (vector-ref port 8))
+         (bp (if lnk (vector-ref lnk 12) #f)))
+    (if (not bp)
+        (error "bus: backpressure not enabled on port link")
+        (vector-ref bp (if (= (vector-ref port 9) 0) 1 2)))))
+
+(define (bp:credits port) (vector-ref (bus-bp-dir-for port) 6))
+(define (bp:queue-len port) (vector-ref (bus-bp-dir-for port) 5))
+(define (bp:queue-full-count port) (vector-ref (bus-bp-dir-for port) 9))
+(define (bp:credit-exhausted-count port) (vector-ref (bus-bp-dir-for port) 10))
+(define (bp:retry-count port) (vector-ref (bus-bp-dir-for port) 11))
+(define (bp:total-queue-latency port) (vector-ref (bus-bp-dir-for port) 12))
+(define (bp:max-queue-depth port) (vector-ref (bus-bp-dir-for port) 13))
