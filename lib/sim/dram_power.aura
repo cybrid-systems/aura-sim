@@ -1,0 +1,195 @@
+;; lib/sim/dram_power.aura — Command-level DRAM energy and power model (DDR5, LPDDR5, HBM3)
+;;
+;; Models per-command dynamic energy (ACT, PRE, RD, WR, REF), I/O termination energy (pJ/bit),
+;; and background standby/active power per channel, with traceable parameter provenance tables.
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+
+(export sim:dram-power-module-info
+        power:make-table power:table-source power:param-get power:param-source
+        power:ddr5-4800 power:lpddr5-6400 power:hbm3-6400 power:standard-table
+        power:make-monitor power:attach!
+        power:channel-report power:total-energy-nj power:avg-power-mw power:report)
+
+(define (sim:dram-power-module-info)
+  (list "dram_power" "command-level per-channel DRAM energy and power model with traceable tables"))
+
+;; ── Energy/power parameter table: #(dram-pwr-tbl name std doc-source params-alist pvec) ──
+;; pvec slots (9 floats):
+;;  0: e-act-pj   1: e-pre-pj   2: e-rd-pj    3: e-wr-pj
+;;  4: e-refab-pj 5: e-refpb-pj 6: e-io-pj-per-bit
+;;  7: bg-standby-mw (per ch)   8: bg-active-mw (per ch)
+(define *pwr-keys*
+  (list 'e-act-pj 'e-pre-pj 'e-rd-pj 'e-wr-pj 'e-refab-pj 'e-refpb-pj
+        'e-io-pj-per-bit 'bg-standby-mw 'bg-active-mw))
+
+(define (power:make-table name std doc-source params-alist)
+  (let ((pv (make-vector 9 0.0)))
+    (let loop ((ks *pwr-keys*) (i 0))
+      (if (null? ks)
+          (vector 'dram-pwr-tbl name std doc-source params-alist pv)
+          (let* ((k (car ks))
+                 (p (assoc k params-alist)))
+            (if (not (and p (pair? (cdr p)) (pair? (cddr p))
+                          (number? (cadr p)) (>= (cadr p) 0)
+                          (string? (caddr p)) (> (string-length (caddr p)) 0)))
+                (error (string-append "power:make-table (" name "): missing/invalid parameter or source") k)
+                (begin
+                  (vector-set! pv i (* (cadr p) 1.0))
+                  (loop (cdr ks) (+ i 1)))))))))
+
+(define (power:table-source pt) (vector-ref pt 3))
+(define (power:param-get pt k)
+  (let ((p (assoc k (vector-ref pt 4))))
+    (if p (cadr p) (error "power:param-get: unknown key" k))))
+(define (power:param-source pt k)
+  (let ((p (assoc k (vector-ref pt 4))))
+    (if p (caddr p) (error "power:param-source: unknown key" k))))
+
+;; 1. DDR5-4800B (1.1V VDD, 32-bit subchannel) — Micron TN-40-07 / DRAMPower / DRAMsim3 DDR5 estimates
+(define (power:ddr5-4800)
+  (let ((src "JEDEC JESD79-5B (1.1V VDD); Micron TN-40-07 & DRAMPower/DRAMsim3 DDR5-4800 model"))
+    (power:make-table "DDR5-4800B" 'DDR5 src
+      (list (list 'e-act-pj        2800.0  src)
+            (list 'e-pre-pj        1400.0  src)
+            (list 'e-rd-pj         1900.0  src)
+            (list 'e-wr-pj         2100.0  src)
+            (list 'e-refab-pj      18500.0 src)
+            (list 'e-refpb-pj      3200.0  src)
+            (list 'e-io-pj-per-bit 4.5     "DDR5 POD11 I/O + ODT (~4.5 pJ/bit)")
+            (list 'bg-standby-mw   180.0   "DDR5 IDD2N precharge standby per subchannel")
+            (list 'bg-active-mw    340.0   "DDR5 IDD3N active standby per subchannel")))))
+
+;; 2. LPDDR5-6400 (1.05V/0.5V VDDQ) — JEDEC JESD209-5B / Micron LPDDR5 datasheet estimates
+(define (power:lpddr5-6400)
+  (let ((src "JEDEC JESD209-5B LPDDR5-6400 (VDD2=1.05V, VDDQ=0.5V); DRAMPower LPDDR5 model"))
+    (power:make-table "LPDDR5-6400" 'LPDDR5 src
+      (list (list 'e-act-pj        1650.0  src)
+            (list 'e-pre-pj        850.0   src)
+            (list 'e-rd-pj         1100.0  src)
+            (list 'e-wr-pj         1250.0  src)
+            (list 'e-refab-pj      11500.0 src)
+            (list 'e-refpb-pj      2100.0  src)
+            (list 'e-io-pj-per-bit 2.1     "LPDDR5 LVSTL05 low-swing I/O (~2.1 pJ/bit)")
+            (list 'bg-standby-mw   65.0    "LPDDR5 IDD2N standby per channel")
+            (list 'bg-active-mw    140.0   "LPDDR5 IDD3N active standby per channel")))))
+
+;; 3. HBM3-6400 (1.1V VDD, 2.5D silicon interposer) — JEDEC JESD238A / O'Connor et al. & Ramulator2/DRAMsim3
+(define (power:hbm3-6400)
+  (let ((src "JEDEC JESD238A HBM3-6400 (2.5D interposer); O'Connor et al. MICRO'17 & DRAMsim3 HBM"))
+    (power:make-table "HBM3-6400" 'HBM3 src
+      (list (list 'e-act-pj        1200.0  src)
+            (list 'e-pre-pj        600.0   src)
+            (list 'e-rd-pj         950.0   src)
+            (list 'e-wr-pj         1050.0  src)
+            (list 'e-refab-pj      9800.0  src)
+            (list 'e-refpb-pj      1600.0  src)
+            (list 'e-io-pj-per-bit 0.8     "HBM3 2.5D silicon interposer I/O (~0.8 pJ/bit)")
+            (list 'bg-standby-mw   95.0    "HBM3 standby per pseudo-channel")
+            (list 'bg-active-mw    190.0   "HBM3 active standby per pseudo-channel")))))
+
+(define (power:standard-table std)
+  (cond
+    ((or (eq? std 'DDR5) (eq? std 'ddr5)) (power:ddr5-4800))
+    ((or (eq? std 'LPDDR5) (eq? std 'lpddr5)) (power:lpddr5-6400))
+    ((or (eq? std 'HBM3) (eq? std 'hbm3)) (power:hbm3-6400))
+    (else (error "power:standard-table: unknown standard" std))))
+
+;; ── Per-channel energy accumulator (6-slot vector of pJ floats) ──
+;; 0: act-pj  1: pre-pj  2: rd-pj  3: wr-pj  4: ref-pj  5: io-pj
+(define (make-ch-acc) (vector 0.0 0.0 0.0 0.0 0.0 0.0))
+
+;; ── Power monitor (6-slot vector): #(sim-pwr-mon dev timing-tbl pwr-tbl ch-accs burst-bits) ──
+(define (power:make-monitor dev pwr-tbl)
+  (let* ((ttbl (dram-dev:timing-table dev))
+         (ov (dram:org-vec ttbl))
+         (n-ch (vector-ref ov 0))
+         (burst-bits (* (vector-ref ov 6) (vector-ref ov 7)))
+         (accs (make-vector n-ch #f)))
+    (let loop ((i 0))
+      (if (< i n-ch) (begin (vector-set! accs i (make-ch-acc)) (loop (+ i 1))) #f))
+    (vector 'sim-pwr-mon dev ttbl pwr-tbl accs burst-bits)))
+
+(define (power-on-cmd! mon tick cmd ch rk bg bk row)
+  (let* ((pv (vector-ref (vector-ref mon 3) 5))
+         (acc (vector-ref (vector-ref mon 4) ch))
+         (bbits (vector-ref mon 5)))
+    (cond
+      ((eq? cmd 'ACT)
+       (vector-set! acc 0 (+ (vector-ref acc 0) (vector-ref pv 0))))
+      ((or (eq? cmd 'PRE) (eq? cmd 'PREab))
+       (vector-set! acc 1 (+ (vector-ref acc 1) (vector-ref pv 1))))
+      ((eq? cmd 'RD)
+       (vector-set! acc 2 (+ (vector-ref acc 2) (vector-ref pv 2)))
+       (vector-set! acc 5 (+ (vector-ref acc 5) (* bbits (vector-ref pv 6)))))
+      ((eq? cmd 'WR)
+       (vector-set! acc 3 (+ (vector-ref acc 3) (vector-ref pv 3)))
+       (vector-set! acc 5 (+ (vector-ref acc 5) (* bbits (vector-ref pv 6)))))
+      ((or (eq? cmd 'REFab) (eq? cmd 'RFMab))
+       (vector-set! acc 4 (+ (vector-ref acc 4) (vector-ref pv 4))))
+      ((or (eq? cmd 'REFpb) (eq? cmd 'RFMpb))
+       (vector-set! acc 4 (+ (vector-ref acc 4) (vector-ref pv 5))))
+      (else #f))))
+
+(define (power:attach! mon)
+  (let* ((dev (vector-ref mon 1))
+         (prev (vector-ref dev 6)))
+    (dram-dev:set-cmd-hook! dev
+      (lambda (tick cmd ch rk bg bk row)
+        (if prev (prev tick cmd ch rk bg bk row) #f)
+        (power-on-cmd! mon tick cmd ch rk bg bk row)))
+    mon))
+
+;; Compute per-channel energy (nJ) and average power (mW) over total-cycles
+(define (power:channel-report mon ch total-cycles)
+  (let* ((acc (vector-ref (vector-ref mon 4) ch))
+         (pv (vector-ref (vector-ref mon 3) 5))
+         (tck-ps (dram:tck-ps (vector-ref mon 2)))
+         (time-ns (* total-cycles (/ tck-ps 1000.0)))
+         ;; Dynamic energy in pJ
+         (dyn-pj (+ (vector-ref acc 0) (vector-ref acc 1) (vector-ref acc 2)
+                    (vector-ref acc 3) (vector-ref acc 4) (vector-ref acc 5)))
+         ;; Background power: blend standby & active based on whether channel had activations
+         (bg-mw (if (> (vector-ref acc 0) 0.0) (vector-ref pv 8) (vector-ref pv 7)))
+         ;; Energy (pJ) = Power (mW) * Time (ns)  [since 1 mW * 1 ns = 1 pJ!]
+         (bg-pj (* bg-mw time-ns))
+         (tot-pj (+ dyn-pj bg-pj))
+         (avg-mw (if (> time-ns 0.0) (/ tot-pj time-ns) 0.0)))
+    (list (cons 'channel ch)
+          (cons 'act-nj (/ (vector-ref acc 0) 1000.0))
+          (cons 'pre-nj (/ (vector-ref acc 1) 1000.0))
+          (cons 'rd-nj  (/ (vector-ref acc 2) 1000.0))
+          (cons 'wr-nj  (/ (vector-ref acc 3) 1000.0))
+          (cons 'ref-nj (/ (vector-ref acc 4) 1000.0))
+          (cons 'io-nj  (/ (vector-ref acc 5) 1000.0))
+          (cons 'bg-nj  (/ bg-pj 1000.0))
+          (cons 'total-energy-nj (/ tot-pj 1000.0))
+          (cons 'avg-power-mw avg-mw))))
+
+(define (power:total-energy-nj mon total-cycles)
+  (let ((n (vector-length (vector-ref mon 4))))
+    (let loop ((i 0) (sum 0.0))
+      (if (>= i n)
+          sum
+          (loop (+ i 1) (+ sum (cdr (assoc 'total-energy-nj (power:channel-report mon i total-cycles)))))))))
+
+(define (power:avg-power-mw mon total-cycles)
+  (let ((n (vector-length (vector-ref mon 4))))
+    (let loop ((i 0) (sum 0.0))
+      (if (>= i n)
+          sum
+          (loop (+ i 1) (+ sum (cdr (assoc 'avg-power-mw (power:channel-report mon i total-cycles)))))))))
+
+(define (power:report mon total-cycles)
+  (let ((n (vector-length (vector-ref mon 4))))
+    (let loop ((i 0) (chs '()))
+      (if (>= i n)
+          (list (cons 'standard (vector-ref (vector-ref mon 3) 2))
+                (cons 'total-energy-nj (power:total-energy-nj mon total-cycles))
+                (cons 'avg-power-mw (power:avg-power-mw mon total-cycles))
+                (cons 'channels (reverse chs)))
+          (loop (+ i 1) (cons (power:channel-report mon i total-cycles) chs))))))
