@@ -1,0 +1,67 @@
+;; lib/sim/fast_forward.aura — End-to-End Fast-Forward Workflow: Functional Boot -> Checkpoint -> Detailed OOO ROI
+;; Pure Aura, zero third-party dependencies.
+;; Reuses lib/sim/bb_tcache.aura, lib/sim/checkpoint.aura, lib/sim/mode_switch.aura, and lib/sim/ooo_core.aura.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/full_system" all:)
+(require "lib/sim/bb_tcache" all:)
+(require "lib/sim/checkpoint" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+(require "lib/sim/mode_switch" all:)
+
+(export sim:fast-forward-module-info
+        ff:fast-forward-and-checkpoint!
+        ff:restore-and-run-roi!)
+
+(define (sim:fast-forward-module-info)
+  (list "fast_forward" "functional BB-tcache fast-forward -> versioned checkpoint -> detailed OOO ROI workflow"))
+
+;; Phase 1 + 2: Fast-forward functional boot with bb_tcache, then save versioned checkpoint file.
+(define (ff:fast-forward-and-checkpoint! machine prng ff-steps ckpt-path)
+  (let* ((cpu (fs:cpu machine))
+         (tc  (bbtc:make 1024))
+         (t0  (current-time-ms))
+         (ran (bbtc:run! tc cpu ff-steps))
+         (t1  (current-time-ms))
+         (ff-ms (- t1 t0))
+         (ff-ips (if (> ff-ms 0) (quotient (* ran 1000) ff-ms) (* ran 1000)))
+         (sz  (ckpt:save-file! ckpt-path machine prng))
+         (t2  (current-time-ms))
+         (save-ms (- t2 t1)))
+    (list (cons 'ff-steps ran)
+          (cons 'ff-ms ff-ms)
+          (cons 'ff-ips ff-ips)
+          (cons 'ckpt-bytes sz)
+          (cons 'save-ms save-ms)
+          (cons 'ckpt-path ckpt-path)
+          (cons 'pc-at-ckpt (cpu:pc cpu)))))
+
+;; Phase 3: Restore versioned checkpoint into a fresh full-system machine and execute ROI in detailed OOO mode.
+(define (ff:restore-and-run-roi! fresh-machine prng ckpt-path roi-steps ooo-cfg bp)
+  (let* ((t0 (current-time-ms)))
+    (ckpt:load-file! ckpt-path fresh-machine prng)
+    (let* ((t1 (current-time-ms))
+           (restore-ms (- t1 t0))
+           (cpu (fs:cpu fresh-machine))
+           (msw (msw:make cpu ooo-cfg bp))
+           ;; Trigger immediately at current inst-count so all roi-steps run in detailed OOO mode
+           (trig (msw:trigger-inst-count (cpu:inst-count cpu)))
+           (st   (msw:run! msw trig 0 roi-steps 0))
+           (t2   (current-time-ms))
+           (roi-ms (- t2 t1))
+           (det-insts (cdr (assq 'detailed-insts st)))
+           (det-ipc   (cdr (assq 'detailed-ipc st)))
+           (roi-ips (if (> roi-ms 0) (quotient (* det-insts 1000) roi-ms) (* det-insts 1000))))
+      (list (cons 'restore-ms restore-ms)
+            (cons 'roi-insts det-insts)
+            (cons 'roi-ipc det-ipc)
+            (cons 'roi-ms roi-ms)
+            (cons 'roi-ips roi-ips)
+            (cons 'final-pc (cpu:pc cpu))
+            (cons 'x0 (cpu:get-x-lo cpu 0))
+            (cons 'x1 (cpu:get-x-lo cpu 1))
+            (cons 'msw-stats st)))))

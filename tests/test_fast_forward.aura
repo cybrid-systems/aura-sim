@@ -1,0 +1,83 @@
+;; tests/test_fast_forward.aura — Verify #77 Fast-Forward -> Checkpoint -> Detailed OOO ROI Workflow
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/full_system" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+(require "lib/sim/mode_switch" all:)
+(require "lib/sim/fast_forward" all:)
+
+(test:begin "test_fast_forward")
+
+;; Guest program: 200-iteration loop (602 insts before svc):
+;;   0x1000: movz x0, #200     (0xd2801900 = 3531610368)
+;;   0x1004: movz x1, #0       (0xd2800001 = 3531603969)
+;;   0x1008: add  x1, x1, x0   (0x8b000021 = 2332033057)
+;;   0x100c: subs x0, x0, #1   (0xf1000400 = 4043310080)
+;;   0x1010: b.ne -8           (0x54ffffc1 = 1426063297)
+;;   0x1014: nop               (0xd503201f = 3573751839)
+;;   0x1018: nop               (0xd503201f = 3573751839)
+;; Expected after 602 insts: x0=0, x1=sum(1..200)=20100.
+(define *prog* (list 3531610368 3531603969 2332033057 4043310080 1426063297 3573751839 3573751839))
+
+(define (make-test-machine)
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((m   (fs:make-machine 1 134217728 32))
+         (mem (fs:mem m))
+         (cpu (fs:cpu m)))
+    (let loop ((xs *prog*) (a 4096))
+      (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (loop (cdr xs) (+ a 4))) #t))
+    (cpu:set-pc! cpu 4096)
+    m))
+
+(test:case "fast-forward-checkpoint-roi-matches-full-detailed-and-speeds-up"
+  (lambda ()
+    (let* ((ckpt-path "/tmp/aura_sim_ff_test.json")
+           (ooo-cfg   (ooo:default-config))
+           ;; 1. Full detailed OOO run from step 0 (all 602 insts)
+           (m-full    (make-test-machine))
+           (c-full    (fs:cpu m-full))
+           (t-full0   (current-time-ms))
+           (msw-full  (msw:make c-full ooo-cfg (bp:make-predictor (bp:make-bimodal 64) 64 8)))
+           (st-full   (msw:run! msw-full (msw:trigger-inst-count 0) 0 602 0))
+           (full-ms   (- (current-time-ms) t-full0))
+           ;; 2. Fast-forward first 542 insts functionally (180 iters) -> checkpoint -> detailed OOO for final 60-inst ROI!
+           (m-ff      (make-test-machine))
+           (ff-res    (ff:fast-forward-and-checkpoint! m-ff (sim:make-prng 42) 542 ckpt-path))
+           (m-roi     (make-test-machine))
+           (roi-res   (ff:restore-and-run-roi! m-roi (sim:make-prng 99) ckpt-path 60 ooo-cfg
+                                               (bp:make-predictor (bp:make-bimodal 64) 64 8)))
+           ;; 3. Reuse the SAME checkpoint with a gshare predictor!
+           (m-roi2    (make-test-machine))
+           (roi-res2  (ff:restore-and-run-roi! m-roi2 (sim:make-prng 99) ckpt-path 60 ooo-cfg
+                                               (bp:make-predictor (bp:make-gshare 64 6) 64 8)))
+           (total-ff-ms (+ (cdr (assoc 'ff-ms ff-res))
+                           (cdr (assoc 'save-ms ff-res))
+                           (cdr (assoc 'restore-ms roi-res))
+                           (cdr (assoc 'roi-ms roi-res)))))
+      ;; Exact architectural state equivalence (X1 = 20100, X0 = 0)
+      (test:assert-eq 20100 (cpu:get-x-lo c-full 1) "Full-detailed X1 = 20100")
+      (test:assert-eq 20100 (cdr (assoc 'x1 roi-res)) "Fast-forward+ROI X1 = 20100")
+      (test:assert-eq 20100 (cdr (assoc 'x1 roi-res2)) "Reused checkpoint ROI-2 X1 = 20100")
+      (test:assert-eq 0 (cdr (assoc 'x0 roi-res)) "Fast-forward+ROI X0 = 0")
+      (test:assert-true (< total-ff-ms full-ms) "Fast-forward + ckpt + ROI faster than full detailed")
+      (display (list 'BENCH_FAST_FORWARD
+                     'full-det-ms full-ms
+                     'ff-steps (cdr (assoc 'ff-steps ff-res))
+                     'ff-ms (cdr (assoc 'ff-ms ff-res))
+                     'ff-ips (cdr (assoc 'ff-ips ff-res))
+                     'ckpt-bytes (cdr (assoc 'ckpt-bytes ff-res))
+                     'save-ms (cdr (assoc 'save-ms ff-res))
+                     'restore-ms (cdr (assoc 'restore-ms roi-res))
+                     'roi-insts (cdr (assoc 'roi-insts roi-res))
+                     'roi-ipc (cdr (assoc 'roi-ipc roi-res))
+                     'roi-ms (cdr (assoc 'roi-ms roi-res))
+                     'roi-ips (cdr (assoc 'roi-ips roi-res))
+                     'total-ff-ms total-ff-ms
+                     'speedup (/ (* 1.0 full-ms) (* 1.0 (if (> total-ff-ms 0) total-ff-ms 1)))))
+      (newline))))
+
+(test:finish)
