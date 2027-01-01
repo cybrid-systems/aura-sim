@@ -1,9 +1,9 @@
 ;; lib/sim/ub_net_sim.aura — Pure-Aura Discrete-Event UB Packet Network Simulator
 ;; Models multi-hop UB topologies (Direct, 2-node Leaf-Spine, CLOS, 2D-FullMesh),
 ;; per-port TX serialization (exact Gbps), link propagation delay, switch allocation (5 ns),
-;; per-host LDST instance serialization (matching UB LDST engine semantics),
-;; CBFC lossless credit pacing, SplitMix32 per-flow ECMP / single-TP / packet-spray routing,
-;; and URMA (4096B+84B) / LDST (512B+30B) request-response + ACK timing.
+;; per-host LDST instance serialization, CBFC lossless credit pacing,
+;; exact MurmurHash3_x86_128 5-tuple+switch-salt ECMP hash (matching ns-3-ub UbRoutingPolicy),
+;; single-TP / per-flow ECMP / packet-spray routing, and URMA (4096B+84B) / LDST (512B+30B).
 ;; Pure Aura, zero third-party dependencies.
 
 ;; Directed edge: (vector dst bw-gbps delay-ns free-ns)
@@ -21,33 +21,42 @@
             (vector-set! adj v (cons (vector u bw dly 0.0) (vector-ref adj v)))
             (lp (cdr ls)))))))
 
-;; Compute BFS shortest-path distances from dst to all nodes
+;; Compute BFS shortest-path distances from dst to all nodes (O(V+E) vector queue)
 (define (ubnet:bfs-to adj n dst)
-  (let ((dist (make-vector n 999999)))
+  (let ((dist (make-vector n 999999))
+        (q    (make-vector n 0)))
     (vector-set! dist dst 0)
-    (let lp ((q (list dst)))
-      (if (null? q) dist
-          (let* ((u  (car q))
+    (vector-set! q 0 dst)
+    (let lp ((hd 0) (tl 1))
+      (if (>= hd tl) dist
+          (let* ((u  (vector-ref q hd))
                  (du (vector-ref dist u)))
-            (let elp ((es (vector-ref adj u)) (nq (cdr q)))
-              (if (null? es) (lp nq)
+            (let elp ((es (vector-ref adj u)) (ntl tl))
+              (if (null? es) (lp (+ hd 1) ntl)
                   (let ((v (vector-ref (car es) 0)))
                     (if (< (+ du 1) (vector-ref dist v))
                         (begin (vector-set! dist v (+ du 1))
-                               (elp (cdr es) (append nq (list v))))
-                        (elp (cdr es) nq))))))))))
+                               (vector-set! q ntl v)
+                               (elp (cdr es) (+ ntl 1)))
+                        (elp (cdr es) ntl))))))))))
 
-;; Return vector of shortest-path outgoing edges from node u toward dst
+;; Insert directed edge e into ascending-by-dst list (canonical port order)
+(define (ubnet:ins-edge e ls)
+  (if (or (null? ls) (< (vector-ref e 0) (vector-ref (car ls) 0)))
+      (cons e ls)
+      (cons (car ls) (ubnet:ins-edge e (cdr ls)))))
+
+;; Return vector of shortest-path outgoing edges from node u toward dst (sorted by neighbor ID)
 (define (ubnet:sp-edges adj dist-to-dst u)
   (let ((du (vector-ref dist-to-dst u)))
     (let lp ((es (vector-ref adj u)) (acc '()))
-      (if (null? es) (list->vector (reverse acc))
+      (if (null? es) (list->vector acc)
           (let* ((e (car es)) (v (vector-ref e 0)))
             (if (= (vector-ref dist-to-dst v) (- du 1))
-                (lp (cdr es) (cons e acc))
+                (lp (cdr es) (ubnet:ins-edge e acc))
                 (lp (cdr es) acc)))))))
 
-;; Find all distinct shortest paths (list of edge lists) from src to dst
+;; Find all distinct shortest paths (list of edge lists) from src to dst in canonical order
 (define (ubnet:shortest-paths adj n src dst)
   (let ((dist (ubnet:bfs-to adj n dst)))
     (let dfs ((u src))
@@ -61,13 +70,102 @@
                     (lp (+ i 1)
                         (append res (map (lambda (p) (cons e p)) sub)))))))))))
 
-;; Standard Murmur3/SplitMix32 3-tuple ECMP flow hash on (src, dst, tid)
-(define (ubnet:ecmp-hash src dst tid np)
-  (let* ((x0 (bitwise-and (+ (* src 654435761) (* dst 246822519) (* tid 266489917)) 268435455))
-         (x1 (bitwise-xor x0 (arithmetic-shift x0 -11)))
-         (x2 (bitwise-and (* (bitwise-and x1 16777215) 26544357) 268435455))
-         (x3 (bitwise-xor x2 (arithmetic-shift x2 -9))))
-    (modulo x3 np)))
+;; Exact 32-bit unsigned helpers (never overflow 63-bit fixnums: 16x32 split mul)
+(define (ubnet:u32 x) (bitwise-and x 4294967295))
+(define (ubnet:mul32 a b)
+  (let* ((a0 (bitwise-and a 65535))
+         (a1 (bitwise-and (arithmetic-shift a -16) 65535))
+         (b0 (bitwise-and b 65535))
+         (b1 (bitwise-and (arithmetic-shift b -16) 65535)))
+    (ubnet:u32 (+ (* a0 b0) (arithmetic-shift (bitwise-and (+ (* a0 b1) (* a1 b0)) 65535) 16)))))
+(define (ubnet:rotl32 x r)
+  (ubnet:u32 (bitwise-ior (arithmetic-shift x r) (arithmetic-shift x (- r 32)))))
+(define (ubnet:fmix32 h)
+  (let* ((h1 (bitwise-xor h (arithmetic-shift h -16)))
+         (h2 (ubnet:mul32 h1 2246822507))
+         (h3 (bitwise-xor h2 (arithmetic-shift h2 -13)))
+         (h4 (ubnet:mul32 h3 3266489909)))
+    (bitwise-xor h4 (arithmetic-shift h4 -16))))
+
+;; NodeIdToIp(id, portId) = 10.0.<id>.<portId+1> (or 10.0.<id>.0 when portId < 0)
+(define (ubnet:node-ip id port-id)
+  (+ 167772160
+     (* (quotient id 256) 65536)
+     (* (modulo id 256) 256)
+     (if (< port-id 0) 0 (modulo (+ port-id 1) 256))))
+
+;; Exact MurmurHash3_x86_128 low-64 hash over 17-byte routing tuple
+;; (sip BE4, dip BE4, sport BE2, dport BE2, prio 1, salt BE4) with ns-3 SEED=0x8badf00d.
+;; Returns (h1 . h2) as two u32 halves; mod np uses exact 64-bit modulo.
+(define (ubnet:ecmp-murmur3-mod sip dip sport dport prio salt np)
+  (let* ((b0  (bitwise-and (arithmetic-shift sip -24) 255))
+         (b1  (bitwise-and (arithmetic-shift sip -16) 255))
+         (b2  (bitwise-and (arithmetic-shift sip -8) 255))
+         (b3  (bitwise-and sip 255))
+         (b4  (bitwise-and (arithmetic-shift dip -24) 255))
+         (b5  (bitwise-and (arithmetic-shift dip -16) 255))
+         (b6  (bitwise-and (arithmetic-shift dip -8) 255))
+         (b7  (bitwise-and dip 255))
+         (b8  (bitwise-and (arithmetic-shift sport -8) 255))
+         (b9  (bitwise-and sport 255))
+         (b10 (bitwise-and (arithmetic-shift dport -8) 255))
+         (b11 (bitwise-and dport 255))
+         (b12 (bitwise-and prio 255))
+         (b13 (bitwise-and (arithmetic-shift salt -24) 255))
+         (b14 (bitwise-and (arithmetic-shift salt -16) 255))
+         (b15 (bitwise-and (arithmetic-shift salt -8) 255))
+         (b16 (bitwise-and salt 255))
+         ;; Little-endian u32 words k1..k4
+         (k1i (+ b0 (arithmetic-shift b1 8) (arithmetic-shift b2 16) (arithmetic-shift b3 24)))
+         (k2i (+ b4 (arithmetic-shift b5 8) (arithmetic-shift b6 16) (arithmetic-shift b7 24)))
+         (k3i (+ b8 (arithmetic-shift b9 8) (arithmetic-shift b10 16) (arithmetic-shift b11 24)))
+         (k4i (+ b12 (arithmetic-shift b13 8) (arithmetic-shift b14 16) (arithmetic-shift b15 24)))
+         (seed 2343432205) ;; 0x8badf00d
+         (c1 597399067)    ;; 0x239b961b
+         (c2 2869860233)   ;; 0xab0e9789
+         (c3 951274213)    ;; 0x38b34ae5
+         (c4 2716044179)   ;; 0xa1e38b93
+         (k1 (ubnet:mul32 (ubnet:rotl32 (ubnet:mul32 k1i c1) 15) c2))
+         (h1a (ubnet:u32 (+ (ubnet:mul32 (ubnet:u32 (+ (ubnet:rotl32 (bitwise-xor seed k1) 19) seed)) 5) 1444728091)))
+         (k2 (ubnet:mul32 (ubnet:rotl32 (ubnet:mul32 k2i c2) 16) c3))
+         (h2a (ubnet:u32 (+ (ubnet:mul32 (ubnet:u32 (+ (ubnet:rotl32 (bitwise-xor seed k2) 17) seed)) 5) 197830471)))
+         (k3 (ubnet:mul32 (ubnet:rotl32 (ubnet:mul32 k3i c3) 17) c4))
+         (h3a (ubnet:u32 (+ (ubnet:mul32 (ubnet:u32 (+ (ubnet:rotl32 (bitwise-xor seed k3) 15) seed)) 5) 2530024501)))
+         (k4 (ubnet:mul32 (ubnet:rotl32 (ubnet:mul32 k4i c4) 18) c1))
+         (h4a (ubnet:u32 (+ (ubnet:mul32 (ubnet:u32 (+ (ubnet:rotl32 (bitwise-xor seed k4) 13) h1a)) 5) 850148119)))
+         ;; Tail byte b16
+         (tk1 (ubnet:mul32 (ubnet:rotl32 (ubnet:mul32 b16 c1) 15) c2))
+         (h1b (bitwise-xor h1a tk1))
+         ;; Finalization (len = 17)
+         (h1c (bitwise-xor h1b 17))
+         (h2c (bitwise-xor h2a 17))
+         (h3c (bitwise-xor h3a 17))
+         (h4c (bitwise-xor h4a 17))
+         (h1d (ubnet:u32 (+ h1c h2c h3c h4c)))
+         (h2d (ubnet:u32 (+ h2c h1d)))
+         (h3d (ubnet:u32 (+ h3c h1d)))
+         (h4d (ubnet:u32 (+ h4c h1d)))
+         (h1e (ubnet:fmix32 h1d))
+         (h2e (ubnet:fmix32 h2d))
+         (h3e (ubnet:fmix32 h3d))
+         (h4e (ubnet:fmix32 h4d))
+         (h1f (ubnet:u32 (+ h1e h2e h3e h4e)))
+         (h2f (ubnet:u32 (+ h2e h1f)))
+         ;; Exact ((h2f * 2^32) + h1f) mod np
+         (m32 (modulo 4294967296 np)))
+    (modulo (+ (* (modulo h2f np) m32) (modulo h1f np)) np)))
+
+;; Select per-flow ECMP path index using first branch-point switch's NodeIdToIp as salt
+(define (ubnet:select-ecmp-path pvec src dst prio)
+  (let ((np (vector-length pvec)))
+    (if (<= np 1) 0
+        (let* ((p0   (vector-ref pvec 0))
+               ;; First hop from host reaches leaf/ingress switch (or direct peer if 1-hop)
+               (sw   (if (null? (cdr p0)) src (vector-ref (car p0) 0)))
+               (sip  (ubnet:node-ip src 0))
+               (dip  (ubnet:node-ip dst 0))
+               (salt (ubnet:node-ip sw -1)))
+          (ubnet:ecmp-murmur3-mod sip dip 0 0 prio salt np)))))
 
 ;; Exact last-packet arrival time for a burst of count packets along path
 (define (ubnet:send-burst-path! path t0 wire-bytes count sw-alloc-ns)
@@ -96,6 +194,7 @@
          (tvec    (list->vector tasks))
          (fpaths  (make-vector ntasks #f))
          (rpaths  (make-vector ntasks #f))
+         (ecmp-ix (make-vector ntasks 0))
          (rem-b   (make-vector ntasks 0))
          (t-cur   (make-vector ntasks 0.0))
          (t-start (make-vector ntasks 0.0))
@@ -121,9 +220,15 @@
                  (ldst (or (eq? op 'mem-store) (eq? op 'mem-load)))
                  (rd   (or (eq? op 'urma-read) (eq? op 'mem-load)))
                  (fp   (list->vector (ubnet:shortest-paths adj n-nodes src dst)))
-                 (rp   (list->vector (ubnet:shortest-paths adj n-nodes dst src))))
+                 (rp   (if rd (list->vector (ubnet:shortest-paths adj n-nodes dst src))
+               (if (eq? routing 'per-flow)
+                   (list->vector (ubnet:shortest-paths adj n-nodes dst src))
+                   (vector (car (ubnet:shortest-paths adj n-nodes dst src)))))))
             (vector-set! fpaths i fp)
             (vector-set! rpaths i rp)
+            (vector-set! ecmp-ix i (if (eq? routing 'per-flow)
+                                       (ubnet:select-ecmp-path (if rd rp fp) (if rd dst src) (if rd src dst) 7)
+                                       0))
             (vector-set! rem-b i sz)
             (vector-set! t-start i st)
             (vector-set! t-cur i st)
@@ -163,38 +268,39 @@
                    (ack-b (vector-ref ack-v best-i))
                    (rd    (vector-ref is-rd best-i))
                    (src   (vector-ref src-v best-i))
-                   (dst   (vector-ref dst-v best-i))
                    (k     (vector-ref pkt-idx best-i))
                    (pvec  (if rd (vector-ref rpaths best-i) (vector-ref fpaths best-i)))
                    (np    (vector-length pvec))
-                   (pidx  (cond
-                            ((eq? routing 'single-tp) 0)
-                            ((eq? routing 'packet-spray) (modulo k np))
-                            (else (ubnet:ecmp-hash src dst best-i np))))
                    (t0    (vector-ref t-cur best-i)))
               (if (and (vector-ref is-ldst best-i) (not rd) (> rem 8192) (< (vector-ref host-ldst-busy src) 0))
                   (vector-set! host-ldst-busy src best-i)
                   #t)
-              ;; Large multi-MB packet-spray burst optimization (preserves exact interleaving for < 1 MB)
-              (if (and (eq? routing 'packet-spray) (>= rem 1048576))
-                  (let* ((chunk (min 32 (quotient rem (* mtu np))))
+              ;; Packet-spray round batching: 1 packet per path (chunk=1) for < 1 MB preserves exact
+              ;; per-packet interleaving across all np paths while cutting scheduler overhead by np-fold;
+              ;; chunk=32 for multi-MB flows (>= 1 MB).
+              (if (and (eq? routing 'packet-spray) (> np 1) (>= rem (* mtu np)))
+                  (let* ((chunk (if (>= rem 1048576) (min 32 (quotient rem (* mtu np)))
+                       (min 2 (quotient rem (* mtu np)))))
                          (wire  (+ (* 1.0 mtu) (* 1.0 hdr)))
                          (sent  (* chunk np mtu)))
-                    (let slp ((p 0) (min-free 1e30))
+                    (let slp ((p 0) (max-free t0))
                       (if (>= p np)
                           (let ((nrem (- rem sent)))
                             (vector-set! rem-b best-i nrem)
                             (vector-set! pkt-idx best-i (+ k (* chunk np)))
-                            (vector-set! t-cur best-i min-free)
+                            (vector-set! t-cur best-i max-free)
                             (sim left))
                           (let* ((pth (vector-ref pvec p))
                                  (e0  (car pth))
                                  (tin (if (> (vector-ref e0 3) t0) (vector-ref e0 3) t0)))
                             (ubnet:send-burst-path! pth tin wire chunk sw-alloc-ns)
-                            (slp (+ p 1) (min min-free (vector-ref e0 3)))))))
-                  (let* ((pth   (vector-ref pvec pidx))
+                            (slp (+ p 1) (max max-free (vector-ref e0 3)))))))
+                  (let* ((pidx  (cond
+                                  ((eq? routing 'single-tp) 0)
+                                  ((eq? routing 'packet-spray) (modulo k np))
+                                  (else (vector-ref ecmp-ix best-i))))
+                         (pth   (vector-ref pvec pidx))
                          (fullp (quotient rem mtu))
-                         ;; Fine-grained 1-packet interleaving for < 64 KB or packet-spray; 8-pkt burst for large single-path
                          (cnt   (if (and (not (eq? routing 'packet-spray)) (>= rem 65536) (> fullp 1)) (min 8 fullp) 1))
                          (pay   (if (>= rem (* cnt mtu)) mtu rem))
                          (wire  (+ (* 1.0 pay) (* 1.0 hdr)))
@@ -208,7 +314,8 @@
                     (if (<= nrem 0)
                         (begin
                           (let ((fin (if rd arr
-                                         (let ((ap (vector-ref (vector-ref rpaths best-i) 0)))
+                                         (let* ((rpv (vector-ref rpaths best-i))
+                                                (ap  (vector-ref rpv (if (< pidx (vector-length rpv)) pidx 0))))
                                            (ubnet:send-burst-path! ap arr (* 1.0 ack-b) 1 sw-alloc-ns)))))
                             (vector-set! t-end best-i fin)
                             (vector-set! done? best-i #t)
