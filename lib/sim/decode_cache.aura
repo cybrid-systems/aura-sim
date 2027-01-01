@@ -39,7 +39,9 @@
 (define (sem-ends-tb? sem)
   (or (eq? sem 'a64-b) (eq? sem 'a64-bl) (eq? sem 'a64-br) (eq? sem 'a64-blr) (eq? sem 'a64-ret)
       (eq? sem 'a64-b-cond) (eq? sem 'a64-cbz) (eq? sem 'a64-cbnz) (eq? sem 'a64-tbz) (eq? sem 'a64-tbnz)
-      (eq? sem 'a64-svc) (eq? sem 'a64-brk) (eq? sem 'a64-hlt) (eq? sem 'a64-sys)))
+      (eq? sem 'a64-svc) (eq? sem 'a64-hvc) (eq? sem 'a64-smc) (eq? sem 'a64-eret)
+      (eq? sem 'a64-msr-reg) (eq? sem 'a64-msr-imm) (eq? sem 'a64-wfi) (eq? sem 'a64-wfe)
+      (eq? sem 'a64-brk) (eq? sem 'a64-hlt) (eq? sem 'a64-sys)))
 
 (define (sem-is-cond-branch? sem)
   (or (eq? sem 'a64-b-cond) (eq? sem 'a64-cbz) (eq? sem 'a64-cbnz) (eq? sem 'a64-tbz) (eq? sem 'a64-tbnz)))

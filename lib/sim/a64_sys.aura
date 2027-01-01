@@ -1,0 +1,574 @@
+;; lib/sim/a64_sys.aura — ARMv8-A EL0/EL1 Exception Model, System Registers & Interrupts
+;;
+;; Implements:
+;;   - Exception levels EL0 / EL1 with banked SP_EL0 / SP_EL1 and SPSel
+;;   - Architectural system registers: SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1,
+;;     MAIR_EL1, VBAR_EL1, ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1, SP_EL0, SP_EL1,
+;;     CurrentEL, SPSel, DAIF, NZCV, TPIDR_EL0, TPIDR_EL1, MPIDR_EL1, MIDR_EL1
+;;   - Synchronous, IRQ, FIQ, and SError exception entry via VBAR_EL1 vector table
+;;   - ERET return restoring PC, NZCV, DAIF, target EL, and SP banking
+;;   - SVC, HVC, SMC (PSCI hook), MSR/MRS (reg + imm), WFI/WFE/SEV, DAIF masking
+;;   - Zero overhead when unattached (cpu:sys == #f) so user-mode SE stays untouched.
+
+(require "lib/sim/isa" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+
+(export sim:a64-sys-module-info
+        sys:reg-key
+        ;; Well-known system register keys
+        SYSREG_MIDR_EL1 SYSREG_MPIDR_EL1
+        SYSREG_SCTLR_EL1 SYSREG_CPACR_EL1
+        SYSREG_TTBR0_EL1 SYSREG_TTBR1_EL1 SYSREG_TCR_EL1
+        SYSREG_SPSR_EL1 SYSREG_ELR_EL1 SYSREG_SP_EL0 SYSREG_SPSEL
+        SYSREG_CURRENT_EL SYSREG_NZCV SYSREG_DAIF
+        SYSREG_ESR_EL1 SYSREG_FAR_EL1 SYSREG_MAIR_EL1 SYSREG_VBAR_EL1
+        SYSREG_CONTEXTIDR_EL1 SYSREG_TPIDR_EL0 SYSREG_TPIDRRO_EL0 SYSREG_TPIDR_EL1
+        ;; Exception Class (EC) constants
+        EC_UNKNOWN EC_WFI_WFE EC_SVC64 EC_HVC64 EC_SMC64 EC_MSR_MRS
+        EC_IABT_LOW EC_IABT_CUR EC_DABT_LOW EC_DABT_CUR EC_BRK64
+        ;; Lifecycle & accessors
+        sys:make sys:attach! sys:cpu-sys
+        sys:el sys:set-el! sys:spsel sys:set-spsel!
+        sys:daif sys:set-daif! sys:irq-masked? sys:fiq-masked? sys:serror-masked?
+        sys:sp-el0 sys:set-sp-el0! sys:sp-el1 sys:set-sp-el1!
+        sys:core-id sys:set-core-id!
+        sys:read-reg sys:write-reg! sys:read-reg-int sys:write-reg-int!
+        sys:set-psci-handler! sys:set-ext-sysreg-handlers!
+        sys:set-tlbi-handler! sys:set-pending-irq-fn!
+        sys:set-pending-fiq! sys:set-pending-serror!
+        sys:mmu sys:set-mmu!
+        sys:wfi-waiting? sys:wake!
+        ;; Architectural exception delivery & execution
+        sys:make-esr sys:take-sync-exception! sys:take-irq! sys:take-fiq! sys:take-serror!
+        sys:deliver-pending-interrupts!
+        sys:step! sys:run!
+        sys:stats)
+
+(define (sim:a64-sys-module-info)
+  (list "a64_sys" "ARMv8-A EL0/EL1 exception model, system registers, and interrupts"))
+
+;; ── System register key encoding: (op0<<14)|(op1<<11)|(crn<<7)|(crm<<3)|op2 ──
+(define (sys:reg-key op0 op1 crn crm op2)
+  (+ (arithmetic-shift op0 14)
+     (arithmetic-shift op1 11)
+     (arithmetic-shift crn 7)
+     (arithmetic-shift crm 3)
+     op2))
+
+(define SYSREG_MIDR_EL1       (sys:reg-key 3 0 0 0 0))
+(define SYSREG_MPIDR_EL1      (sys:reg-key 3 0 0 0 5))
+(define SYSREG_SCTLR_EL1      (sys:reg-key 3 0 1 0 0))
+(define SYSREG_CPACR_EL1      (sys:reg-key 3 0 1 0 2))
+(define SYSREG_TTBR0_EL1      (sys:reg-key 3 0 2 0 0))
+(define SYSREG_TTBR1_EL1      (sys:reg-key 3 0 2 0 1))
+(define SYSREG_TCR_EL1        (sys:reg-key 3 0 2 0 2))
+(define SYSREG_SPSR_EL1       (sys:reg-key 3 0 4 0 0))
+(define SYSREG_ELR_EL1        (sys:reg-key 3 0 4 0 1))
+(define SYSREG_SP_EL0         (sys:reg-key 3 0 4 1 0))
+(define SYSREG_SPSEL          (sys:reg-key 3 0 4 2 0))
+(define SYSREG_CURRENT_EL     (sys:reg-key 3 0 4 2 2))
+(define SYSREG_NZCV           (sys:reg-key 3 3 4 2 0))
+(define SYSREG_DAIF           (sys:reg-key 3 3 4 2 1))
+(define SYSREG_ESR_EL1        (sys:reg-key 3 0 5 2 0))
+(define SYSREG_FAR_EL1        (sys:reg-key 3 0 6 0 0))
+(define SYSREG_MAIR_EL1       (sys:reg-key 3 0 10 2 0))
+(define SYSREG_VBAR_EL1       (sys:reg-key 3 0 12 0 0))
+(define SYSREG_CONTEXTIDR_EL1 (sys:reg-key 3 0 13 0 1))
+(define SYSREG_TPIDR_EL0      (sys:reg-key 3 3 13 0 2))
+(define SYSREG_TPIDRRO_EL0    (sys:reg-key 3 3 13 0 3))
+(define SYSREG_TPIDR_EL1      (sys:reg-key 3 0 13 0 4))
+
+;; Exception Class (EC) values (ARMv8-A ARM D13.2.37 ESR_EL1)
+(define EC_UNKNOWN  0)
+(define EC_WFI_WFE  1)
+(define EC_SVC64    21) ;; 21
+(define EC_HVC64    22) ;; 22
+(define EC_SMC64    23) ;; 23
+(define EC_MSR_MRS  24) ;; 24
+(define EC_IABT_LOW 32) ;; 32
+(define EC_IABT_CUR 33) ;; 33
+(define EC_DABT_LOW 36) ;; 36
+(define EC_DABT_CUR 37) ;; 37
+(define EC_BRK64    60) ;; 60
+
+;; DAIF bit positions inside 4-bit daif field (PSTATE.{D,A,I,F} = bits 9:6)
+;; D=8, A=4, I=2, F=1
+(define DAIF_D 8)
+(define DAIF_A 4)
+(define DAIF_I 2)
+(define DAIF_F 1)
+
+;; ── System state vector (21 slots) ──
+;;  0: 'a64-sys
+;;  1: el (0 or 1)
+;;  2: spsel (0 or 1)
+;;  3: daif (0..15; default 15 = all masked at reset)
+;;  4: sp-el0-lo    5: sp-el0-hi
+;;  6: sp-el1-lo    7: sp-el1-hi
+;;  8: sysregs (hash: key -> #(lo hi))
+;;  9: psci-handler (#f or (lambda (cpu sys fn-id x1 x2 x3) -> int))
+;; 10: ext-sysreg-read  (#f or (lambda (cpu sys key) -> #(lo hi) | #f))
+;; 11: ext-sysreg-write (#f or (lambda (cpu sys key lo hi) -> #t | #f))
+;; 12: tlbi-handler     (#f or (lambda (cpu sys op1 crn crm op2 lo hi) ...))
+;; 13: pending-irq-fn   (#f or (lambda (cpu sys) -> #t | #f))
+;; 14: pending-fiq (#f or #t)
+;; 15: pending-serror (#f or #t)
+;; 16: wfi-waiting (#f or #t)
+;; 17: wfe-event (#f or #t)
+;; 18: stats #(sync irq fiq serror eret svc hvc smc mrs msr wfi)
+;; 19: mmu (#f or mmu object)
+;; 20: core-id (int)
+
+(define (sys:make . args)
+  (let* ((core-id (if (null? args) 0 (car args)))
+         (regs (make-hash))
+         (st (make-vector 11 0)))
+    ;; Reset architectural defaults: MIDR_EL1 (Cortex-A53), MPIDR_EL1 (2147483648 | core-id)
+    (hash-set! regs SYSREG_MIDR_EL1  (vector 1091555380 0))
+    (hash-set! regs SYSREG_MPIDR_EL1 (vector (+ 2147483648 core-id) 0))
+    (hash-set! regs SYSREG_SCTLR_EL1 (vector 12912696 0)) ;; RES1 bits, M=0
+    (hash-set! regs SYSREG_CPACR_EL1 (vector 3145728 0)) ;; FPEN=11
+    (vector 'a64-sys
+            1          ;; el = EL1
+            1          ;; spsel = 1 (EL1h)
+            15         ;; daif = all masked
+            0 0        ;; sp-el0
+            0 0        ;; sp-el1
+            regs
+            #f #f #f #f #f
+            #f #f #f #f
+            st
+            #f
+            core-id)))
+
+(define (sys:attach! c s)
+  (cpu:set-sys! c s)
+  s)
+
+(define (sys:cpu-sys c) (cpu:sys c))
+(define (sys:el s) (vector-ref s 1))
+(define (sys:spsel s) (vector-ref s 2))
+(define (sys:daif s) (vector-ref s 3))
+(define (sys:set-daif! s v) (vector-set! s 3 (bitwise-and v 15)))
+(define (sys:irq-masked? s) (not (= (bitwise-and (vector-ref s 3) DAIF_I) 0)))
+(define (sys:fiq-masked? s) (not (= (bitwise-and (vector-ref s 3) DAIF_F) 0)))
+(define (sys:serror-masked? s) (not (= (bitwise-and (vector-ref s 3) DAIF_A) 0)))
+(define (sys:core-id s) (vector-ref s 20))
+(define (sys:set-core-id! s id)
+  (vector-set! s 20 id)
+  (hash-set! (vector-ref s 8) SYSREG_MPIDR_EL1 (vector (+ 2147483648 id) 0)))
+
+(define (sys:set-psci-handler! s fn) (vector-set! s 9 fn))
+(define (sys:set-ext-sysreg-handlers! s rfn wfn)
+  (vector-set! s 10 rfn)
+  (vector-set! s 11 wfn))
+(define (sys:set-tlbi-handler! s fn) (vector-set! s 12 fn))
+(define (sys:set-pending-irq-fn! s fn) (vector-set! s 13 fn))
+(define (sys:set-pending-fiq! s v) (vector-set! s 14 (if v #t #f)))
+(define (sys:set-pending-serror! s v) (vector-set! s 15 (if v #t #f)))
+(define (sys:mmu s) (vector-ref s 19))
+(define (sys:set-mmu! s m) (vector-set! s 19 m))
+(define (sys:wfi-waiting? s) (vector-ref s 16))
+(define (sys:wake! s)
+  (vector-set! s 16 #f)
+  (vector-set! s 17 #t))
+
+(define (sys-inc-stat! s idx)
+  (let ((st (vector-ref s 18)))
+    (vector-set! st idx (+ (vector-ref st idx) 1))))
+
+(define (sys:stats s)
+  (let ((st (vector-ref s 18)))
+    (list (cons 'sync   (vector-ref st 0))
+          (cons 'irq    (vector-ref st 1))
+          (cons 'fiq    (vector-ref st 2))
+          (cons 'serror (vector-ref st 3))
+          (cons 'eret   (vector-ref st 4))
+          (cons 'svc    (vector-ref st 5))
+          (cons 'hvc    (vector-ref st 6))
+          (cons 'smc    (vector-ref st 7))
+          (cons 'mrs    (vector-ref st 8))
+          (cons 'msr    (vector-ref st 9))
+          (cons 'wfi    (vector-ref st 10)))))
+
+;; ── SP banking helpers ──
+;; Active SP lives in CPU reg 31. Save active SP into its bank, then load target bank.
+(define (sys-using-sp1? s)
+  (and (= (vector-ref s 1) 1) (= (vector-ref s 2) 1)))
+
+(define (sys-save-active-sp! c s)
+  (let ((lo (cpu:get-x-sp-lo c 31))
+        (hi (cpu:get-x-sp-hi c 31)))
+    (if (sys-using-sp1? s)
+        (begin (vector-set! s 6 lo) (vector-set! s 7 hi))
+        (begin (vector-set! s 4 lo) (vector-set! s 5 hi)))))
+
+(define (sys-load-active-sp! c s)
+  (if (sys-using-sp1? s)
+      (cpu:set-x-sp! c 31 (vector-ref s 6) (vector-ref s 7))
+      (cpu:set-x-sp! c 31 (vector-ref s 4) (vector-ref s 5))))
+
+(define (sys:set-el! c s new-el new-spsel)
+  (sys-save-active-sp! c s)
+  (vector-set! s 1 (if (= new-el 0) 0 1))
+  (vector-set! s 2 (if (= new-el 0) 0 (if (= new-spsel 0) 0 1)))
+  (sys-load-active-sp! c s))
+
+(define (sys:set-spsel! c s new-spsel)
+  (sys-save-active-sp! c s)
+  (vector-set! s 2 (if (= new-spsel 0) 0 1))
+  (sys-load-active-sp! c s))
+
+(define (sys:sp-el0 c s)
+  (if (sys-using-sp1? s)
+      (u64:to-addr (vector-ref s 4) (vector-ref s 5))
+      (cpu:get-sp c)))
+
+(define (sys:set-sp-el0! c s val)
+  (let ((v (u64:from-int val)))
+    (vector-set! s 4 (vector-ref v 0))
+    (vector-set! s 5 (vector-ref v 1))
+    (if (not (sys-using-sp1? s))
+        (cpu:set-x-sp! c 31 (vector-ref v 0) (vector-ref v 1))
+        #f)))
+
+(define (sys:sp-el1 c s)
+  (if (sys-using-sp1? s)
+      (cpu:get-sp c)
+      (u64:to-addr (vector-ref s 6) (vector-ref s 7))))
+
+(define (sys:set-sp-el1! c s val)
+  (let ((v (u64:from-int val)))
+    (vector-set! s 6 (vector-ref v 0))
+    (vector-set! s 7 (vector-ref v 1))
+    (if (sys-using-sp1? s)
+        (cpu:set-x-sp! c 31 (vector-ref v 0) (vector-ref v 1))
+        #f)))
+
+;; ── System register read / write ──
+(define (sys:read-reg c s key)
+  (cond
+    ((= key SYSREG_CURRENT_EL)
+     (vector (arithmetic-shift (vector-ref s 1) 2) 0))
+    ((= key SYSREG_SPSEL)
+     (vector (vector-ref s 2) 0))
+    ((= key SYSREG_DAIF)
+     (vector (arithmetic-shift (vector-ref s 3) 6) 0))
+    ((= key SYSREG_NZCV)
+     (vector (arithmetic-shift (cpu:nzcv c) 28) 0))
+    ((= key SYSREG_SP_EL0)
+     (if (sys-using-sp1? s)
+         (vector (vector-ref s 4) (vector-ref s 5))
+         (vector (cpu:get-x-sp-lo c 31) (cpu:get-x-sp-hi c 31))))
+    ((= key SYSREG_TPIDR_EL0)
+     (let ((t (cpu:tpidr-el0 c)))
+       (vector (vector-ref t 0) (vector-ref t 1))))
+    (else
+     (let ((ext-r (vector-ref s 10)))
+       (let ((ev (if ext-r (ext-r c s key) #f)))
+         (if ev
+             ev
+             (let ((v (hash-ref (vector-ref s 8) key #f)))
+               (if v v (vector 0 0)))))))))
+
+(define (sys:write-reg! c s key lo hi)
+  (let ((ulo (u64:u32 lo)) (uhi (u64:u32 hi)))
+    (cond
+      ((= key SYSREG_SPSEL)
+       (sys:set-spsel! c s (bitwise-and ulo 1)))
+      ((= key SYSREG_DAIF)
+       (sys:set-daif! s (bitwise-and (arithmetic-shift ulo -6) 15)))
+      ((= key SYSREG_NZCV)
+       (cpu:set-nzcv! c (bitwise-and (arithmetic-shift ulo -28) 15)))
+      ((= key SYSREG_SP_EL0)
+       (vector-set! s 4 ulo)
+       (vector-set! s 5 uhi)
+       (if (not (sys-using-sp1? s))
+           (cpu:set-x-sp! c 31 ulo uhi)
+           #f))
+      ((= key SYSREG_TPIDR_EL0)
+       (cpu:set-tpidr-el0! c ulo uhi))
+      (else
+       (let ((ext-w (vector-ref s 11)))
+         (if (and ext-w (ext-w c s key ulo uhi))
+             #t
+             (hash-set! (vector-ref s 8) key (vector ulo uhi))))))))
+
+(define (sys:read-reg-int c s key)
+  (let ((v (sys:read-reg c s key)))
+    (u64:to-addr (vector-ref v 0) (vector-ref v 1))))
+
+(define (sys:write-reg-int! c s key val)
+  (let ((v (u64:from-int val)))
+    (sys:write-reg! c s key (vector-ref v 0) (vector-ref v 1))))
+
+;; ── Architectural Exception Entry & Return ──
+;; ESR_EL1 = (EC << 26) | (IL << 25) | (ISS & 33554431)
+(define (sys:make-esr ec iss)
+  (+ (arithmetic-shift (bitwise-and ec 63) 26)
+     (arithmetic-shift 1 25)
+     (bitwise-and iss 33554431)))
+
+;; Vector table offset from VBAR_EL1:
+;;   group: 0 = Current EL with SP0 (0), 1 = Current EL with SPx (512), 2 = Lower EL AArch64 (1024)
+;;   kind:  0 = Sync (+0), 1 = IRQ (+128), 2 = FIQ (+256), 3 = SError (+384)
+(define (sys-vector-offset el spsel kind-idx)
+  (let ((base (cond
+                ((= el 0) 1024)
+                ((= spsel 0) 0)
+                (else 512))))
+    (+ base (arithmetic-shift kind-idx 7))))
+
+(define (sys-enter-el1! c s kind-idx ret-pc esr far-opt)
+  (let* ((old-el (vector-ref s 1))
+         (old-spsel (vector-ref s 2))
+         (old-daif (vector-ref s 3))
+         (old-nzcv (cpu:nzcv c))
+         ;; SPSR_EL1: NZCV[31:28], DAIF[9:6], M[3:2]=EL, M[0]=SPSel
+         (spsr (+ (arithmetic-shift old-nzcv 28)
+                  (arithmetic-shift old-daif 6)
+                  (arithmetic-shift old-el 2)
+                  (if (= old-el 1) old-spsel 0)))
+         (vbar (sys:read-reg-int c s SYSREG_VBAR_EL1))
+         (vec-off (sys-vector-offset old-el old-spsel kind-idx)))
+    (sys:write-reg-int! c s SYSREG_SPSR_EL1 spsr)
+    (sys:write-reg-int! c s SYSREG_ELR_EL1 ret-pc)
+    (if esr (sys:write-reg-int! c s SYSREG_ESR_EL1 esr) #f)
+    (if far-opt (sys:write-reg-int! c s SYSREG_FAR_EL1 far-opt) #f)
+    ;; Mask DAIF, transition to EL1h, clear WFI, jump to vector
+    (sys:set-daif! s 15)
+    (sys:set-el! c s 1 1)
+    (vector-set! s 16 #f)
+    (cpu:set-pc! c (+ vbar vec-off))
+    (sys-inc-stat! s kind-idx)
+    #t))
+
+(define (sys:take-sync-exception! c s ret-pc ec iss far-opt)
+  (sys-enter-el1! c s 0 ret-pc (sys:make-esr ec iss) far-opt))
+
+(define (sys:take-irq! c s)
+  (sys-enter-el1! c s 1 (cpu:pc c) #f #f))
+
+(define (sys:take-fiq! c s)
+  (sys-enter-el1! c s 2 (cpu:pc c) #f #f))
+
+(define (sys:take-serror! c s)
+  (sys-enter-el1! c s 3 (cpu:pc c) #f #f))
+
+(define (sys:deliver-pending-interrupts! c s)
+  (cond
+    ((and (vector-ref s 15) (not (sys:serror-masked? s)))
+     (vector-set! s 15 #f)
+     (sys:take-serror! c s)
+     'serror)
+    ((and (vector-ref s 14) (not (sys:fiq-masked? s)))
+     (vector-set! s 14 #f)
+     (sys:take-fiq! c s)
+     'fiq)
+    ((let ((pfn (vector-ref s 13)))
+       (and pfn (pfn c s) (not (sys:irq-masked? s))))
+     (sys:take-irq! c s)
+     'irq)
+    (else #f)))
+
+;; Check if any pending interrupt (even masked) wakes WFI per ARMv8-A
+(define (sys-any-interrupt-pending? c s)
+  (or (vector-ref s 15)
+      (vector-ref s 14)
+      (let ((pfn (vector-ref s 13))) (and pfn (pfn c s)))))
+
+;; ── Register EL0/EL1 semantics into cpu_a64 (preserving user-mode SE when cpu:sys == #f) ──
+(define *orig-svc-handler* (cpu:lookup-semantics 'a64-svc))
+(define *orig-mrs-handler* (cpu:lookup-semantics 'a64-mrs))
+(define *orig-msr-handler* (cpu:lookup-semantics 'a64-msr-reg))
+(define *orig-sys-handler* (cpu:lookup-semantics 'a64-sys))
+
+(cpu:register-semantics! 'a64-svc
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (*orig-svc-handler* c d pc word)
+          (begin
+            (sys-inc-stat! s 5)
+            ;; Architectural SVC: ELR_EL1 = pc + 4, EC = 21, ISS = imm16
+            (sys:take-sync-exception! c s (+ pc 4) EC_SVC64 (isa:operand d 'imm16) #f))))))
+
+(cpu:register-semantics! 'a64-hvc
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (cpu:halt! c (list 'exception 'hvc pc "hvc without sys"))
+          (begin
+            (sys-inc-stat! s 6)
+            (let ((psci (vector-ref s 9)))
+              (if psci
+                  (let ((ret (psci c s
+                                   (cpu:get-x-int c 0)
+                                   (cpu:get-x-int c 1)
+                                   (cpu:get-x-int c 2)
+                                   (cpu:get-x-int c 3))))
+                    (if (number? ret) (cpu:set-x-int! c 0 ret) #f))
+                  (sys:take-sync-exception! c s (+ pc 4) EC_HVC64 (isa:operand d 'imm16) #f))))))))
+
+(cpu:register-semantics! 'a64-smc
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (cpu:halt! c (list 'exception 'smc pc "smc without sys"))
+          (begin
+            (sys-inc-stat! s 7)
+            (let ((psci (vector-ref s 9)))
+              (if psci
+                  (let ((ret (psci c s
+                                   (cpu:get-x-int c 0)
+                                   (cpu:get-x-int c 1)
+                                   (cpu:get-x-int c 2)
+                                   (cpu:get-x-int c 3))))
+                    (if (number? ret) (cpu:set-x-int! c 0 ret) #f))
+                  (sys:take-sync-exception! c s (+ pc 4) EC_SMC64 (isa:operand d 'imm16) #f))))))))
+
+(cpu:register-semantics! 'a64-eret
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (cpu:halt! c (list 'exception 'eret pc "eret without sys"))
+          (if (= (vector-ref s 1) 0)
+              ;; ERET at EL0 is UNDEFINED -> trap to EL1
+              (sys:take-sync-exception! c s pc EC_UNKNOWN 0 #f)
+              (let* ((spsr (sys:read-reg-int c s SYSREG_SPSR_EL1))
+                     (elr  (sys:read-reg-int c s SYSREG_ELR_EL1))
+                     (nzcv (bitwise-and (arithmetic-shift spsr -28) 15))
+                     (daif (bitwise-and (arithmetic-shift spsr -6) 15))
+                     (tgt-el (bitwise-and (arithmetic-shift spsr -2) 3))
+                     (tgt-spsel (bitwise-and spsr 1)))
+                (cpu:set-nzcv! c nzcv)
+                (sys:set-daif! s daif)
+                (sys:set-el! c s (if (> tgt-el 1) 1 tgt-el) tgt-spsel)
+                (cpu:set-pc! c elr)
+                (sys-inc-stat! s 4)))))))
+
+;; Check EL0 access permission for MRS/MSR: op1 == 3 is EL0-accessible
+(define (sys-el0-allowed? op1) (= op1 3))
+
+(cpu:register-semantics! 'a64-mrs
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (*orig-mrs-handler* c d pc word)
+          (let* ((op0 (+ 2 (isa:operand d 'o0)))
+                 (op1 (isa:operand d 'op1))
+                 (crn (isa:operand d 'crn))
+                 (crm (isa:operand d 'crm))
+                 (op2 (isa:operand d 'op2))
+                 (rt  (isa:operand d 'rt)))
+            (if (and (= (vector-ref s 1) 0) (not (sys-el0-allowed? op1)))
+                (sys:take-sync-exception! c s pc EC_MSR_MRS 0 #f)
+                (let ((v (sys:read-reg c s (sys:reg-key op0 op1 crn crm op2))))
+                  (cpu:set-x! c rt (vector-ref v 0) (vector-ref v 1))
+                  (sys-inc-stat! s 8))))))))
+
+(cpu:register-semantics! 'a64-msr-reg
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          (*orig-msr-handler* c d pc word)
+          (let* ((op0 (+ 2 (isa:operand d 'o0)))
+                 (op1 (isa:operand d 'op1))
+                 (crn (isa:operand d 'crn))
+                 (crm (isa:operand d 'crm))
+                 (op2 (isa:operand d 'op2))
+                 (rt  (isa:operand d 'rt)))
+            (if (and (= (vector-ref s 1) 0) (not (sys-el0-allowed? op1)))
+                (sys:take-sync-exception! c s pc EC_MSR_MRS 0 #f)
+                (begin
+                  (sys:write-reg! c s (sys:reg-key op0 op1 crn crm op2)
+                                  (cpu:get-x-lo c rt) (cpu:get-x-hi c rt))
+                  (sys-inc-stat! s 9))))))))
+
+;; MSR (immediate): PSTATE.{SPSel, DAIFSet, DAIFClr}
+(cpu:register-semantics! 'a64-msr-imm
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (not s)
+          #t
+          (let ((op1 (isa:operand d 'op1))
+                (crm (isa:operand d 'crm))
+                (op2 (isa:operand d 'op2)))
+            (if (and (= (vector-ref s 1) 0) (not (= op1 3)))
+                (sys:take-sync-exception! c s pc EC_MSR_MRS 0 #f)
+                (begin
+                  (cond
+                    ((and (= op1 0) (= op2 5)) ;; SPSel
+                     (sys:set-spsel! c s (bitwise-and crm 1)))
+                    ((and (= op1 3) (= op2 6)) ;; DAIFSet
+                     (sys:set-daif! s (bitwise-ior (vector-ref s 3) crm)))
+                    ((and (= op1 3) (= op2 7)) ;; DAIFClr
+                     (sys:set-daif! s (bitwise-and (vector-ref s 3) (bitwise-xor crm 15))))
+                    (else #f))
+                  (sys-inc-stat! s 9))))))))
+
+(cpu:register-semantics! 'a64-wfi
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if s
+          (begin
+            (sys-inc-stat! s 10)
+            (if (sys-any-interrupt-pending? c s)
+                (vector-set! s 16 #f)
+                (vector-set! s 16 #t)))
+          #t))))
+
+(cpu:register-semantics! 'a64-wfe
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if s
+          (if (vector-ref s 17)
+              (vector-set! s 17 #f)
+              (if (sys-any-interrupt-pending? c s)
+                  #t
+                  (vector-set! s 16 #t)))
+          #t))))
+
+(cpu:register-semantics! 'a64-sev
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if s (vector-set! s 17 #t) #t))))
+
+(cpu:register-semantics! 'a64-sys
+  (lambda (c d pc word)
+    (let ((s (cpu:sys c)))
+      (if (and s (= (isa:operand d 'crn) 8))
+          ;; TLBI (CRn = 8)
+          (if (= (vector-ref s 1) 0)
+              (sys:take-sync-exception! c s pc EC_MSR_MRS 0 #f)
+              (let ((th (vector-ref s 12))
+                    (rt (isa:operand d 'rt)))
+                (if th
+                    (th c s (isa:operand d 'op1) 8 (isa:operand d 'crm) (isa:operand d 'op2)
+                        (cpu:get-x-lo c rt) (cpu:get-x-hi c rt))
+                    #t)))
+          (*orig-sys-handler* c d pc word)))))
+
+;; ── System-aware step & run (delivers pending interrupts + handles WFI) ──
+(define (sys:step! c s)
+  (if (cpu:halted? c)
+      #f
+      (begin
+        (let ((deliv (sys:deliver-pending-interrupts! c s)))
+          (if deliv
+              #t
+              (if (vector-ref s 16)
+                  ;; WFI stalled: wake if any interrupt pending (even masked)
+                  (if (sys-any-interrupt-pending? c s)
+                      (begin (vector-set! s 16 #f) #t)
+                      #f)
+                  (cpu:step! c)))))))
+
+(define (sys:run! c s max-steps)
+  (let loop ((n 0))
+    (if (or (>= n max-steps) (cpu:halted? c))
+        n
+        (if (sys:step! c s)
+            (loop (+ n 1))
+            n))))

@@ -1,0 +1,221 @@
+;; tests/test_a64_sys.aura — Tests & benchmark for ARMv8-A EL0/EL1 exception model
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+
+(test:begin "test_a64_sys")
+
+;; Helper A64 instruction encoders
+(define (enc-movz rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 165 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-add-imm rd rn imm12)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 17 24)
+     (arithmetic-shift imm12 10) (arithmetic-shift rn 5) rd))
+(define (enc-svc imm16) (+ 3556769793 (arithmetic-shift imm16 5)))
+(define (enc-hvc imm16) (+ 3556769794 (arithmetic-shift imm16 5)))
+(define (enc-smc imm16) (+ 3556769795 (arithmetic-shift imm16 5)))
+(define ENC_ERET 3600745440)
+(define ENC_WFI  3573751935)
+(define ENC_NOP  3573751839)
+(define (enc-mrs rt op0 op1 crn crm op2)
+  (+ 3576692736
+     (arithmetic-shift (- op0 2) 19)
+     (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12)
+     (arithmetic-shift crm 8)
+     (arithmetic-shift op2 5)
+     rt))
+(define (enc-msr-reg op0 op1 crn crm op2 rt)
+  (+ 3574595584
+     (arithmetic-shift (- op0 2) 19)
+     (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12)
+     (arithmetic-shift crm 8)
+     (arithmetic-shift op2 5)
+     rt))
+(define (enc-daifset imm4) (+ 3573760223 (arithmetic-shift (bitwise-and imm4 15) 8)))
+(define (enc-daifclr imm4) (+ 3573760255 (arithmetic-shift (bitwise-and imm4 15) 8)))
+(define (enc-spsel imm1)   (+ 3573563583 (arithmetic-shift (bitwise-and imm1 1) 8)))
+
+(define (emit-words! m base words)
+  (let loop ((addr base) (ws words))
+    (if (null? ws)
+        addr
+        (begin (mem:write-u32! m addr (car ws))
+               (loop (+ addr 4) (cdr ws))))))
+
+;; 1. System registers & SP banking
+(test:case "sysregs read/write and SP_EL0/SP_EL1 banking" (lambda ()
+  (let* ((m (mem:make))
+         (c (cpu:make m))
+         (s (sys:attach! c (sys:make 2))))
+    (test:assert-eq (sys:el s) 1 "boot at EL1")
+    (test:assert-eq (sys:spsel s) 1 "boot with EL1h")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_CURRENT_EL) 4 "CurrentEL = 1<<2")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_MPIDR_EL1) (+ 2147483648 2) "MPIDR core 2")
+    (sys:set-sp-el1! c s 524288)
+    (sys:set-sp-el0! c s 262144)
+    (test:assert-eq (cpu:get-sp c) 524288 "active SP is SP_EL1")
+    (sys:set-spsel! c s 0)
+    (test:assert-eq (cpu:get-sp c) 262144 "switched to SP_EL0")
+    (sys:set-spsel! c s 1)
+    (test:assert-eq (cpu:get-sp c) 524288 "switched back to SP_EL1")
+    ;; MRS/MSR of VBAR_EL1, SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1, MAIR_EL1
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1  65536)
+    (sys:write-reg-int! c s SYSREG_TCR_EL1   46361)
+    (sys:write-reg-int! c s SYSREG_TTBR0_EL1 131072)
+    (sys:write-reg-int! c s SYSREG_TTBR1_EL1 196608)
+    (sys:write-reg-int! c s SYSREG_MAIR_EL1  16729088)
+    (test:assert-eq (sys:read-reg-int c s SYSREG_VBAR_EL1) 65536 "VBAR_EL1")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_TTBR0_EL1) 131072 "TTBR0_EL1")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_MAIR_EL1) 16729088 "MAIR_EL1"))))
+
+;; 2. EL1 -> ERET -> EL0 -> SVC -> EL1 vector (+1024) -> ERET -> EL0
+(test:case "EL1 ERET to EL0, SVC trap to VBAR+1024, ERET back to EL0" (lambda ()
+  (let* ((m (mem:make))
+         (c (cpu:make m))
+         (s (sys:attach! c (sys:make 0)))
+         (vbar 65536)
+         (el1-start 8192)
+         (el0-start 16384))
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1 vbar)
+    (sys:set-sp-el1! c s 589824)
+    (sys:set-sp-el0! c s 327680)
+    ;; EL1 boot stub: set SPSR_EL1 = 0 (EL0t, DAIF=0), ELR_EL1 = el0-start, ERET
+    (sys:write-reg-int! c s SYSREG_SPSR_EL1 0)
+    (sys:write-reg-int! c s SYSREG_ELR_EL1 el0-start)
+    (emit-words! m el1-start (list ENC_ERET))
+    ;; EL0 program: x0 = 10; SVC #7; x0 = x0 + 1; NOP
+    (emit-words! m el0-start
+                 (list (enc-movz 0 10 0)
+                       (enc-svc 7)
+                       (enc-add-imm 0 0 1)
+                       ENC_NOP))
+    ;; EL1 Lower-EL Sync handler at VBAR + 1024: read ESR_EL1 into x1, x0 = x0 + 32, ERET
+    (emit-words! m (+ vbar 1024)
+                 (list (enc-mrs 1 3 0 5 2 0) ;; MRS x1, ESR_EL1
+                       (enc-add-imm 0 0 32)
+                       ENC_ERET))
+    (cpu:set-pc! c el1-start)
+    (sys:step! c s) ;; ERET -> EL0
+    (test:assert-eq (sys:el s) 0 "now in EL0")
+    (test:assert-eq (cpu:pc c) el0-start "PC at el0-start")
+    (test:assert-eq (cpu:get-sp c) 327680 "SP is SP_EL0")
+    (sys:step! c s) ;; movz x0, #10
+    (sys:step! c s) ;; svc #7 -> jumps to VBAR+1024
+    (test:assert-eq (sys:el s) 1 "trapped to EL1")
+    (test:assert-eq (cpu:pc c) (+ vbar 1024) "vector at VBAR+1024")
+    (test:assert-eq (cpu:get-sp c) 589824 "SP restored to SP_EL1")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_ELR_EL1) (+ el0-start 8) "ELR_EL1 = pc+4")
+    (sys:step! c s) ;; MRS x1, ESR_EL1
+    (test:assert-eq (cpu:get-x-int c 1) (sys:make-esr EC_SVC64 7) "ESR_EL1 EC=21 ISS=7")
+    (sys:step! c s) ;; add x0, x0, #32
+    (sys:step! c s) ;; ERET -> back to EL0
+    (test:assert-eq (sys:el s) 0 "returned to EL0")
+    (test:assert-eq (cpu:pc c) (+ el0-start 8) "resumed after SVC")
+    (sys:step! c s) ;; add x0, x0, #1
+    (test:assert-eq (cpu:get-x-int c 0) 43 "x0 = 10 + 32 + 1 = 43"))))
+
+;; 3. DAIF masking, IRQ/FIQ/SError delivery, and WFI wakeup
+(test:case "DAIFSet/DAIFClr masking, IRQ/FIQ/SError vector dispatch, and WFI" (lambda ()
+  (let* ((m (mem:make))
+         (c (cpu:make m))
+         (s (sys:attach! c (sys:make 0)))
+         (vbar 65536)
+         (irq-pending #f))
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1 vbar)
+    (sys:set-pending-irq-fn! s (lambda (cpu sys) irq-pending))
+    ;; EL1h code: DAIFClr #2 (unmask IRQ), WFI, NOP
+    (emit-words! m 12288 (list (enc-daifclr 2) ENC_WFI ENC_NOP))
+    ;; EL1h IRQ vector at VBAR + 640: x5 = 99, ERET
+    (emit-words! m (+ vbar 640) (list (enc-movz 5 99 0) ENC_ERET))
+    ;; EL1h FIQ vector at VBAR + 768: x6 = 77, ERET
+    (emit-words! m (+ vbar 768) (list (enc-movz 6 77 0) ENC_ERET))
+    ;; EL1h SError vector at VBAR + 896: x7 = 55, ERET
+    (emit-words! m (+ vbar 896) (list (enc-movz 7 55 0) ENC_ERET))
+    (cpu:set-pc! c 12288)
+    (test:assert-eq (sys:irq-masked? s) #t "IRQ masked at reset")
+    (sys:step! c s) ;; DAIFClr #2
+    (test:assert-eq (sys:irq-masked? s) #f "IRQ unmasked")
+    (sys:step! c s) ;; WFI (no irq pending -> stalls)
+    (test:assert-eq (sys:wfi-waiting? s) #t "WFI stalled")
+    (test:assert-eq (sys:step! c s) #f "still stalled while no IRQ")
+    ;; Raise IRQ -> wakes WFI & enters VBAR+640
+    (set! irq-pending #t)
+    (test:assert-eq (sys:step! c s) #t "IRQ delivered")
+    (test:assert-eq (sys:wfi-waiting? s) #f "WFI cleared")
+    (test:assert-eq (cpu:pc c) (+ vbar 640) "entered EL1h IRQ vector")
+    (set! irq-pending #f)
+    (sys:step! c s) ;; movz x5, #99
+    (sys:step! c s) ;; ERET
+    (test:assert-eq (cpu:get-x-int c 5) 99 "IRQ handler ran")
+    ;; Test FIQ & SError unmask + delivery
+    (sys:set-daif! s 0)
+    (sys:set-pending-fiq! s #t)
+    (sys:step! c s)
+    (test:assert-eq (cpu:pc c) (+ vbar 768) "entered EL1h FIQ vector")
+    (sys:step! c s) (sys:step! c s)
+    (test:assert-eq (cpu:get-x-int c 6) 77 "FIQ handler ran")
+    (sys:set-pending-serror! s #t)
+    (sys:step! c s)
+    (test:assert-eq (cpu:pc c) (+ vbar 896) "entered EL1h SError vector")
+    (sys:step! c s) (sys:step! c s)
+    (test:assert-eq (cpu:get-x-int c 7) 55 "SError handler ran"))))
+
+;; 4. HVC/SMC PSCI hook + EL0 privilege trap
+(test:case "HVC/SMC PSCI dispatch and EL0 privilege trap on EL1 sysreg" (lambda ()
+  (let* ((m (mem:make))
+         (c (cpu:make m))
+         (s (sys:attach! c (sys:make 0)))
+         (vbar 65536)
+         (psci-calls 0))
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1 vbar)
+    (sys:set-psci-handler! s
+      (lambda (cpu sys fn x1 x2 x3)
+        (set! psci-calls (+ psci-calls 1))
+        (if (= fn 2214592512) 65537 (+ x1 x2))))
+    ;; HVC + SMC calls from EL1
+    (emit-words! m 24576 (list (enc-hvc 0) (enc-smc 0)))
+    (cpu:set-pc! c 24576)
+    (cpu:set-x-int! c 0 2214592512)
+    (sys:step! c s)
+    (test:assert-eq (cpu:get-x-int c 0) 65537 "HVC PSCI_VERSION = 1.1")
+    (cpu:set-x-int! c 0 1) (cpu:set-x-int! c 1 17) (cpu:set-x-int! c 2 25)
+    (sys:step! c s)
+    (test:assert-eq (cpu:get-x-int c 0) 42 "SMC PSCI custom return")
+    (test:assert-eq psci-calls 2 "2 PSCI calls")
+    ;; Switch to EL0 and attempt MRS SCTLR_EL1 -> must trap to VBAR+1024 with EC_MSR_MRS
+    (sys:set-el! c s 0 0)
+    (emit-words! m 28672 (list (enc-mrs 0 3 0 1 0 0)))
+    (cpu:set-pc! c 28672)
+    (sys:step! c s)
+    (test:assert-eq (sys:el s) 1 "trapped EL0 MSR/MRS to EL1")
+    (test:assert-eq (cpu:pc c) (+ vbar 1024) "vector VBAR+1024")
+    (test:assert-eq (sys:read-reg-int c s SYSREG_ESR_EL1) (sys:make-esr EC_MSR_MRS 0) "EC_MSR_MRS"))))
+
+;; 5. Micro-benchmark: EL0 <-> EL1 SVC+ERET round-trip throughput
+(test:case "SVC + ERET round-trip throughput benchmark" (lambda ()
+  (let* ((m (mem:make))
+         (c (cpu:make m))
+         (s (sys:attach! c (sys:make 0)))
+         (vbar 65536)
+         (el0 16384)
+         (n-trips 200))
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1 vbar)
+    (sys:set-el! c s 0 0)
+    ;; Loop: SVC #1; B -4 (402653183)
+    (emit-words! m el0 (list (enc-svc 1) 402653183))
+    ;; Handler at VBAR+1024: ADD x0, x0, #1; ERET
+    (emit-words! m (+ vbar 1024) (list (enc-add-imm 0 0 1) ENC_ERET))
+    (cpu:set-pc! c el0)
+    (let* ((t0 (current-time-ms))
+           (steps (sys:run! c s (* n-trips 4)))
+           (dt (max 1 (- (current-time-ms) t0)))
+           (trips-per-s (quotient (* n-trips 1000) dt)))
+      (test:assert-eq (cpu:get-x-int c 0) n-trips "200 SVC/ERET round-trips completed")
+      (display (list 'BENCH_A64_SYS 'trips n-trips 'steps steps 'ms dt 'trips/s trips-per-s 'stats (sys:stats s)))
+      (newline)))))
+
+(test:finish)

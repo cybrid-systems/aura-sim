@@ -485,10 +485,19 @@
 (definst ret
   (encoding (1101011 7) (0010 4) (11111 5) (000000 6) (rn 5) (00000 5))
   (asm "ret") (class branch) (semantics a64-ret))
+(definst eret
+  (encoding (1101011 7) (0100 4) (11111 5) (000000 6) (11111 5) (00000 5))
+  (asm "eret") (class branch) (semantics a64-eret))
 
 (definst svc
   (encoding (11010100 8) (000 3) (imm16 16) (00001 5))
   (asm "svc") (class system) (semantics a64-svc))
+(definst hvc
+  (encoding (11010100 8) (000 3) (imm16 16) (00010 5))
+  (asm "hvc") (class system) (semantics a64-hvc))
+(definst smc
+  (encoding (11010100 8) (000 3) (imm16 16) (00011 5))
+  (asm "smc") (class system) (semantics a64-smc))
 (definst brk
   (encoding (11010100 8) (001 3) (imm16 16) (00000 5))
   (asm "brk") (class system) (semantics a64-brk))
@@ -535,6 +544,9 @@
 (definst msr-reg
   (encoding (1101010100 10) (0 1) (1 1) (o0 1) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
   (asm "msr") (class system) (semantics a64-msr-reg))
+(definst msr-imm
+  (encoding (1101010100 10) (0 1) (00 2) (op1 3) (0100 4) (crm 4) (op2 3) (11111 5))
+  (asm "msr") (class system) (semantics a64-msr-imm))
 (definst sys
   (encoding (1101010100 10) (0 1) (01 2) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
   (asm "sys") (class system) (semantics a64-sys))

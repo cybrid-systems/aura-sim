@@ -12,7 +12,8 @@
 
 (export sim:cpu-module-info
         cpu:make cpu:mem cpu:pc cpu:set-pc! cpu:nzcv cpu:set-nzcv!
-        cpu:halted? cpu:halt! cpu:halt-reason cpu:inst-count cpu:exception
+        cpu:halted? cpu:halt! cpu:unhalt! cpu:halt-reason cpu:inst-count cpu:exception
+        cpu:sys cpu:set-sys!
         cpu:get-x-lo cpu:get-x-hi cpu:get-x-sp-lo cpu:get-x-sp-hi cpu:get-x-int
         cpu:set-x! cpu:set-x-sp! cpu:set-x-int! cpu:set-w!
         cpu:get-sp cpu:set-sp!
@@ -70,6 +71,7 @@
           0
           0
           (vector 0 0)
+          #f
           #f))
 
 (define (cpu:mem c) (vector-ref c 5))
@@ -82,6 +84,11 @@
 (define (cpu:halt! c reason)
   (vector-set! c 6 #t)
   (vector-set! c 7 reason))
+(define (cpu:unhalt! c)
+  (vector-set! c 6 #f)
+  (vector-set! c 7 #f))
+(define (cpu:sys c) (vector-ref c 18))
+(define (cpu:set-sys! c s) (vector-set! c 18 s))
 (define (cpu:inst-count c) (vector-ref c 8))
 (define (cpu:exception c) (vector-ref c 12))
 (define (cpu:get-vreg c r) (vector-ref (vector-ref c 13) r))
