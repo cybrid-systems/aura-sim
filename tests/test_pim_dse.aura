@@ -1,0 +1,61 @@
+;; tests/test_pim_dse.aura — Verify evolutionary PIM offload partitioning, Pareto optimality & reproducibility
+(require "lib/sim/test" all:)
+(require "lib/sim/pim_dse" all:)
+
+(test:begin "test_pim_dse")
+
+;; ── Test 1: Evolutionary search finds partitions dominating or non-dominated by manual baselines ──
+(test:case "evolutionary-search-beats-manual-baselines"
+  (lambda ()
+    (let* ((wl  (pim-dse:default-workload))
+           (res (pim-dse:search wl 'HBM3 2027 12 10))
+           (bs  (cdr (assoc 'baselines res)))
+           (ev-cpu (cdr (assoc 'all-cpu bs)))
+           (ev-bp  (cdr (assoc 'all-bank-pim bs)))
+           (ev-cp  (cdr (assoc 'all-channel-pim bs)))
+           (front  (cdr (assoc 'pareto-frontier res)))
+           (best   (cdr (assoc 'best-balanced res)))
+           ;; Check whether best-balanced strictly beats all-cpu on time, energy, and host-bytes
+           (beats-cpu (pim-dse:dominates? best ev-cpu))
+           ;; Check whether best-balanced beats all-bank-pim on time (by keeping irregular/high-AI kernels on CPU!)
+           (faster-than-bp (< (cdr (assoc 'time-ns best)) (cdr (assoc 'time-ns ev-bp))))
+           (faster-than-cp (< (cdr (assoc 'time-ns best)) (cdr (assoc 'time-ns ev-cp)))))
+      (test:assert-true (> (length front) 0) "Non-empty Pareto frontier")
+      (test:assert-true beats-cpu "Evolved hybrid partition strictly dominates All-CPU baseline")
+      (test:assert-true faster-than-bp "Evolved hybrid partition is faster than All-Bank-PIM baseline")
+      (test:assert-true faster-than-cp "Evolved hybrid partition is faster than All-Channel-PIM baseline")
+      (test:assert-true (not (pim-dse:dominates? ev-cpu best)) "All-CPU does not dominate evolved solution")
+      (test:assert-true (not (pim-dse:dominates? ev-bp best)) "All-Bank-PIM does not dominate evolved solution")
+      (test:assert-true (not (pim-dse:dominates? ev-cp best)) "All-Channel-PIM does not dominate evolved solution")
+      (display (list 'BENCH_PIM_DSE
+                     'candidates (cdr (assoc 'candidates-evaluated res))
+                     'pareto-size (length front)
+                     'all-cpu-ns (cdr (assoc 'time-ns ev-cpu))
+                     'all-cpu-nj (cdr (assoc 'energy-nj ev-cpu))
+                     'all-cpu-bytes (cdr (assoc 'host-bytes ev-cpu))
+                     'all-bp-ns (cdr (assoc 'time-ns ev-bp))
+                     'all-bp-nj (cdr (assoc 'energy-nj ev-bp))
+                     'all-cp-ns (cdr (assoc 'time-ns ev-cp))
+                     'best-ns (cdr (assoc 'time-ns best))
+                     'best-nj (cdr (assoc 'energy-nj best))
+                     'best-bytes (cdr (assoc 'host-bytes best))
+                     'best-genome (cdr (assoc 'genome best))))
+      (newline))))
+
+;; ── Test 2: Reproducibility — identical seed yields identical candidate log and Pareto frontier ──
+(test:case "reproducible-candidate-log-and-pareto-frontier"
+  (lambda ()
+    (let* ((wl (pim-dse:default-workload))
+           (r1 (pim-dse:search wl 'DDR5 4242 10 8))
+           (r2 (pim-dse:search wl 'DDR5 4242 10 8))
+           (log1 (cdr (assoc 'candidate-log r1)))
+           (log2 (cdr (assoc 'candidate-log r2)))
+           (f1   (cdr (assoc 'pareto-frontier r1)))
+           (f2   (cdr (assoc 'pareto-frontier r2))))
+      (test:assert-eq (length log1) (length log2) "Identical candidate log length")
+      (test:assert-true (equal? log1 log2) "Byte-identical candidate log across repeated seeded runs")
+      (test:assert-true (equal? f1 f2) "Identical Pareto frontier across repeated seeded runs")
+      (display (list 'BENCH_PIM_DSE_REPRO 'seed 4242 'logged (length log1) 'pareto (length f1)))
+      (newline))))
+
+(test:finish)

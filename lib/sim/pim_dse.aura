@@ -1,0 +1,293 @@
+;; lib/sim/pim_dse.aura — Evolutionary Multi-Objective Search for PIM Offload Partitioning
+;; Pure Aura, zero third-party dependencies.
+;; Integrates with lib/sim/dse.aura, lib/sim/pim_metrics.aura, and lib/sim/dram_power.aura.
+
+(require "lib/sim/dse" all:)
+(require "lib/sim/pim_metrics" all:)
+
+(define (sim:pim-dse-module-info)
+  (list 'module 'sim/pim-dse 'version "0.1.0"
+        'features '(evolvable-partition-genome multi-objective-pareto reproducible-candidate-log)))
+
+;; ── Deterministic LCG PRNG (reproducible search trajectory) ──
+(define (pim-dse:make-rng seed) (vector seed))
+(define (pim-dse:rng-next! rng)
+  (let ((nx (modulo (+ (* (vector-ref rng 0) 1103515245) 12345) 2147483648)))
+    (vector-set! rng 0 nx)
+    nx))
+(define (pim-dse:rng-int! rng n)
+  (modulo (quotient (pim-dse:rng-next! rng) 65536) n))
+
+;; ── Workload Kernel Specification ──
+;; Each kernel: #(name elem-count elem-bytes arith-intensity irregular?)
+;;   arith-intensity: ops per byte (low = memory-bound, high = compute-bound)
+;;   irregular?: #t if branch-heavy / pointer-chasing (poor fit for SIMD bank-PIM)
+(define (pim-dse:make-kernel name elems elem-bytes ai irregular?)
+  (vector name elems elem-bytes ai irregular?))
+
+;; Representative 5-kernel mixed AI/analytics pipeline:
+;; k0: embed-gather (memory-bound, regular, large) -> ideal for bank-PIM
+;; k1: gemv-proj    (memory-bound, regular, very large) -> ideal for bank-PIM
+;; k2: relu-scale   (streaming, medium) -> good on channel-PIM or bank-PIM
+;; k3: topk-sort    (branch-heavy, irregular, small) -> best on CPU!
+;; k4: dense-conv   (compute-bound AI=32, small footprint) -> best on CPU!
+(define (pim-dse:default-workload)
+  (vector
+    (pim-dse:make-kernel 'embed-gather 8192 8 1 #f)
+    (pim-dse:make-kernel 'gemv-proj    16384 8 2 #f)
+    (pim-dse:make-kernel 'relu-scale   4096 8 1 #f)
+    (pim-dse:make-kernel 'topk-sort    512  8 4 #t)
+    (pim-dse:make-kernel 'dense-conv   1024 8 32 #f)))
+
+;; ── Evolvable Partitioning Representation (Genome) ──
+;; A partition genome is a vector of length N (one gene per kernel),
+;; where each gene is a pair (target . cache-policy):
+;;   target:       'cpu | 'bank-pim | 'channel-pim
+;;   cache-policy: 'cacheable | 'uncacheable
+(define (pim-dse:make-uniform-genome n target policy)
+  (let ((g (make-vector n #f)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (vector-set! g i (cons target policy)) (loop (+ i 1)))
+          g))))
+
+(define (pim-dse:clone-genome g)
+  (let* ((n (vector-length g))
+         (c (make-vector n #f)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (vector-set! c i (cons (car (vector-ref g i)) (cdr (vector-ref g i))))
+                 (loop (+ i 1)))
+          c))))
+
+(define (pim-dse:genome->list g)
+  (let ((n (vector-length g)))
+    (let loop ((i 0) (acc '()))
+      (if (>= i n)
+          (reverse acc)
+          (loop (+ i 1) (cons (vector-ref g i) acc))))))
+
+;; Mutation operator: randomly flip 1 or 2 kernel targets / cache policies
+(define (pim-dse:mutate-genome rng g)
+  (let* ((n (vector-length g))
+         (c (pim-dse:clone-genome g))
+         (targets (vector 'cpu 'bank-pim 'channel-pim))
+         (policies (vector 'cacheable 'uncacheable))
+         (n-flips (+ 1 (pim-dse:rng-int! rng 2))))
+    (let loop ((k 0))
+      (if (>= k n-flips)
+          c
+          (let* ((idx (pim-dse:rng-int! rng n))
+                 (cur (vector-ref c idx)))
+            (if (= (pim-dse:rng-int! rng 3) 0)
+                ;; Flip cache policy
+                (vector-set! c idx (cons (car cur) (vector-ref policies (pim-dse:rng-int! rng 2))))
+                ;; Flip execution target
+                (vector-set! c idx (cons (vector-ref targets (pim-dse:rng-int! rng 3)) (cdr cur))))
+            (loop (+ k 1)))))))
+
+;; Single-point crossover between two parent genomes
+(define (pim-dse:crossover-genomes rng g1 g2)
+  (let* ((n (vector-length g1))
+         (cut (+ 1 (pim-dse:rng-int! rng (- n 1))))
+         (child (make-vector n #f)))
+    (let loop ((i 0))
+      (if (>= i n)
+          child
+          (let ((src (if (< i cut) g1 g2)))
+            (vector-set! child i (cons (car (vector-ref src i)) (cdr (vector-ref src i))))
+            (loop (+ i 1)))))))
+
+;; ── Multi-Objective Evaluator (time-ns, energy-nj, host-bytes) ──
+;; Accounts for:
+;;   - Per-kernel execution time, energy & host<->mem data movement (via pim-met JEDEC energy model)
+;;   - Compute-bound / irregular kernel penalties on PIM units (bank-PIM hates branches & high AI)
+;;   - Coherence flush overhead when transitioning CPU(cacheable) <-> PIM
+;;   - Data migration overhead when switching between bank-PIM and channel-PIM domains
+(define (pim-dse:evaluate-partition workload genome dram-std)
+  (let* ((em (pim-met:make-energy-model dram-std))
+         (n  (vector-length workload))
+         (e-io  (pim-met:em-e-io em))
+         (e-rd  (pim-met:em-e-rd em))
+         (e-act (pim-met:em-e-act em))
+         (e-pre (pim-met:em-e-pre em))
+         (clk   (pim-met:em-clk-ghz em))
+         (bw    (pim-met:em-chan-bw em)))
+    (let loop ((i 0) (prev-target 'cpu) (prev-policy 'cacheable)
+               (tot-ns 0.0) (tot-nj 0.0) (tot-host-bytes 0))
+      (if (>= i n)
+          (list (cons 'genome (pim-dse:genome->list genome))
+                (cons 'time-ns tot-ns)
+                (cons 'energy-nj tot-nj)
+                (cons 'host-bytes tot-host-bytes))
+          (let* ((k    (vector-ref workload i))
+                 (elems (vector-ref k 1))
+                 (eb    (vector-ref k 2))
+                 (ai    (vector-ref k 3))
+                 (irreg (vector-ref k 4))
+                 (gene  (vector-ref genome i))
+                 (tgt   (car gene))
+                 (pol   (cdr gene))
+                 (bytes (* 2 elems eb))
+                 (lines (quotient (+ bytes 63) 64))
+                 (rows  (quotient (+ bytes 2047) 2048))
+                 ;; Transition overhead between previous kernel domain and current kernel domain
+                 (need-flush (and (eq? prev-target 'cpu)
+                                  (not (eq? tgt 'cpu))
+                                  (eq? prev-policy 'cacheable)))
+                 (need-mig   (and (not (eq? prev-target 'cpu))
+                                  (not (eq? tgt 'cpu))
+                                  (not (eq? prev-target tgt))))
+                 (flush-bytes (if need-flush (quotient bytes 4) 0))
+                 (flush-ns    (if need-flush (/ (* 1.0 flush-bytes) bw) 0.0))
+                 (flush-nj    (if need-flush (/ (* flush-bytes 8 e-io) 1000.0) 0.0))
+                 (mig-ns      (if need-mig (/ (* 1.0 bytes) (* bw 2.0)) 0.0))
+                 (mig-nj      (if need-mig (/ (* bytes 1.2) 1000.0) 0.0))
+                 ;; Per-target kernel time, energy, host-bytes
+                 (k-res
+                   (cond
+                     ((eq? tgt 'cpu)
+                      (let* ((io-ns   (/ (* 1.0 bytes) bw))
+                             ;; High-AI compute runs fast on wide CPU SIMD (8 ops/cycle @ 3.2 GHz)
+                             (comp-ns (/ (* 1.0 elems ai) 25.6))
+                             ;; Uncacheable CPU region adds 2.2x miss penalty on CPU
+                             (uc-pen  (if (eq? pol 'uncacheable) 1.8 1.0))
+                             (t-ns    (* uc-pen (+ io-ns comp-ns (* rows 12.0))))
+                             (e-pj    (+ (* rows (+ e-act e-pre))
+                                         (* lines e-rd)
+                                         (* bytes 8 e-io)
+                                         (* bytes 4.5)
+                                         (* elems ai 2.5))))
+                        (vector t-ns (/ e-pj 1000.0) bytes)))
+                     ((eq? tgt 'bank-pim)
+                      (let* ((h-bytes (+ 64 (* 8 8))) ;; cmd descriptors + 8 bank partials
+                             ;; 8-bank parallel internal BW = 8x, but irregular/high-AI penalized heavily
+                             (irreg-pen (if irreg 14.0 1.0))
+                             (ai-pen    (if (> ai 8) (* 1.0 ai) 1.0))
+                             (t-ns    (* irreg-pen ai-pen (+ (/ (* 1.0 bytes) (* bw 7.5)) (* rows 3.0))))
+                             (e-pj    (+ (* rows (+ e-act e-pre))
+                                         (* lines e-rd)
+                                         (* h-bytes 8 e-io)
+                                         (* bytes 0.25)
+                                         (* elems ai (if irreg 12.0 1.5)))))
+                        (vector t-ns (/ e-pj 1000.0) h-bytes)))
+                     (else ;; 'channel-pim (UPMEM style: better scalar/branching than bank-PIM, 4x BW)
+                      (let* ((h-bytes (+ 64 (* 4 8)))
+                             (irreg-pen (if irreg 4.5 1.0))
+                             (ai-pen    (if (> ai 8) (* 0.5 ai) 1.0))
+                             (t-ns    (* irreg-pen ai-pen (+ (/ (* 1.0 bytes) (* bw 4.0)) (* rows 4.0))))
+                             (e-pj    (+ (* rows (+ e-act e-pre))
+                                         (* lines e-rd)
+                                         (* h-bytes 8 e-io)
+                                         (* bytes 0.35)
+                                         (* elems ai (if irreg 4.0 1.8)))))
+                        (vector t-ns (/ e-pj 1000.0) h-bytes))))))
+            (loop (+ i 1) tgt pol
+                  (+ tot-ns (vector-ref k-res 0) flush-ns mig-ns)
+                  (+ tot-nj (vector-ref k-res 1) flush-nj mig-nj)
+                  (+ tot-host-bytes (vector-ref k-res 2) flush-bytes)))))))
+
+;; ── Multi-Objective Pareto Dominance (minimize time-ns, energy-nj, host-bytes) ──
+(define (pim-dse:dominates? a b)
+  (let ((ta (cdr (assoc 'time-ns a)))    (tb (cdr (assoc 'time-ns b)))
+        (ea (cdr (assoc 'energy-nj a)))  (eb (cdr (assoc 'energy-nj b)))
+        (ba (cdr (assoc 'host-bytes a))) (bb (cdr (assoc 'host-bytes b))))
+    (and (<= ta tb) (<= ea eb) (<= ba bb)
+         (or (< ta tb) (< ea eb) (< ba bb)))))
+
+(define (pim-dse:pareto-frontier evals)
+  (let loop ((xs evals) (front '()))
+    (if (null? xs)
+        (reverse front)
+        (let* ((cand (car xs))
+               (dominated?
+                 (let check ((ys evals))
+                   (cond
+                     ((null? ys) #f)
+                     ((pim-dse:dominates? (car ys) cand) #t)
+                     (else (check (cdr ys)))))))
+          (loop (cdr xs)
+                (if (or dominated?
+                        (let dup ((fs front))
+                          (cond ((null? fs) #f)
+                                ((equal? (cdr (assoc 'genome (car fs))) (cdr (assoc 'genome cand))) #t)
+                                (else (dup (cdr fs))))))
+                    front
+                    (cons cand front)))))))
+
+;; Scalarized rank helper for elitist parent selection (normalized weighted sum)
+(define (pim-dse:score ev ref-t ref-e ref-b)
+  (+ (* 0.45 (/ (cdr (assoc 'time-ns ev)) ref-t))
+     (* 0.35 (/ (cdr (assoc 'energy-nj ev)) ref-e))
+     (* 0.20 (/ (* 1.0 (+ 1 (cdr (assoc 'host-bytes ev)))) ref-b))))
+
+;; ── Evolutionary Search Loop with Full Reproducible Candidate Log ──
+;; Returns alist:
+;;   (seed . seed) (generations . gens) (candidates-evaluated . M)
+;;   (baselines . ((all-cpu . ev) (all-bank-pim . ev) (all-channel-pim . ev)))
+;;   (pareto-frontier . list-of-evals) (best-balanced . ev) (candidate-log . list-of-evals)
+(define (pim-dse:search workload dram-std seed pop-size generations)
+  (let* ((rng (pim-dse:make-rng seed))
+         (n   (vector-length workload))
+         (g-cpu (pim-dse:make-uniform-genome n 'cpu 'cacheable))
+         (g-bp  (pim-dse:make-uniform-genome n 'bank-pim 'uncacheable))
+         (g-cp  (pim-dse:make-uniform-genome n 'channel-pim 'uncacheable))
+         (ev-cpu (pim-dse:evaluate-partition workload g-cpu dram-std))
+         (ev-bp  (pim-dse:evaluate-partition workload g-bp dram-std))
+         (ev-cp  (pim-dse:evaluate-partition workload g-cp dram-std))
+         (ref-t  (cdr (assoc 'time-ns ev-cpu)))
+         (ref-e  (cdr (assoc 'energy-nj ev-cpu)))
+         (ref-b  (* 1.0 (+ 1 (cdr (assoc 'host-bytes ev-cpu)))))
+         ;; Seed initial population with the 3 baselines + random mutations
+         (init-pop
+           (let loop ((i 0) (acc (list g-cpu g-bp g-cp)))
+             (if (>= i (- pop-size 3))
+                 (reverse acc)
+                 (let ((base (cond ((= (modulo i 3) 0) g-cpu)
+                                   ((= (modulo i 3) 1) g-bp)
+                                   (else g-cp))))
+                   (loop (+ i 1) (cons (pim-dse:mutate-genome rng base) acc)))))))
+    (let gen-loop ((gen 0) (pop init-pop) (all-log '()))
+      (let* ((evals (map (lambda (g) (pim-dse:evaluate-partition workload g dram-std)) pop))
+             (new-log (append all-log evals)))
+        (if (>= gen generations)
+            (let* ((frontier (pim-dse:pareto-frontier new-log))
+                   (best-bal
+                     (let pick ((xs frontier) (best (car frontier))
+                                (best-s (pim-dse:score (car frontier) ref-t ref-e ref-b)))
+                       (if (null? xs)
+                           best
+                           (let ((s (pim-dse:score (car xs) ref-t ref-e ref-b)))
+                             (if (< s best-s)
+                                 (pick (cdr xs) (car xs) s)
+                                 (pick (cdr xs) best best-s)))))))
+              (list (cons 'seed seed)
+                    (cons 'generations generations)
+                    (cons 'candidates-evaluated (length new-log))
+                    (cons 'baselines (list (cons 'all-cpu ev-cpu)
+                                           (cons 'all-bank-pim ev-bp)
+                                           (cons 'all-channel-pim ev-cp)))
+                    (cons 'pareto-frontier frontier)
+                    (cons 'best-balanced best-bal)
+                    (cons 'candidate-log new-log)))
+            ;; Select Pareto frontier + best balanced elites as parents, breed next generation
+            (let* ((front (pim-dse:pareto-frontier new-log))
+                   (parent-genomes
+                     (let ((fg (map (lambda (ev) (list->vector (cdr (assoc 'genome ev)))) front)))
+                       (if (> (length fg) 0) fg (list g-cpu g-bp g-cp))))
+                   (pvec (list->vector parent-genomes))
+                   (plen (vector-length pvec))
+                   (next-pop
+                     (let breed ((k 0) (acc '()))
+                       (if (>= k pop-size)
+                           (reverse acc)
+                           (if (< k (min plen 4))
+                               ;; Elitism: carry top Pareto members directly
+                               (breed (+ k 1) (cons (vector-ref pvec k) acc))
+                               (let* ((p1 (vector-ref pvec (pim-dse:rng-int! rng plen)))
+                                      (p2 (vector-ref pvec (pim-dse:rng-int! rng plen)))
+                                      (child (if (= (pim-dse:rng-int! rng 2) 0)
+                                                 (pim-dse:crossover-genomes rng p1 p2)
+                                                 p1)))
+                                 (breed (+ k 1) (cons (pim-dse:mutate-genome rng child) acc))))))))
+              (gen-loop (+ gen 1) next-pop new-log)))))))
