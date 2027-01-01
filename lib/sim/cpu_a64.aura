@@ -1,0 +1,1022 @@
+;; lib/sim/cpu_a64.aura — Functional AArch64 (A64) CPU execution engine
+;;
+;; Implements A64 integer, branch, load/store, PC-relative, NZCV, and EL0
+;; synchronous exception semantics. Extensible via cpu:register-semantics! for
+;; multiply/divide, atomics, SIMD/FP (#12), syscall proxy (#13), trace hooks
+;; (#14), and decode cache (#15).
+
+(require "std/bytes" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+
+(export sim:cpu-module-info
+        cpu:make cpu:mem cpu:pc cpu:set-pc! cpu:nzcv cpu:set-nzcv!
+        cpu:halted? cpu:halt! cpu:halt-reason cpu:inst-count cpu:exception
+        cpu:get-x-lo cpu:get-x-hi cpu:get-x-sp-lo cpu:get-x-sp-hi cpu:get-x-int
+        cpu:set-x! cpu:set-x-sp! cpu:set-x-int! cpu:set-w!
+        cpu:get-sp cpu:set-sp!
+        cpu:get-vreg cpu:fpcr cpu:set-fpcr! cpu:fpsr cpu:set-fpsr!
+        cpu:tpidr-el0 cpu:set-tpidr-el0!
+        cpu:excl-addr cpu:set-excl-addr! cpu:clear-excl!
+        cpu:set-syscall-handler! cpu:set-trace-fn! cpu:set-decode-cache! cpu:decode-cache
+        cpu:cond-holds? cpu:register-semantics! cpu:lookup-semantics
+        cpu:step! cpu:run!)
+
+(define (sim:cpu-module-info)
+  (list "cpu_a64" "Functional AArch64 (A64) CPU execution engine"))
+
+;; ── CPU state vector ──
+;;  0: 'a64-cpu
+;;  1: regs-lo (vector 32, index 31 = SP lo32)
+;;  2: regs-hi (vector 32, index 31 = SP hi32)
+;;  3: pc (int)
+;;  4: nzcv (4-bit int: N=8 Z=4 C=2 V=1)
+;;  5: mem (sim-memory)
+;;  6: halted (#f or #t)
+;;  7: halt-reason (#f or value/exit-code)
+;;  8: inst-count (int)
+;;  9: syscall-handler (#f or (lambda (cpu imm16) ...))
+;; 10: trace-fn (#f or (lambda (pc word cpu) ...))
+;; 11: decode-cache (#f or cache object)
+;; 12: exception (#f or (list kind pc word msg))
+;; 13: vregs (vector 32 of bytes(16))
+;; 14: fpcr (int)
+;; 15: fpsr (int)
+;; 16: tpidr-el0 (vector lo hi)
+;; 17: excl-addr (#f or addr)
+(define (cpu-make-vregs)
+  (let ((v (make-vector 32 #f)))
+    (let loop ((i 0))
+      (if (< i 32)
+          (begin (vector-set! v i (make-bytes 16 0)) (loop (+ i 1)))
+          v))))
+
+(define (cpu:make mem)
+  (vector 'a64-cpu
+          (make-vector 32 0)
+          (make-vector 32 0)
+          0
+          0
+          mem
+          #f
+          #f
+          0
+          #f
+          #f
+          #f
+          #f
+          (cpu-make-vregs)
+          0
+          0
+          (vector 0 0)
+          #f))
+
+(define (cpu:mem c) (vector-ref c 5))
+(define (cpu:pc c) (vector-ref c 3))
+(define (cpu:set-pc! c pc) (vector-set! c 3 pc))
+(define (cpu:nzcv c) (vector-ref c 4))
+(define (cpu:set-nzcv! c v) (vector-set! c 4 (bitwise-and v 15)))
+(define (cpu:halted? c) (vector-ref c 6))
+(define (cpu:halt-reason c) (vector-ref c 7))
+(define (cpu:halt! c reason)
+  (vector-set! c 6 #t)
+  (vector-set! c 7 reason))
+(define (cpu:inst-count c) (vector-ref c 8))
+(define (cpu:exception c) (vector-ref c 12))
+(define (cpu:get-vreg c r) (vector-ref (vector-ref c 13) r))
+(define (cpu:fpcr c) (vector-ref c 14))
+(define (cpu:set-fpcr! c v) (vector-set! c 14 v))
+(define (cpu:fpsr c) (vector-ref c 15))
+(define (cpu:set-fpsr! c v) (vector-set! c 15 v))
+(define (cpu:tpidr-el0 c) (vector-ref c 16))
+(define (cpu:set-tpidr-el0! c lo hi)
+  (let ((t (vector-ref c 16)))
+    (vector-set! t 0 (u64:u32 lo))
+    (vector-set! t 1 (u64:u32 hi))))
+(define (cpu:excl-addr c) (vector-ref c 17))
+(define (cpu:set-excl-addr! c a) (vector-set! c 17 a))
+(define (cpu:clear-excl! c) (vector-set! c 17 #f))
+
+(define (cpu:set-syscall-handler! c fn) (vector-set! c 9 fn))
+(define (cpu:set-trace-fn! c fn) (vector-set! c 10 fn))
+(define (cpu:set-decode-cache! c dc) (vector-set! c 11 dc))
+(define (cpu:decode-cache c) (vector-ref c 11))
+
+;; ── Register accessors ──
+;; X0..X30; r=31 reads 0 (XZR)
+(define (cpu:get-x-lo c r)
+  (if (= r 31) 0 (vector-ref (vector-ref c 1) r)))
+(define (cpu:get-x-hi c r)
+  (if (= r 31) 0 (vector-ref (vector-ref c 2) r)))
+
+;; X0..X30; r=31 reads SP
+(define (cpu:get-x-sp-lo c r) (vector-ref (vector-ref c 1) r))
+(define (cpu:get-x-sp-hi c r) (vector-ref (vector-ref c 2) r))
+
+;; Convenience: read register as 48-bit unsigned int (or signed if < 2^60)
+(define (cpu:get-x-int c r)
+  (u64:to-addr (cpu:get-x-lo c r) (cpu:get-x-hi c r)))
+
+;; X0..X30; r=31 (XZR) ignored
+(define (cpu:set-x! c r lo hi)
+  (if (= r 31)
+      #f
+      (begin
+        (vector-set! (vector-ref c 1) r (u64:u32 lo))
+        (vector-set! (vector-ref c 2) r (u64:u32 hi)))))
+
+;; X0..X30 or SP (r=31)
+(define (cpu:set-x-sp! c r lo hi)
+  (vector-set! (vector-ref c 1) r (u64:u32 lo))
+  (vector-set! (vector-ref c 2) r (u64:u32 hi)))
+
+;; 32-bit write zero-extends to 64 bits
+(define (cpu:set-w! c r lo)
+  (if (= r 31)
+      #f
+      (begin
+        (vector-set! (vector-ref c 1) r (u64:u32 lo))
+        (vector-set! (vector-ref c 2) r 0))))
+
+(define (cpu:set-x-int! c r val)
+  (let ((v (u64:from-int val)))
+    (cpu:set-x! c r (vector-ref v 0) (vector-ref v 1))))
+
+(define (cpu:get-sp c)
+  (u64:to-addr (vector-ref (vector-ref c 1) 31) (vector-ref (vector-ref c 2) 31)))
+
+(define (cpu:set-sp! c val)
+  (let ((v (u64:from-int val)))
+    (cpu:set-x-sp! c 31 (vector-ref v 0) (vector-ref v 1))))
+
+;; Write result respecting sf (0 -> 32-bit zero-extended, 1 -> 64-bit)
+(define (cpu-put-reg! c sf r lo hi to-sp?)
+  (if to-sp?
+      (if (= sf 0) (cpu:set-x-sp! c r lo 0) (cpu:set-x-sp! c r lo hi))
+      (if (= sf 0) (cpu:set-w! c r lo) (cpu:set-x! c r lo hi))))
+
+;; ── Condition code evaluation (A64 NZCV: N=8 Z=4 C=2 V=1) ──
+(define (cpu:cond-holds? c cc)
+  (let* ((f (vector-ref c 4))
+         (n (if (not (= (bitwise-and f 8) 0)) 1 0))
+         (z (if (not (= (bitwise-and f 4) 0)) 1 0))
+         (cf (if (not (= (bitwise-and f 2) 0)) 1 0))
+         (v (if (not (= (bitwise-and f 1) 0)) 1 0))
+         (base (arithmetic-shift cc -1))
+         (res
+           (cond
+             ((= base 0) (= z 1))                          ;; EQ/NE
+             ((= base 1) (= cf 1))                         ;; CS/CC
+             ((= base 2) (= n 1))                          ;; MI/PL
+             ((= base 3) (= v 1))                          ;; VS/VC
+             ((= base 4) (and (= cf 1) (= z 0)))           ;; HI/LS
+             ((= base 5) (= n v))                          ;; GE/LT
+             ((= base 6) (and (= z 0) (= n v)))            ;; GT/LE
+             (else #t))))                                  ;; AL/NV
+    (if (and (= (bitwise-and cc 1) 1) (< cc 14))
+        (not res)
+        res)))
+
+;; ── Synchronous EL0 exception helper ──
+(define (cpu-raise-exception! c kind pc word msg)
+  (vector-set! c 12 (list kind pc word msg))
+  (cpu:halt! c (list 'exception kind pc msg)))
+
+;; ── Semantics dispatch table ──
+(define *a64-exec-table* (make-hash))
+
+(define (cpu:register-semantics! sym fn)
+  (hash-set! *a64-exec-table* sym fn))
+
+(define (cpu:lookup-semantics sym)
+  (hash-ref *a64-exec-table* sym #f))
+
+;; ── Shift helper for shifted-register ops ──
+(define (cpu-shift-reg sf lo hi sh-type amt)
+  (if (= sf 0)
+      (cond
+        ((= sh-type 0) (vector (u64:lsl32 lo amt) 0))
+        ((= sh-type 1) (vector (u64:lsr32 lo amt) 0))
+        ((= sh-type 2) (vector (u64:asr32 lo amt) 0))
+        (else          (vector (u64:ror32 lo amt) 0)))
+      (cond
+        ((= sh-type 0) (u64:lsl lo hi amt))
+        ((= sh-type 1) (u64:lsr lo hi amt))
+        ((= sh-type 2) (u64:asr lo hi amt))
+        (else          (u64:ror lo hi amt)))))
+
+;; ── Add/Sub core helper ──
+(define (cpu-do-addsub! c sf rd alo ahi blo bhi sub? setflags? to-sp?)
+  (let* ((op2-lo (if sub? (bitwise-xor (u64:u32 blo) 4294967295) (u64:u32 blo)))
+         (op2-hi (if sub? (bitwise-xor (u64:u32 bhi) 4294967295) (u64:u32 bhi)))
+         (cin (if sub? 1 0))
+         (res (if (= sf 0)
+                  (u64:add32-with-carry alo op2-lo cin)
+                  (u64:add-with-carry alo ahi op2-lo op2-hi cin))))
+    (if setflags? (cpu:set-nzcv! c (vector-ref res 2)) #f)
+    (cpu-put-reg! c sf rd (vector-ref res 0) (vector-ref res 1) to-sp?)))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 1. Data processing — Immediate
+;; ══════════════════════════════════════════════════════════════════════
+
+;; ADR / ADRP
+(cpu:register-semantics! 'a64-adr
+  (lambda (c d pc word)
+    (let* ((immlo (isa:operand d 'immlo))
+           (immhi (isa:operand d 'immhi))
+           (rd (isa:operand d 'rd))
+           (imm (u64:sign-extend-imm (bitwise-ior (arithmetic-shift immhi 2) immlo) 21))
+           (v (u64:from-int (+ pc imm))))
+      (cpu:set-x! c rd (vector-ref v 0) (vector-ref v 1)))))
+
+(cpu:register-semantics! 'a64-adrp
+  (lambda (c d pc word)
+    (let* ((immlo (isa:operand d 'immlo))
+           (immhi (isa:operand d 'immhi))
+           (rd (isa:operand d 'rd))
+           (imm (u64:sign-extend-imm (bitwise-ior (arithmetic-shift immhi 2) immlo) 21))
+           (base (bitwise-and pc -4096))
+           (v (u64:from-int (+ base (arithmetic-shift imm 12)))))
+      (cpu:set-x! c rd (vector-ref v 0) (vector-ref v 1)))))
+
+;; ADD / ADDS / SUB / SUBS immediate
+(define (make-addsub-imm sub? setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (sh (isa:operand d 'sh))
+           (imm12 (isa:operand d 'imm12))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (imm (if (= sh 1) (arithmetic-shift imm12 12) imm12))
+           (alo (cpu:get-x-sp-lo c rn))
+           (ahi (cpu:get-x-sp-hi c rn)))
+      (cpu-do-addsub! c sf rd alo ahi imm 0 sub? setflags? (not setflags?)))))
+
+(cpu:register-semantics! 'a64-add-imm  (make-addsub-imm #f #f))
+(cpu:register-semantics! 'a64-adds-imm (make-addsub-imm #f #t))
+(cpu:register-semantics! 'a64-sub-imm  (make-addsub-imm #t #f))
+(cpu:register-semantics! 'a64-subs-imm (make-addsub-imm #t #t))
+
+;; Logical immediate (AND / ORR / EOR / ANDS)
+(define (make-logical-imm op setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (n (isa:operand d 'n))
+           (immr (isa:operand d 'immr))
+           (imms (isa:operand d 'imms))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (masks (u64:decode-bit-masks sf n immr imms))
+           (mlo (vector-ref masks 0))
+           (mhi (vector-ref masks 1))
+           (alo (cpu:get-x-lo c rn))
+           (ahi (if (= sf 0) 0 (cpu:get-x-hi c rn)))
+           (rlo (cond ((eq? op 'and) (bitwise-and alo mlo))
+                      ((eq? op 'orr) (bitwise-ior alo mlo))
+                      (else          (bitwise-xor alo mlo))))
+           (rhi (if (= sf 0) 0
+                    (cond ((eq? op 'and) (bitwise-and ahi mhi))
+                          ((eq? op 'orr) (bitwise-ior ahi mhi))
+                          (else          (bitwise-xor ahi mhi))))))
+      (if setflags?
+          (let ((nf (if (= sf 0) (if (>= rlo 2147483648) 8 0) (if (>= rhi 2147483648) 8 0)))
+                (zf (if (and (= rlo 0) (= rhi 0)) 4 0)))
+            (cpu:set-nzcv! c (bitwise-ior nf zf)))
+          #f)
+      (cpu-put-reg! c sf rd rlo rhi (not setflags?)))))
+
+(cpu:register-semantics! 'a64-and-imm  (make-logical-imm 'and #f))
+(cpu:register-semantics! 'a64-orr-imm  (make-logical-imm 'orr #f))
+(cpu:register-semantics! 'a64-eor-imm  (make-logical-imm 'eor #f))
+(cpu:register-semantics! 'a64-ands-imm (make-logical-imm 'and #t))
+
+;; MOVN / MOVZ / MOVK
+(cpu:register-semantics! 'a64-movz
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (hw (isa:operand d 'hw))
+           (imm16 (isa:operand d 'imm16))
+           (rd (isa:operand d 'rd))
+           (lo (cond ((= hw 0) imm16) ((= hw 1) (arithmetic-shift imm16 16)) (else 0)))
+           (hi (cond ((= hw 2) imm16) ((= hw 3) (arithmetic-shift imm16 16)) (else 0))))
+      (cpu-put-reg! c sf rd lo hi #f))))
+
+(cpu:register-semantics! 'a64-movn
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (hw (isa:operand d 'hw))
+           (imm16 (isa:operand d 'imm16))
+           (rd (isa:operand d 'rd))
+           (lo (cond ((= hw 0) imm16) ((= hw 1) (arithmetic-shift imm16 16)) (else 0)))
+           (hi (cond ((= hw 2) imm16) ((= hw 3) (arithmetic-shift imm16 16)) (else 0))))
+      (cpu-put-reg! c sf rd (bitwise-xor lo 4294967295) (if (= sf 0) 0 (bitwise-xor hi 4294967295)) #f))))
+
+(cpu:register-semantics! 'a64-movk
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (hw (isa:operand d 'hw))
+           (imm16 (isa:operand d 'imm16))
+           (rd (isa:operand d 'rd))
+           (olo (cpu:get-x-lo c rd))
+           (ohi (if (= sf 0) 0 (cpu:get-x-hi c rd)))
+           (lo (cond ((= hw 0) (bitwise-ior (bitwise-and olo 4294901760) imm16))
+                     ((= hw 1) (bitwise-ior (bitwise-and olo 65535) (arithmetic-shift imm16 16)))
+                     (else olo)))
+           (hi (cond ((= hw 2) (bitwise-ior (bitwise-and ohi 4294901760) imm16))
+                     ((= hw 3) (bitwise-ior (bitwise-and ohi 65535) (arithmetic-shift imm16 16)))
+                     (else ohi))))
+      (cpu-put-reg! c sf rd lo hi #f))))
+
+;; Bitfield: SBFM / BFM / UBFM
+(define (cpu-bit-at lo hi idx)
+  (if (< idx 32)
+      (bitwise-and (arithmetic-shift lo (- idx)) 1)
+      (bitwise-and (arithmetic-shift hi (- 32 idx)) 1)))
+
+(define (make-bfm mode)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (n (isa:operand d 'n))
+           (immr (isa:operand d 'immr))
+           (imms (isa:operand d 'imms))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (masks (u64:decode-bit-masks sf n immr imms))
+           (wlo (vector-ref masks 0)) (whi (vector-ref masks 1))
+           (tlo (vector-ref masks 2)) (thi (vector-ref masks 3))
+           (slo (cpu:get-x-lo c rn))
+           (shi (if (= sf 0) 0 (cpu:get-x-hi c rn)))
+           (rot (if (= sf 0)
+                    (vector (u64:ror32 slo immr) 0)
+                    (u64:ror slo shi immr)))
+           (rlo (vector-ref rot 0)) (rhi (vector-ref rot 1))
+           (dlo (if (eq? mode 'bfm) (cpu:get-x-lo c rd) 0))
+           (dhi (if (and (eq? mode 'bfm) (= sf 1)) (cpu:get-x-hi c rd) 0))
+           (bot-lo (bitwise-ior (bitwise-and dlo (bitwise-xor wlo 4294967295))
+                                (bitwise-and rlo wlo)))
+           (bot-hi (if (= sf 0) 0
+                       (bitwise-ior (bitwise-and dhi (bitwise-xor whi 4294967295))
+                                    (bitwise-and rhi whi))))
+           (top-bit (if (eq? mode 'sbfm) (cpu-bit-at slo shi imms) 0))
+           (top-lo (if (eq? mode 'bfm) dlo (if (= top-bit 1) 4294967295 0)))
+           (top-hi (if (= sf 0) 0 (if (eq? mode 'bfm) dhi (if (= top-bit 1) 4294967295 0))))
+           (out-lo (bitwise-ior (bitwise-and top-lo (bitwise-xor tlo 4294967295))
+                                (bitwise-and bot-lo tlo)))
+           (out-hi (if (= sf 0) 0
+                       (bitwise-ior (bitwise-and top-hi (bitwise-xor thi 4294967295))
+                                    (bitwise-and bot-hi thi)))))
+      (cpu-put-reg! c sf rd out-lo out-hi #f))))
+
+(cpu:register-semantics! 'a64-sbfm (make-bfm 'sbfm))
+(cpu:register-semantics! 'a64-bfm  (make-bfm 'bfm))
+(cpu:register-semantics! 'a64-ubfm (make-bfm 'ubfm))
+
+;; EXTR
+(cpu:register-semantics! 'a64-extr
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rm (isa:operand d 'rm))
+           (imms (isa:operand d 'imms))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (nlo (cpu:get-x-lo c rn)) (nhi (cpu:get-x-hi c rn))
+           (mlo (cpu:get-x-lo c rm)) (mhi (cpu:get-x-hi c rm)))
+      (if (= sf 0)
+          (if (= imms 0)
+              (cpu:set-w! c rd mlo)
+              (let ((res (bitwise-ior (u64:lsr32 mlo imms) (u64:lsl32 nlo (- 32 imms)))))
+                (cpu:set-w! c rd res)))
+          (if (= imms 0)
+              (cpu:set-x! c rd mlo mhi)
+              (let* ((lo-part (u64:lsr mlo mhi imms))
+                     (hi-part (u64:lsl nlo nhi (- 64 imms))))
+                (cpu:set-x! c rd
+                  (bitwise-ior (vector-ref lo-part 0) (vector-ref hi-part 0))
+                  (bitwise-ior (vector-ref lo-part 1) (vector-ref hi-part 1)))))))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 2. Data processing — Register
+;; ══════════════════════════════════════════════════════════════════════
+
+;; Add/Sub shifted register
+(define (make-addsub-shifted sub? setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (sh (isa:operand d 'shift))
+           (rm (isa:operand d 'rm))
+           (imm6 (isa:operand d 'imm6))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (alo (cpu:get-x-lo c rn)) (ahi (cpu:get-x-hi c rn))
+           (op2 (cpu-shift-reg sf (cpu:get-x-lo c rm) (cpu:get-x-hi c rm) sh imm6)))
+      (cpu-do-addsub! c sf rd alo ahi (vector-ref op2 0) (vector-ref op2 1) sub? setflags? #f))))
+
+(cpu:register-semantics! 'a64-add-shifted-reg  (make-addsub-shifted #f #f))
+(cpu:register-semantics! 'a64-adds-shifted-reg (make-addsub-shifted #f #t))
+(cpu:register-semantics! 'a64-sub-shifted-reg  (make-addsub-shifted #t #f))
+(cpu:register-semantics! 'a64-subs-shifted-reg (make-addsub-shifted #t #t))
+
+;; Add/Sub extended register
+(define (make-addsub-ext sub? setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rm (isa:operand d 'rm))
+           (opt (isa:operand d 'option))
+           (imm3 (isa:operand d 'imm3))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (alo (cpu:get-x-sp-lo c rn)) (ahi (cpu:get-x-sp-hi c rn))
+           (op2 (u64:extend-reg (cpu:get-x-lo c rm) (cpu:get-x-hi c rm) opt imm3)))
+      (cpu-do-addsub! c sf rd alo ahi (vector-ref op2 0) (vector-ref op2 1) sub? setflags? (not setflags?)))))
+
+(cpu:register-semantics! 'a64-add-ext-reg  (make-addsub-ext #f #f))
+(cpu:register-semantics! 'a64-adds-ext-reg (make-addsub-ext #f #t))
+(cpu:register-semantics! 'a64-sub-ext-reg  (make-addsub-ext #t #f))
+(cpu:register-semantics! 'a64-subs-ext-reg (make-addsub-ext #t #t))
+
+;; ADC / ADCS / SBC / SBCS
+(define (make-adc-sbc sub? setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rm (isa:operand d 'rm))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (alo (cpu:get-x-lo c rn)) (ahi (cpu:get-x-hi c rn))
+           (blo (cpu:get-x-lo c rm)) (bhi (cpu:get-x-hi c rm))
+           (op2-lo (if sub? (bitwise-xor blo 4294967295) blo))
+           (op2-hi (if sub? (bitwise-xor bhi 4294967295) bhi))
+           (cin (if (not (= (bitwise-and (cpu:nzcv c) 2) 0)) 1 0))
+           (res (if (= sf 0)
+                    (u64:add32-with-carry alo op2-lo cin)
+                    (u64:add-with-carry alo ahi op2-lo op2-hi cin))))
+      (if setflags? (cpu:set-nzcv! c (vector-ref res 2)) #f)
+      (cpu-put-reg! c sf rd (vector-ref res 0) (vector-ref res 1) #f))))
+
+(cpu:register-semantics! 'a64-adc  (make-adc-sbc #f #f))
+(cpu:register-semantics! 'a64-adcs (make-adc-sbc #f #t))
+(cpu:register-semantics! 'a64-sbc  (make-adc-sbc #t #f))
+(cpu:register-semantics! 'a64-sbcs (make-adc-sbc #t #t))
+
+;; Logical shifted register
+(define (make-logical-shifted op inv? setflags?)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (sh (isa:operand d 'shift))
+           (rm (isa:operand d 'rm))
+           (imm6 (isa:operand d 'imm6))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (alo (cpu:get-x-lo c rn)) (ahi (if (= sf 0) 0 (cpu:get-x-hi c rn)))
+           (s2 (cpu-shift-reg sf (cpu:get-x-lo c rm) (cpu:get-x-hi c rm) sh imm6))
+           (blo (if inv? (bitwise-xor (vector-ref s2 0) 4294967295) (vector-ref s2 0)))
+           (bhi (if (= sf 0) 0 (if inv? (bitwise-xor (vector-ref s2 1) 4294967295) (vector-ref s2 1))))
+           (rlo (cond ((eq? op 'and) (bitwise-and alo blo))
+                      ((eq? op 'orr) (bitwise-ior alo blo))
+                      (else          (bitwise-xor alo blo))))
+           (rhi (if (= sf 0) 0
+                    (cond ((eq? op 'and) (bitwise-and ahi bhi))
+                          ((eq? op 'orr) (bitwise-ior ahi bhi))
+                          (else          (bitwise-xor ahi bhi))))))
+      (if setflags?
+          (let ((nf (if (= sf 0) (if (>= rlo 2147483648) 8 0) (if (>= rhi 2147483648) 8 0)))
+                (zf (if (and (= rlo 0) (= rhi 0)) 4 0)))
+            (cpu:set-nzcv! c (bitwise-ior nf zf)))
+          #f)
+      (cpu-put-reg! c sf rd rlo rhi #f))))
+
+(cpu:register-semantics! 'a64-and-shifted-reg  (make-logical-shifted 'and #f #f))
+(cpu:register-semantics! 'a64-bic-shifted-reg  (make-logical-shifted 'and #t #f))
+(cpu:register-semantics! 'a64-orr-shifted-reg  (make-logical-shifted 'orr #f #f))
+(cpu:register-semantics! 'a64-orn-shifted-reg  (make-logical-shifted 'orr #t #f))
+(cpu:register-semantics! 'a64-eor-shifted-reg  (make-logical-shifted 'eor #f #f))
+(cpu:register-semantics! 'a64-eon-shifted-reg  (make-logical-shifted 'eor #t #f))
+(cpu:register-semantics! 'a64-ands-shifted-reg (make-logical-shifted 'and #f #t))
+(cpu:register-semantics! 'a64-bics-shifted-reg (make-logical-shifted 'and #t #t))
+
+;; Conditional compare (CCMN / CCMP reg & imm)
+(define (make-ccmp sub? imm?)
+  (lambda (c d pc word)
+    (let ((cc (isa:operand d 'condcode))
+          (nzcv (isa:operand d 'nzcv)))
+      (if (cpu:cond-holds? c cc)
+          (let* ((sf (isa:operand d 'sf))
+                 (rn (isa:operand d 'rn))
+                 (alo (cpu:get-x-lo c rn)) (ahi (cpu:get-x-hi c rn))
+                 (blo (if imm? (isa:operand d 'imm5) (cpu:get-x-lo c (isa:operand d 'rm))))
+                 (bhi (if imm? 0 (cpu:get-x-hi c (isa:operand d 'rm)))))
+            (cpu-do-addsub! c sf 31 alo ahi blo bhi sub? #t #f))
+          (cpu:set-nzcv! c nzcv)))))
+
+(cpu:register-semantics! 'a64-ccmn-reg (make-ccmp #f #f))
+(cpu:register-semantics! 'a64-ccmp-reg (make-ccmp #t #f))
+(cpu:register-semantics! 'a64-ccmn-imm (make-ccmp #f #t))
+(cpu:register-semantics! 'a64-ccmp-imm (make-ccmp #t #t))
+
+;; Conditional select (CSEL / CSINC / CSINV / CSNEG)
+(define (make-csel mode)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rm (isa:operand d 'rm))
+           (cc (isa:operand d 'condcode))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd)))
+      (if (cpu:cond-holds? c cc)
+          (cpu-put-reg! c sf rd (cpu:get-x-lo c rn) (cpu:get-x-hi c rn) #f)
+          (let ((mlo (cpu:get-x-lo c rm)) (mhi (cpu:get-x-hi c rm)))
+            (cond
+              ((eq? mode 'csel) (cpu-put-reg! c sf rd mlo mhi #f))
+              ((eq? mode 'csinc)
+               (let ((r (if (= sf 0) (u64:add32-with-carry mlo 0 1) (u64:add-with-carry mlo mhi 0 0 1))))
+                 (cpu-put-reg! c sf rd (vector-ref r 0) (vector-ref r 1) #f)))
+              ((eq? mode 'csinv)
+               (cpu-put-reg! c sf rd (bitwise-xor mlo 4294967295) (bitwise-xor mhi 4294967295) #f))
+              (else ;; csneg
+               (let ((r (if (= sf 0)
+                            (u64:add32-with-carry (bitwise-xor mlo 4294967295) 0 1)
+                            (u64:add-with-carry (bitwise-xor mlo 4294967295) (bitwise-xor mhi 4294967295) 0 0 1))))
+                 (cpu-put-reg! c sf rd (vector-ref r 0) (vector-ref r 1) #f)))))))))
+
+(cpu:register-semantics! 'a64-csel  (make-csel 'csel))
+(cpu:register-semantics! 'a64-csinc (make-csel 'csinc))
+(cpu:register-semantics! 'a64-csinv (make-csel 'csinv))
+(cpu:register-semantics! 'a64-csneg (make-csel 'csneg))
+
+;; Variable shifts (LSLV / LSRV / ASRV / RORV)
+(define (make-var-shift sh-type)
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rm (isa:operand d 'rm))
+           (rn (isa:operand d 'rn))
+           (rd (isa:operand d 'rd))
+           (amt (bitwise-and (cpu:get-x-lo c rm) (if (= sf 0) 31 63)))
+           (r (cpu-shift-reg sf (cpu:get-x-lo c rn) (cpu:get-x-hi c rn) sh-type amt)))
+      (cpu-put-reg! c sf rd (vector-ref r 0) (vector-ref r 1) #f))))
+
+(cpu:register-semantics! 'a64-lslv (make-var-shift 0))
+(cpu:register-semantics! 'a64-lsrv (make-var-shift 1))
+(cpu:register-semantics! 'a64-asrv (make-var-shift 2))
+(cpu:register-semantics! 'a64-rorv (make-var-shift 3))
+
+;; 1-source data processing (RBIT / REV16 / REV32 / REV / CLZ / CLS)
+(cpu:register-semantics! 'a64-rbit
+  (lambda (c d pc word)
+    (let ((sf (isa:operand d 'sf)) (rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (if (= sf 0)
+          (cpu:set-w! c rd (u64:rbit32 (cpu:get-x-lo c rn)))
+          (let ((r (u64:rbit64 (cpu:get-x-lo c rn) (cpu:get-x-hi c rn))))
+            (cpu:set-x! c rd (vector-ref r 0) (vector-ref r 1)))))))
+
+(cpu:register-semantics! 'a64-rev16
+  (lambda (c d pc word)
+    (let ((sf (isa:operand d 'sf)) (rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (if (= sf 0)
+          (cpu:set-w! c rd (u64:rev16-32 (cpu:get-x-lo c rn)))
+          (cpu:set-x! c rd (u64:rev16-32 (cpu:get-x-lo c rn)) (u64:rev16-32 (cpu:get-x-hi c rn)))))))
+
+(cpu:register-semantics! 'a64-rev32
+  (lambda (c d pc word)
+    (let ((rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (cpu:set-x! c rd (u64:rev32-32 (cpu:get-x-lo c rn)) (u64:rev32-32 (cpu:get-x-hi c rn))))))
+
+(cpu:register-semantics! 'a64-rev
+  (lambda (c d pc word)
+    (let ((rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (if (eq? (isa:decoded-name d) 'rev-32)
+          (cpu:set-w! c rd (u64:rev32-32 (cpu:get-x-lo c rn)))
+          (cpu:set-x! c rd (u64:rev32-32 (cpu:get-x-hi c rn)) (u64:rev32-32 (cpu:get-x-lo c rn)))))))
+
+(cpu:register-semantics! 'a64-clz
+  (lambda (c d pc word)
+    (let ((sf (isa:operand d 'sf)) (rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (cpu-put-reg! c sf rd
+        (if (= sf 0) (u64:clz32 (cpu:get-x-lo c rn)) (u64:clz64 (cpu:get-x-lo c rn) (cpu:get-x-hi c rn)))
+        0 #f))))
+
+(cpu:register-semantics! 'a64-cls
+  (lambda (c d pc word)
+    (let ((sf (isa:operand d 'sf)) (rn (isa:operand d 'rn)) (rd (isa:operand d 'rd)))
+      (cpu-put-reg! c sf rd
+        (if (= sf 0) (u64:cls32 (cpu:get-x-lo c rn)) (u64:cls64 (cpu:get-x-lo c rn) (cpu:get-x-hi c rn)))
+        0 #f))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 3. Branches, System & Exceptions
+;; ══════════════════════════════════════════════════════════════════════
+
+(cpu:register-semantics! 'a64-b
+  (lambda (c d pc word)
+    (let ((off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm26) 26) 2)))
+      (cpu:set-pc! c (+ pc off)))))
+
+(cpu:register-semantics! 'a64-bl
+  (lambda (c d pc word)
+    (let ((off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm26) 26) 2)))
+      (cpu:set-x-int! c 30 (+ pc 4))
+      (cpu:set-pc! c (+ pc off)))))
+
+(cpu:register-semantics! 'a64-b-cond
+  (lambda (c d pc word)
+    (if (cpu:cond-holds? c (isa:operand d 'condcode))
+        (let ((off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm19) 19) 2)))
+          (cpu:set-pc! c (+ pc off)))
+        #f)))
+
+(cpu:register-semantics! 'a64-cbz
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rt (isa:operand d 'rt))
+           (zero? (and (= (cpu:get-x-lo c rt) 0)
+                       (or (= sf 0) (= (cpu:get-x-hi c rt) 0)))))
+      (if zero?
+          (cpu:set-pc! c (+ pc (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm19) 19) 2)))
+          #f))))
+
+(cpu:register-semantics! 'a64-cbnz
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (rt (isa:operand d 'rt))
+           (zero? (and (= (cpu:get-x-lo c rt) 0)
+                       (or (= sf 0) (= (cpu:get-x-hi c rt) 0)))))
+      (if (not zero?)
+          (cpu:set-pc! c (+ pc (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm19) 19) 2)))
+          #f))))
+
+(cpu:register-semantics! 'a64-tbz
+  (lambda (c d pc word)
+    (let* ((bitpos (bitwise-ior (arithmetic-shift (isa:operand d 'b5) 5) (isa:operand d 'b40)))
+           (rt (isa:operand d 'rt))
+           (bit (cpu-bit-at (cpu:get-x-lo c rt) (cpu:get-x-hi c rt) bitpos)))
+      (if (= bit 0)
+          (cpu:set-pc! c (+ pc (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm14) 14) 2)))
+          #f))))
+
+(cpu:register-semantics! 'a64-tbnz
+  (lambda (c d pc word)
+    (let* ((bitpos (bitwise-ior (arithmetic-shift (isa:operand d 'b5) 5) (isa:operand d 'b40)))
+           (rt (isa:operand d 'rt))
+           (bit (cpu-bit-at (cpu:get-x-lo c rt) (cpu:get-x-hi c rt) bitpos)))
+      (if (= bit 1)
+          (cpu:set-pc! c (+ pc (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm14) 14) 2)))
+          #f))))
+
+(cpu:register-semantics! 'a64-br
+  (lambda (c d pc word)
+    (cpu:set-pc! c (cpu:get-x-int c (isa:operand d 'rn)))))
+
+(cpu:register-semantics! 'a64-blr
+  (lambda (c d pc word)
+    (let ((target (cpu:get-x-int c (isa:operand d 'rn))))
+      (cpu:set-x-int! c 30 (+ pc 4))
+      (cpu:set-pc! c target))))
+
+(cpu:register-semantics! 'a64-ret
+  (lambda (c d pc word)
+    (cpu:set-pc! c (cpu:get-x-int c (isa:operand d 'rn)))))
+
+;; Hints, barriers, exceptions
+(define (cpu-nop-handler c d pc word) #t)
+(cpu:register-semantics! 'a64-nop   cpu-nop-handler)
+(cpu:register-semantics! 'a64-yield cpu-nop-handler)
+(cpu:register-semantics! 'a64-wfe   cpu-nop-handler)
+(cpu:register-semantics! 'a64-wfi   cpu-nop-handler)
+(cpu:register-semantics! 'a64-sev   cpu-nop-handler)
+(cpu:register-semantics! 'a64-sevl  cpu-nop-handler)
+(cpu:register-semantics! 'a64-dsb   cpu-nop-handler)
+(cpu:register-semantics! 'a64-dmb   cpu-nop-handler)
+(cpu:register-semantics! 'a64-isb   cpu-nop-handler)
+(cpu:register-semantics! 'a64-clrex (lambda (c d pc word) (cpu:clear-excl! c)))
+
+(cpu:register-semantics! 'a64-svc
+  (lambda (c d pc word)
+    (let ((h (vector-ref c 9)))
+      (if h
+          (h c (isa:operand d 'imm16))
+          (cpu-raise-exception! c 'svc pc word "unhandled svc")))))
+
+(cpu:register-semantics! 'a64-brk
+  (lambda (c d pc word)
+    (cpu-raise-exception! c 'brk pc word "brk trap")))
+
+(cpu:register-semantics! 'a64-hlt
+  (lambda (c d pc word)
+    (cpu-raise-exception! c 'hlt pc word "hlt trap")))
+
+;; SYS (covers IC IVAU / DC CVAU / DC ZVA for self-modifying code & #15 cache invalidation)
+(cpu:register-semantics! 'a64-sys
+  (lambda (c d pc word)
+    (let ((op1 (isa:operand d 'op1))
+          (crn (isa:operand d 'crn))
+          (crm (isa:operand d 'crm))
+          (op2 (isa:operand d 'op2)))
+      ;; IC IVAU: op1=3, crn=7, crm=5, op2=1 -> bump memory version to invalidate decode cache!
+      (if (and (= op1 3) (= crn 7) (= crm 5) (= op2 1))
+          (mem:bump-version! (cpu:mem c))
+          ;; DC ZVA: op1=3, crn=7, crm=4, op2=1 -> zero 64-byte cache line
+          (if (and (= op1 3) (= crn 7) (= crm 4) (= op2 1))
+              (let ((addr (bitwise-and (cpu:get-x-int c (isa:operand d 'rt)) -64)))
+                (mem:zero-fill! (cpu:mem c) addr 64))
+              #t)))))
+
+;; MRS / MSR (EL0 accessible system registers: TPIDR_EL0, CNTVCT_EL0, CNTFRQ_EL0, FPCR, FPSR, NZCV)
+(cpu:register-semantics! 'a64-mrs
+  (lambda (c d pc word)
+    (let ((o0 (isa:operand d 'o0)) (op1 (isa:operand d 'op1))
+          (crn (isa:operand d 'crn)) (crm (isa:operand d 'crm))
+          (op2 (isa:operand d 'op2)) (rt (isa:operand d 'rt)))
+      (cond
+        ;; TPIDR_EL0: o0=1(3), op1=3, crn=13, crm=0, op2=2
+        ((and (= o0 1) (= op1 3) (= crn 13) (= crm 0) (= op2 2))
+         (let ((t (cpu:tpidr-el0 c)))
+           (cpu:set-x! c rt (vector-ref t 0) (vector-ref t 1))))
+        ;; CNTVCT_EL0: o0=1, op1=3, crn=14, crm=0, op2=2 (deterministic: use inst-count)
+        ((and (= o0 1) (= op1 3) (= crn 14) (= crm 0) (= op2 2))
+         (cpu:set-x-int! c rt (cpu:inst-count c)))
+        ;; CNTFRQ_EL0: o0=1, op1=3, crn=14, crm=0, op2=0 (100 MHz)
+        ((and (= o0 1) (= op1 3) (= crn 14) (= crm 0) (= op2 0))
+         (cpu:set-x-int! c rt 100000000))
+        ;; FPCR: o0=1, op1=3, crn=4, crm=4, op2=0
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 4) (= op2 0))
+         (cpu:set-x-int! c rt (cpu:fpcr c)))
+        ;; FPSR: o0=1, op1=3, crn=4, crm=4, op2=1
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 4) (= op2 1))
+         (cpu:set-x-int! c rt (cpu:fpsr c)))
+        ;; NZCV: o0=1, op1=3, crn=4, crm=2, op2=0
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 2) (= op2 0))
+         (cpu:set-x! c rt (arithmetic-shift (cpu:nzcv c) 28) 0))
+        ;; CTR_EL0: o0=1, op1=3, crn=0, crm=0, op2=1 (64B lines)
+        ((and (= o0 1) (= op1 3) (= crn 0) (= crm 0) (= op2 1))
+         (cpu:set-x! c rt 2219016200 0)) ;; 0x84448004
+        ;; DCZID_EL0: o0=1, op1=3, crn=0, crm=0, op2=7 (64B = 2^(4+2))
+        ((and (= o0 1) (= op1 3) (= crn 0) (= crm 0) (= op2 7))
+         (cpu:set-x! c rt 4 0))
+        (else
+         (cpu:set-x! c rt 0 0))))))
+
+(cpu:register-semantics! 'a64-msr-reg
+  (lambda (c d pc word)
+    (let ((o0 (isa:operand d 'o0)) (op1 (isa:operand d 'op1))
+          (crn (isa:operand d 'crn)) (crm (isa:operand d 'crm))
+          (op2 (isa:operand d 'op2)) (rt (isa:operand d 'rt)))
+      (cond
+        ((and (= o0 1) (= op1 3) (= crn 13) (= crm 0) (= op2 2))
+         (cpu:set-tpidr-el0! c (cpu:get-x-lo c rt) (cpu:get-x-hi c rt)))
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 4) (= op2 0))
+         (cpu:set-fpcr! c (cpu:get-x-lo c rt)))
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 4) (= op2 1))
+         (cpu:set-fpsr! c (cpu:get-x-lo c rt)))
+        ((and (= o0 1) (= op1 3) (= crn 4) (= crm 2) (= op2 0))
+         (cpu:set-nzcv! c (arithmetic-shift (cpu:get-x-lo c rt) -28)))
+        (else #t)))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 4. Loads and Stores (Integer)
+;; ══════════════════════════════════════════════════════════════════════
+
+(define (cpu-mem-load-u! c mem addr size rt)
+  (cond
+    ((= size 0) (cpu:set-w! c rt (mem:read-u8 mem addr)))
+    ((= size 1) (cpu:set-w! c rt (mem:read-u16 mem addr)))
+    ((= size 2) (cpu:set-w! c rt (mem:read-u32 mem addr)))
+    (else       (cpu:set-x! c rt (mem:read-u64-lo mem addr) (mem:read-u64-hi mem addr)))))
+
+(define (cpu-mem-store! c mem addr size rt)
+  (let ((lo (cpu:get-x-lo c rt))
+        (hi (cpu:get-x-hi c rt)))
+    (cond
+      ((= size 0) (mem:write-u8! mem addr lo))
+      ((= size 1) (mem:write-u16! mem addr lo))
+      ((= size 2) (mem:write-u32! mem addr lo))
+      (else       (mem:write-u64-lohi! mem addr lo hi)))))
+
+(define (cpu-mem-load-s! c mem addr width sf rt)
+  (cond
+    ((= width 1)
+     (let ((b (mem:read-u8 mem addr)))
+       (if (>= b 128)
+           (if (= sf 1) (cpu:set-w! c rt (bitwise-and (- b 256) 4294967295))
+               (cpu:set-x! c rt (bitwise-and (- b 256) 4294967295) 4294967295))
+           (cpu:set-w! c rt b))))
+    ((= width 2)
+     (let ((h (mem:read-u16 mem addr)))
+       (if (>= h 32768)
+           (if (= sf 1) (cpu:set-w! c rt (bitwise-and (- h 65536) 4294967295))
+               (cpu:set-x! c rt (bitwise-and (- h 65536) 4294967295) 4294967295))
+           (cpu:set-w! c rt h))))
+    (else ;; ldrsw (always 64-bit sign-extended)
+     (let ((w (mem:read-u32 mem addr)))
+       (cpu:set-x! c rt w (if (>= w 2147483648) 4294967295 0))))))
+
+;; Literal loads
+(cpu:register-semantics! 'a64-ldr-lit
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm19) 19) 2))
+           (addr (+ pc off))
+           (rt (isa:operand d 'rt)))
+      (cpu-mem-load-u! c (cpu:mem c) addr (if (= sf 0) 2 3) rt))))
+
+(cpu:register-semantics! 'a64-ldrsw-lit
+  (lambda (c d pc word)
+    (let* ((off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm19) 19) 2))
+           (addr (+ pc off))
+           (rt (isa:operand d 'rt)))
+      (cpu-mem-load-s! c (cpu:mem c) addr 4 0 rt))))
+
+;; Unsigned immediate offset
+(cpu:register-semantics! 'a64-str-imm
+  (lambda (c d pc word)
+    (let* ((sz (isa:operand d 'size))
+           (off (arithmetic-shift (isa:operand d 'imm12) sz))
+           (rn (isa:operand d 'rn))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn))))
+      (cpu-mem-store! c (cpu:mem c) (+ base off) sz (isa:operand d 'rt)))))
+
+(cpu:register-semantics! 'a64-ldr-imm
+  (lambda (c d pc word)
+    (let* ((sz (isa:operand d 'size))
+           (off (arithmetic-shift (isa:operand d 'imm12) sz))
+           (rn (isa:operand d 'rn))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn))))
+      (cpu-mem-load-u! c (cpu:mem c) (+ base off) sz (isa:operand d 'rt)))))
+
+(cpu:register-semantics! 'a64-ldrsb-imm
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (off (isa:operand d 'imm12))
+           (rn (isa:operand d 'rn))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn))))
+      (cpu-mem-load-s! c (cpu:mem c) (+ base off) 1 sf (isa:operand d 'rt)))))
+
+(cpu:register-semantics! 'a64-ldrsh-imm
+  (lambda (c d pc word)
+    (let* ((sf (isa:operand d 'sf))
+           (off (arithmetic-shift (isa:operand d 'imm12) 1))
+           (rn (isa:operand d 'rn))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn))))
+      (cpu-mem-load-s! c (cpu:mem c) (+ base off) 2 sf (isa:operand d 'rt)))))
+
+(cpu:register-semantics! 'a64-ldrsw-imm
+  (lambda (c d pc word)
+    (let* ((off (arithmetic-shift (isa:operand d 'imm12) 2))
+           (rn (isa:operand d 'rn))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn))))
+      (cpu-mem-load-s! c (cpu:mem c) (+ base off) 4 0 (isa:operand d 'rt)))))
+
+;; Unscaled / Pre / Post indexed helper
+(define (make-imm9-ls kind mode width)
+  ;; kind: 'str 'ldr 'ldrsb 'ldrsh 'ldrsw; mode: 'unscaled 'pre 'post
+  (lambda (c d pc word)
+    (let* ((off (u64:sign-extend-imm (isa:operand d 'imm9) 9))
+           (rn (isa:operand d 'rn))
+           (rt (isa:operand d 'rt))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn)))
+           (addr (if (eq? mode 'post) base (+ base off)))
+           (new-base (+ base off))
+           (mem (cpu:mem c)))
+      (cond
+        ((eq? kind 'str)   (cpu-mem-store! c mem addr (isa:operand d 'size) rt))
+        ((eq? kind 'ldr)   (cpu-mem-load-u! c mem addr (isa:operand d 'size) rt))
+        ((eq? kind 'ldrsb) (cpu-mem-load-s! c mem addr 1 (isa:operand d 'sf) rt))
+        ((eq? kind 'ldrsh) (cpu-mem-load-s! c mem addr 2 (isa:operand d 'sf) rt))
+        (else              (cpu-mem-load-s! c mem addr 4 0 rt)))
+      (if (not (eq? mode 'unscaled))
+          (let ((nv (u64:from-int new-base)))
+            (cpu:set-x-sp! c rn (vector-ref nv 0) (vector-ref nv 1)))
+          #f))))
+
+(cpu:register-semantics! 'a64-stur       (make-imm9-ls 'str   'unscaled 0))
+(cpu:register-semantics! 'a64-ldur       (make-imm9-ls 'ldr   'unscaled 0))
+(cpu:register-semantics! 'a64-ldursb     (make-imm9-ls 'ldrsb 'unscaled 1))
+(cpu:register-semantics! 'a64-ldursh     (make-imm9-ls 'ldrsh 'unscaled 2))
+(cpu:register-semantics! 'a64-ldursw     (make-imm9-ls 'ldrsw 'unscaled 4))
+
+(cpu:register-semantics! 'a64-str-post   (make-imm9-ls 'str   'post 0))
+(cpu:register-semantics! 'a64-ldr-post   (make-imm9-ls 'ldr   'post 0))
+(cpu:register-semantics! 'a64-ldrsb-post (make-imm9-ls 'ldrsb 'post 1))
+(cpu:register-semantics! 'a64-ldrsh-post (make-imm9-ls 'ldrsh 'post 2))
+(cpu:register-semantics! 'a64-ldrsw-post (make-imm9-ls 'ldrsw 'post 4))
+
+(cpu:register-semantics! 'a64-str-pre    (make-imm9-ls 'str   'pre 0))
+(cpu:register-semantics! 'a64-ldr-pre    (make-imm9-ls 'ldr   'pre 0))
+(cpu:register-semantics! 'a64-ldrsb-pre  (make-imm9-ls 'ldrsb 'pre 1))
+(cpu:register-semantics! 'a64-ldrsh-pre  (make-imm9-ls 'ldrsh 'pre 2))
+(cpu:register-semantics! 'a64-ldrsw-pre  (make-imm9-ls 'ldrsw 'pre 4))
+
+;; Register offset loads & stores
+(define (make-reg-ls kind fixed-sz)
+  (lambda (c d pc word)
+    (let* ((sz (if fixed-sz fixed-sz (isa:operand d 'size)))
+           (rm (isa:operand d 'rm))
+           (opt (isa:operand d 'option))
+           (s (isa:operand d 's))
+           (rn (isa:operand d 'rn))
+           (rt (isa:operand d 'rt))
+           (sh (if (= s 1) sz 0))
+           (ext (u64:extend-reg (cpu:get-x-lo c rm) (cpu:get-x-hi c rm) opt sh))
+           (sum (u64:add-with-carry (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn)
+                                    (vector-ref ext 0) (vector-ref ext 1) 0))
+           (addr (u64:to-addr (vector-ref sum 0) (vector-ref sum 1)))
+           (mem (cpu:mem c)))
+      (cond
+        ((eq? kind 'str)   (cpu-mem-store! c mem addr sz rt))
+        ((eq? kind 'ldr)   (cpu-mem-load-u! c mem addr sz rt))
+        ((eq? kind 'ldrsb) (cpu-mem-load-s! c mem addr 1 (isa:operand d 'sf) rt))
+        ((eq? kind 'ldrsh) (cpu-mem-load-s! c mem addr 2 (isa:operand d 'sf) rt))
+        (else              (cpu-mem-load-s! c mem addr 4 0 rt))))))
+
+(cpu:register-semantics! 'a64-str-reg   (make-reg-ls 'str   #f))
+(cpu:register-semantics! 'a64-ldr-reg   (make-reg-ls 'ldr   #f))
+(cpu:register-semantics! 'a64-ldrsb-reg (make-reg-ls 'ldrsb 0))
+(cpu:register-semantics! 'a64-ldrsh-reg (make-reg-ls 'ldrsh 1))
+(cpu:register-semantics! 'a64-ldrsw-reg (make-reg-ls 'ldrsw 2))
+
+;; Load/Store pair (STP/LDP/LDPSW signed, pre, post, non-temporal)
+(define (make-pair-ls load? mode)
+  (lambda (c d pc word)
+    (let* ((opc (if load?
+                    (if (eq? (isa:decoded-name d) 'ldnp)
+                        (arithmetic-shift (isa:operand d 'sf) 1)
+                        (isa:operand d 'opc))
+                    (arithmetic-shift (isa:operand d 'sf) 1)))
+           (scale (if (= opc 2) 3 2)) ;; 8 bytes for 64-bit, 4 bytes for 32-bit/ldpsw
+           (dbytes (if (= opc 2) 8 4))
+           (off (arithmetic-shift (u64:sign-extend-imm (isa:operand d 'imm7) 7) scale))
+           (rn (isa:operand d 'rn))
+           (rt (isa:operand d 'rt))
+           (rt2 (isa:operand d 'rt2))
+           (base (u64:to-addr (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn)))
+           (addr (if (eq? mode 'post) base (+ base off)))
+           (new-base (+ base off))
+           (mem (cpu:mem c)))
+      (if load?
+          (cond
+            ((= opc 0)
+             (cpu:set-w! c rt (mem:read-u32 mem addr))
+             (cpu:set-w! c rt2 (mem:read-u32 mem (+ addr 4))))
+            ((= opc 1) ;; LDPSW
+             (cpu-mem-load-s! c mem addr 4 0 rt)
+             (cpu-mem-load-s! c mem (+ addr 4) 4 0 rt2))
+            (else
+             (cpu:set-x! c rt (mem:read-u64-lo mem addr) (mem:read-u64-hi mem addr))
+             (cpu:set-x! c rt2 (mem:read-u64-lo mem (+ addr 8)) (mem:read-u64-hi mem (+ addr 8)))))
+          (if (= opc 2)
+              (begin
+                (mem:write-u64-lohi! mem addr (cpu:get-x-lo c rt) (cpu:get-x-hi c rt))
+                (mem:write-u64-lohi! mem (+ addr 8) (cpu:get-x-lo c rt2) (cpu:get-x-hi c rt2)))
+              (begin
+                (mem:write-u32! mem addr (cpu:get-x-lo c rt))
+                (mem:write-u32! mem (+ addr 4) (cpu:get-x-lo c rt2)))))
+      (if (or (eq? mode 'pre) (eq? mode 'post))
+          (let ((nv (u64:from-int new-base)))
+            (cpu:set-x-sp! c rn (vector-ref nv 0) (vector-ref nv 1)))
+          #f))))
+
+(cpu:register-semantics! 'a64-stnp     (make-pair-ls #f 'signed))
+(cpu:register-semantics! 'a64-ldnp     (make-pair-ls #t 'signed))
+(cpu:register-semantics! 'a64-stp      (make-pair-ls #f 'signed))
+(cpu:register-semantics! 'a64-ldp      (make-pair-ls #t 'signed))
+(cpu:register-semantics! 'a64-stp-pre  (make-pair-ls #f 'pre))
+(cpu:register-semantics! 'a64-ldp-pre  (make-pair-ls #t 'pre))
+(cpu:register-semantics! 'a64-stp-post (make-pair-ls #f 'post))
+(cpu:register-semantics! 'a64-ldp-post (make-pair-ls #t 'post))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; Fetch / Decode / Execute Loop (with optional #15 decode cache & #14 trace)
+;; ══════════════════════════════════════════════════════════════════════
+
+(define (cpu:step! c)
+  (if (vector-ref c 6)
+      #f
+      (let* ((pc (vector-ref c 3))
+             (mem (vector-ref c 5))
+             (dc (vector-ref c 11))
+             (entry (if dc ((vector-ref dc 1) dc pc mem) #f))
+             (word (if entry (vector-ref entry 0) (mem:read-u32 mem pc)))
+             (d (if entry (vector-ref entry 1) (isa:decode word)))
+             (handler (if entry (vector-ref entry 2) (if d (hash-ref *a64-exec-table* (isa:decoded-semantics d) #f) #f))))
+        (if (not d)
+            (begin
+              (cpu-raise-exception! c 'undefined-instruction pc word "undefined A64 instruction")
+              #f)
+            (if (not handler)
+                (begin
+                  (cpu-raise-exception! c 'unimplemented-instruction pc word (isa:decoded-name d))
+                  #f)
+                (begin
+                  ;; Default next PC = pc + 4 (branch handlers override PC)
+                  (vector-set! c 3 (+ pc 4))
+                  (handler c d pc word)
+                  (vector-set! c 8 (+ (vector-ref c 8) 1))
+                  (let ((tf (vector-ref c 10)))
+                    (if tf (tf pc word c) #f))
+                  (not (vector-ref c 6))))))))
+
+(define (cpu:run! c max-steps)
+  (let loop ((n 0))
+    (if (or (>= n max-steps) (vector-ref c 6))
+        n
+        (if (cpu:step! c)
+            (loop (+ n 1))
+            (+ n 1)))))

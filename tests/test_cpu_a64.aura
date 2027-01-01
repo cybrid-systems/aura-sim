@@ -1,0 +1,136 @@
+;; tests/test_cpu_a64.aura — Functional A64 integer, branch, load/store & exception tests
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+
+(define (load-words! mem base words)
+  (let loop ((xs words) (addr base))
+    (if (null? xs)
+        addr
+        (begin
+          (mem:write-u32! mem addr (car xs))
+          (loop (cdr xs) (+ addr 4))))))
+
+(define (make-test-cpu base words)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem)))
+    (load-words! mem base words)
+    (cpu:set-pc! cpu base)
+    (cpu:set-sp! cpu 140737487306752)
+    (cpu:set-syscall-handler! cpu
+      (lambda (c imm16)
+        (if (= (cpu:get-x-lo c 8) 93)
+            (cpu:halt! c (cpu:get-x-lo c 0))
+            (cpu:halt! c (list 'unexpected-svc (cpu:get-x-lo c 8))))))
+    cpu))
+
+(test:begin "cpu_a64")
+
+(test:case "u64:add-carry-overflow-edge-cases"
+  (lambda ()
+    ;; 0xffffffffffffffff + 1 = 0, Z=1 C=1 N=0 V=0 -> nzcv = 6
+    (let ((r (u64:add-with-carry 4294967295 4294967295 1 0 0)))
+      (test:assert-eq 0 (vector-ref r 0) "wrap lo=0")
+      (test:assert-eq 0 (vector-ref r 1) "wrap hi=0")
+      (test:assert-eq 6 (vector-ref r 2) "Z=1, C=1"))
+    ;; INT64_MAX (0x7fffffff_ffffffff) + 1 = INT64_MIN (0x80000000_00000000), N=1 V=1 -> nzcv = 9
+    (let ((r (u64:add-with-carry 4294967295 2147483647 1 0 0)))
+      (test:assert-eq 0 (vector-ref r 0) "INT64_MIN lo=0")
+      (test:assert-eq 2147483648 (vector-ref r 1) "INT64_MIN hi=0x80000000")
+      (test:assert-eq 9 (vector-ref r 2) "N=1, V=1"))))
+
+(test:case "cpu:recursive-fib10-and-loads"
+  (lambda ()
+    (let* ((words (list
+             3531604288 2483027985 3506504703 4177527776 3531753089 4071280385
+             4073936769 4076592641 4177529825 3107984354 964714467 2038444004
+             3112179685 3091272678 3670020103 2432762879 3531606952 3556769793
+             2847833085 2432697341 4177529843 4043310111 1409286477 2852127731
+             3506439776 2550136825 4177530848 3506440800 2550136822 4181725153
+             2332098560 335544321 4181724147 2831318013 3596551104))
+           (cpu (make-test-cpu 2162976 words))
+           (steps (cpu:run! cpu 50000)))
+      (test:assert-true (cpu:halted? cpu) "fib(10) halted cleanly")
+      (test:assert-eq 55 (cpu:halt-reason cpu) "fib(10) == 55")
+      ;; x1 = 0xdef09abc56781234 -> lo=0x56781234 (1450709556), hi=0xdef09abc (3740310204)
+      (test:assert-eq 1450709556 (cpu:get-x-lo cpu 1) "movz/movk x1 lo")
+      (test:assert-eq 3740310204 (cpu:get-x-hi cpu 1) "movz/movk x1 hi")
+      ;; w2 = 0x56781234, zero-extended to x2
+      (test:assert-eq 1450709556 (cpu:get-x-lo cpu 2) "ldr w2 lo")
+      (test:assert-eq 0 (cpu:get-x-hi cpu 2) "ldr w2 zero-extended hi")
+      ;; ldrsb x3 (0xde = -34 -> lo=0xffffffde=4294967262, hi=0xffffffff=4294967295)
+      (test:assert-eq 4294967262 (cpu:get-x-lo cpu 3) "ldrsb x3 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 3) "ldrsb x3 sign-ext hi")
+      ;; ldrsh x4 (0xdef0 = -8464 -> lo=0xffffdef0=4294958832, hi=0xffffffff)
+      (test:assert-eq 4294958832 (cpu:get-x-lo cpu 4) "ldrsh x4 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 4) "ldrsh x4 sign-ext hi")
+      ;; ldrsw x5 (0xdef09abc -> lo=3740310204, hi=0xffffffff)
+      (test:assert-eq 3740310204 (cpu:get-x-lo cpu 5) "ldrsw x5 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 5) "ldrsw x5 sign-ext hi")
+      ;; unaligned ldr w6 at sp+17: bytes [0x12, 0x78, 0x56, 0xbc] -> 0xbc567812 = 3159783442
+      (test:assert-eq 3159783442 (cpu:get-x-lo cpu 6) "unaligned ldr w6")
+      ;; clz x7, x0 (55 = 0x37 -> 58 leading zeros)
+      (test:assert-eq 58 (cpu:get-x-lo cpu 7) "clz(55) == 58"))))
+
+(test:case "cpu:alu-bitfield-csel-adrp-ldpsw-regls"
+  (lambda ()
+    (let* ((words (list
+             2457862145 2969568290 2585723875 3531734532 2453675141 2993949862
+             3531082951 3544460509 2470984905 3010993341 2479165642 4043310207
+             2592473259 2592478380 3667857581 3666023598 3531604111 2597265520
+             2597266961 1522533586 1384269459 1522534002 1522535028 285211957
+             2415919126 922746947 3531635959 3531606455 3506504703 310378648
+             310378809 688023544 1765961722 3531604252 4164709367 4168903648
+             2432762879 3531606952 3556769793))
+           (base 2162976) ;; 0x210120
+           (cpu (make-test-cpu base words)))
+      (cpu:run! cpu 1000)
+      (test:assert-true (cpu:halted? cpu) "edge program halted")
+      (test:assert-eq 77 (cpu:halt-reason cpu) "reg-offset str/ldr -> 77")
+      (test:assert-eq 1 (cpu:get-x-lo cpu 3) "adc with C=1 -> 1")
+      (test:assert-eq 240 (cpu:get-x-lo cpu 5) "and-imm -> 0x00f0")
+      (test:assert-eq 61680 (cpu:get-x-lo cpu 6) "orr-imm -> 0xf0f0")
+      (test:assert-eq 65520 (cpu:get-x-lo cpu 7) "eor-imm -> 0xfff0")
+      (test:assert-eq 61455 (cpu:get-x-lo cpu 29) "ubfx + bfi -> 0xf00f")
+      (test:assert-eq 4294967280 (cpu:get-x-lo cpu 9) "sbfx -> -16 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 9) "sbfx -> -16 hi")
+      (test:assert-eq 15 (cpu:get-x-lo cpu 10) "extr -> 0x000f")
+      (test:assert-eq 240 (cpu:get-x-lo cpu 11) "csel eq -> 0x00f0")
+      (test:assert-eq 61681 (cpu:get-x-lo cpu 12) "csinc ne -> 0xf0f1")
+      (test:assert-eq 4294967295 (cpu:get-x-lo cpu 13) "csinv ne -> -1 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 13) "csinv ne -> -1 hi")
+      (test:assert-eq 4294967295 (cpu:get-x-lo cpu 14) "csneg ne -> -1 lo")
+      (test:assert-eq 16 (cpu:get-x-lo cpu 16) "lslv -> 16")
+      (test:assert-eq 1 (cpu:get-x-lo cpu 17) "lsrv -> 1")
+      (test:assert-eq 13330 (cpu:get-x-lo cpu 18) "rev16(0x1234) -> 0x3412")
+      (test:assert-eq 873594880 (cpu:get-x-lo cpu 20) "rev(0x1234) -> 0x34120000")
+      (test:assert-eq base (cpu:get-x-int cpu 21) "adr _start")
+      (test:assert-eq 2162688 (cpu:get-x-int cpu 22) "adrp _start (0x210000)")
+      (test:assert-eq 4294967291 (cpu:get-x-lo cpu 26) "ldpsw x26=-5 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 26) "ldpsw x26=-5 hi")
+      (test:assert-eq 4294967286 (cpu:get-x-lo cpu 27) "ldpsw x27=-10 lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 27) "ldpsw x27=-10 hi"))))
+
+(test:case "cpu:el0-synchronous-exceptions"
+  (lambda ()
+    ;; Undefined instruction (0x00000000)
+    (let ((cpu (make-test-cpu 4096 (list 0))))
+      (cpu:step! cpu)
+      (test:assert-true (cpu:halted? cpu) "undef halts")
+      (test:assert-eq 'undefined-instruction (car (cpu:exception cpu)) "undef exception kind"))
+    ;; BRK #0 (0xd4200000 = 3558866944)
+    (let ((cpu (make-test-cpu 4096 (list 3558866944))))
+      (cpu:step! cpu)
+      (test:assert-true (cpu:halted? cpu) "brk halts")
+      (test:assert-eq 'brk (car (cpu:exception cpu)) "brk exception kind"))
+    ;; Unhandled SVC #0
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem)))
+      (mem:write-u32! mem 4096 3556769793)
+      (cpu:set-pc! cpu 4096)
+      (cpu:step! cpu)
+      (test:assert-true (cpu:halted? cpu) "unhandled svc halts")
+      (test:assert-eq 'svc (car (cpu:exception cpu)) "svc exception kind"))))
+
+(test:finish)

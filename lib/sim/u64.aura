@@ -1,0 +1,440 @@
+;; lib/sim/u64.aura — Bit-exact 64-bit unsigned/signed arithmetic using (lo32, hi32) pairs
+;;
+;; Aura fixnums are 62-bit signed, so representing 64-bit AArch64 values as
+;; unsigned 32-bit halves (lo in 0..4294967295, hi in 0..4294967295) guarantees
+;; exact 64-bit arithmetic, carries, overflows, shifts, and bitfields with zero
+;; float conversion or overflow.
+
+(export u64:mask32 u64:u32 u64:s32 u64:from-int u64:to-addr
+        u64:add-with-carry u64:add32-with-carry
+        u64:lsl u64:lsr u64:asr u64:ror
+        u64:lsl32 u64:lsr32 u64:asr32 u64:ror32
+        u64:sign-extend-imm u64:extend-reg
+        u64:decode-bit-masks
+        u64:clz32 u64:clz64 u64:cls32 u64:cls64
+        u64:rbit32 u64:rbit64 u64:rev16-32 u64:rev32-32
+        u64:mul u64:umulh u64:smulh
+        u64:udiv32 u64:sdiv32 u64:udiv64 u64:sdiv64)
+
+(define u64:mask32 4294967295) ;; 0xffffffff
+(define *pow32* 4294967296)    ;; 2^32
+(define *sign32* 2147483648)   ;; 0x80000000
+
+(define (u64:u32 x) (bitwise-and x 4294967295))
+
+(define (u64:s32 x)
+  (let ((u (bitwise-and x 4294967295)))
+    (if (>= u 2147483648) (- u 4294967296) u)))
+
+;; Convert a signed fixnum (up to 48..60 bits) to #(lo hi)
+(define (u64:from-int x)
+  (if (>= x 0)
+      (vector (bitwise-and x 4294967295)
+              (bitwise-and (arithmetic-shift x -32) 4294967295))
+      (let* ((lo (bitwise-and x 4294967295))
+             (hi (bitwise-and (arithmetic-shift x -32) 4294967295)))
+        (vector lo hi))))
+
+;; Convert (lo, hi) to 48-bit virtual address fixnum
+(define (u64:to-addr lo hi)
+  (+ (bitwise-and lo 4294967295)
+     (* (bitwise-and hi 65535) 4294967296)))
+
+;; ARMv8-A AddWithCarry for 32-bit: returns #(res-lo 0 nzcv)
+(define (u64:add32-with-carry a b cin)
+  (let* ((ua (bitwise-and a 4294967295))
+         (ub (bitwise-and b 4294967295))
+         (sum (+ ua ub cin))
+         (res (bitwise-and sum 4294967295))
+         (c (if (>= sum 4294967296) 2 0))
+         (n (if (>= res 2147483648) 8 0))
+         (z (if (= res 0) 4 0))
+         (sa (if (>= ua 2147483648) 1 0))
+         (sb (if (>= ub 2147483648) 1 0))
+         (sr (if (>= res 2147483648) 1 0))
+         (v (if (and (= sa sb) (not (= sa sr))) 1 0)))
+    (vector res 0 (bitwise-ior (bitwise-ior n z) (bitwise-ior c v)))))
+
+;; ARMv8-A AddWithCarry for 64-bit: returns #(res-lo res-hi nzcv)
+(define (u64:add-with-carry alo ahi blo bhi cin)
+  (let* ((s-lo (+ (bitwise-and alo 4294967295) (bitwise-and blo 4294967295) cin))
+         (r-lo (bitwise-and s-lo 4294967295))
+         (c-lo (if (>= s-lo 4294967296) 1 0))
+         (ua-hi (bitwise-and ahi 4294967295))
+         (ub-hi (bitwise-and bhi 4294967295))
+         (s-hi (+ ua-hi ub-hi c-lo))
+         (r-hi (bitwise-and s-hi 4294967295))
+         (c (if (>= s-hi 4294967296) 2 0))
+         (n (if (>= r-hi 2147483648) 8 0))
+         (z (if (and (= r-lo 0) (= r-hi 0)) 4 0))
+         (sa (if (>= ua-hi 2147483648) 1 0))
+         (sb (if (>= ub-hi 2147483648) 1 0))
+         (sr (if (>= r-hi 2147483648) 1 0))
+         (v (if (and (= sa sb) (not (= sa sr))) 1 0)))
+    (vector r-lo r-hi (bitwise-ior (bitwise-ior n z) (bitwise-ior c v)))))
+
+;; ── 32-bit shifts ──
+(define (u64:lsl32 v sh)
+  (let ((s (bitwise-and sh 31)))
+    (if (= s 0) (bitwise-and v 4294967295)
+        (bitwise-and (arithmetic-shift (bitwise-and v 4294967295) s) 4294967295))))
+
+(define (u64:lsr32 v sh)
+  (let ((s (bitwise-and sh 31)))
+    (if (= s 0) (bitwise-and v 4294967295)
+        (arithmetic-shift (bitwise-and v 4294967295) (- s)))))
+
+(define (u64:asr32 v sh)
+  (let ((s (bitwise-and sh 31))
+        (u (bitwise-and v 4294967295)))
+    (if (= s 0) u
+        (if (>= u 2147483648)
+            (bitwise-and (arithmetic-shift (- u 4294967296) (- s)) 4294967295)
+            (arithmetic-shift u (- s))))))
+
+(define (u64:ror32 v sh)
+  (let ((s (bitwise-and sh 31))
+        (u (bitwise-and v 4294967295)))
+    (if (= s 0) u
+        (bitwise-ior (arithmetic-shift u (- s))
+                     (bitwise-and (arithmetic-shift u (- 32 s)) 4294967295)))))
+
+;; ── 64-bit shifts (return #(lo hi)) ──
+(define (u64:lsl lo hi sh)
+  (let ((s (bitwise-and sh 63))
+        (ulo (bitwise-and lo 4294967295))
+        (uhi (bitwise-and hi 4294967295)))
+    (cond
+      ((= s 0) (vector ulo uhi))
+      ((< s 32)
+       (vector (bitwise-and (arithmetic-shift ulo s) 4294967295)
+               (bitwise-and (bitwise-ior (arithmetic-shift uhi s)
+                                         (arithmetic-shift ulo (- s 32)))
+                            4294967295)))
+      (else
+       (vector 0 (bitwise-and (arithmetic-shift ulo (- s 32)) 4294967295))))))
+
+(define (u64:lsr lo hi sh)
+  (let ((s (bitwise-and sh 63))
+        (ulo (bitwise-and lo 4294967295))
+        (uhi (bitwise-and hi 4294967295)))
+    (cond
+      ((= s 0) (vector ulo uhi))
+      ((< s 32)
+       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
+                                         (arithmetic-shift uhi (- 32 s)))
+                            4294967295)
+               (arithmetic-shift uhi (- s))))
+      (else
+       (vector (arithmetic-shift uhi (- 32 s)) 0)))))
+
+(define (u64:asr lo hi sh)
+  (let ((s (bitwise-and sh 63))
+        (ulo (bitwise-and lo 4294967295))
+        (uhi (bitwise-and hi 4294967295)))
+    (cond
+      ((= s 0) (vector ulo uhi))
+      ((< s 32)
+       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
+                                         (arithmetic-shift uhi (- 32 s)))
+                            4294967295)
+               (u64:asr32 uhi s)))
+      (else
+       (let ((sign-hi (if (>= uhi 2147483648) 4294967295 0)))
+         (vector (u64:asr32 uhi (- s 32)) sign-hi))))))
+
+(define (u64:ror lo hi sh)
+  (let ((s (bitwise-and sh 63))
+        (ulo (bitwise-and lo 4294967295))
+        (uhi (bitwise-and hi 4294967295)))
+    (cond
+      ((= s 0) (vector ulo uhi))
+      ((< s 32)
+       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
+                                         (arithmetic-shift uhi (- 32 s)))
+                            4294967295)
+               (bitwise-and (bitwise-ior (arithmetic-shift uhi (- s))
+                                         (arithmetic-shift ulo (- 32 s)))
+                            4294967295)))
+      ((= s 32) (vector uhi ulo))
+      (else
+       (let ((r (- s 32)))
+         (vector (bitwise-and (bitwise-ior (arithmetic-shift uhi (- r))
+                                           (arithmetic-shift ulo (- 32 r)))
+                              4294967295)
+                 (bitwise-and (bitwise-ior (arithmetic-shift ulo (- r))
+                                           (arithmetic-shift uhi (- 32 r)))
+                              4294967295)))))))
+
+;; Sign-extend an unsigned immediate of width bits (bits <= 32) to signed fixnum
+(define (u64:sign-extend-imm val bits)
+  (let ((sign (arithmetic-shift 1 (- bits 1))))
+    (if (>= (bitwise-and val sign) sign)
+        (- val (arithmetic-shift 1 bits))
+        val)))
+
+;; ARMv8-A ExtendReg(val, option, shift) -> #(lo hi)
+(define (u64:extend-reg lo hi opt sh)
+  (let* ((base
+           (cond
+             ((= opt 0) (vector (bitwise-and lo 255) 0))                 ;; UXTB
+             ((= opt 1) (vector (bitwise-and lo 65535) 0))               ;; UXTH
+             ((= opt 2) (vector (bitwise-and lo 4294967295) 0))          ;; UXTW
+             ((= opt 3) (vector (bitwise-and lo 4294967295) (bitwise-and hi 4294967295))) ;; UXTX
+             ((= opt 4) (let ((b (bitwise-and lo 255)))                  ;; SXTB
+                          (if (>= b 128)
+                              (vector (bitwise-and (- b 256) 4294967295) 4294967295)
+                              (vector b 0))))
+             ((= opt 5) (let ((h (bitwise-and lo 65535)))                ;; SXTH
+                          (if (>= h 32768)
+                              (vector (bitwise-and (- h 65536) 4294967295) 4294967295)
+                              (vector h 0))))
+             ((= opt 6) (let ((w (bitwise-and lo 4294967295)))           ;; SXTW
+                          (if (>= w 2147483648)
+                              (vector w 4294967295)
+                              (vector w 0))))
+             (else (vector (bitwise-and lo 4294967295) (bitwise-and hi 4294967295)))))) ;; SXTX
+    (if (= sh 0) base (u64:lsl (vector-ref base 0) (vector-ref base 1) sh))))
+
+;; Helper: replicate an esize-bit pattern (esize in 2,4,8,16,32,64) across 64 bits
+(define (u64-replicate-esize pat esize)
+  (cond
+    ((= esize 64)
+     (vector (bitwise-and pat 4294967295) (bitwise-and (arithmetic-shift pat -32) 4294967295)))
+    ((= esize 32)
+     (let ((u (bitwise-and pat 4294967295))) (vector u u)))
+    (else
+     (let loop ((p pat) (w esize))
+       (if (>= w 32)
+           (let ((u (bitwise-and p 4294967295))) (vector u u))
+           (loop (bitwise-ior p (arithmetic-shift p w)) (* w 2)))))))
+
+;; ARMv8-A DecodeBitMasks(N, imms, immr) -> #(wmask-lo wmask-hi tmask-lo tmask-hi)
+(define (u64:decode-bit-masks sf n immr imms)
+  (let* ((len
+           (if (= n 1) 6
+               (cond
+                 ((= (bitwise-and imms 32) 0) 5)
+                 ((= (bitwise-and imms 16) 0) 4)
+                 ((= (bitwise-and imms 8) 0)  3)
+                 ((= (bitwise-and imms 4) 0)  2)
+                 ((= (bitwise-and imms 2) 0)  1)
+                 (else 0))))
+         (esize (arithmetic-shift 1 len))
+         (levels (- esize 1))
+         (s (bitwise-and imms levels))
+         (r (bitwise-and immr levels))
+         (diff (bitwise-and (- s r) levels))
+         (d (+ diff 1))
+         (welem-ones (+ s 1))
+         ;; Build welem (welem-ones low 1-bits rotated right by r within esize)
+         (wvec
+           (if (= esize 64)
+               (let* ((lo (if (>= welem-ones 32) 4294967295 (- (arithmetic-shift 1 welem-ones) 1)))
+                      (hi (if (> welem-ones 32) (- (arithmetic-shift 1 (- welem-ones 32)) 1) 0)))
+                 (u64:ror lo hi r))
+               (let* ((ones (- (arithmetic-shift 1 welem-ones) 1))
+                      (rot (if (= r 0) ones
+                               (bitwise-and
+                                 (bitwise-ior (arithmetic-shift ones (- r))
+                                              (arithmetic-shift ones (- esize r)))
+                                 levels))))
+                 (u64-replicate-esize rot esize))))
+         (tvec
+           (if (= esize 64)
+               (let* ((lo (if (>= d 32) 4294967295 (- (arithmetic-shift 1 d) 1)))
+                      (hi (if (> d 32) (- (arithmetic-shift 1 (- d 32)) 1) 0)))
+                 (vector lo hi))
+               (u64-replicate-esize (- (arithmetic-shift 1 d) 1) esize))))
+    (if (= sf 0)
+        (vector (vector-ref wvec 0) 0 (vector-ref tvec 0) 0)
+        (vector (vector-ref wvec 0) (vector-ref wvec 1) (vector-ref tvec 0) (vector-ref tvec 1)))))
+
+;; ── Bit manipulation helpers ──
+(define (u64:clz32 x)
+  (let ((u (bitwise-and x 4294967295)))
+    (if (= u 0) 32
+        (let loop ((b 31) (c 0))
+          (if (< b 0) c
+              (if (not (= (bitwise-and u (arithmetic-shift 1 b)) 0))
+                  c
+                  (loop (- b 1) (+ c 1))))))))
+
+(define (u64:clz64 lo hi)
+  (if (= (bitwise-and hi 4294967295) 0)
+      (+ 32 (u64:clz32 lo))
+      (u64:clz32 hi)))
+
+(define (u64:cls32 x)
+  (let* ((u (bitwise-and x 4294967295))
+         (sign (if (>= u 2147483648) 1 0)))
+    (let loop ((b 30) (c 0))
+      (if (< b 0) c
+          (let ((bit (if (not (= (bitwise-and u (arithmetic-shift 1 b)) 0)) 1 0)))
+            (if (= bit sign) (loop (- b 1) (+ c 1)) c))))))
+
+(define (u64:cls64 lo hi)
+  (let* ((uhi (bitwise-and hi 4294967295))
+         (ulo (bitwise-and lo 4294967295))
+         (sign (if (>= uhi 2147483648) 1 0)))
+    (let loop ((b 62) (c 0))
+      (if (< b 0) c
+          (let ((bit (if (>= b 32)
+                         (if (not (= (bitwise-and uhi (arithmetic-shift 1 (- b 32))) 0)) 1 0)
+                         (if (not (= (bitwise-and ulo (arithmetic-shift 1 b)) 0)) 1 0))))
+            (if (= bit sign) (loop (- b 1) (+ c 1)) c))))))
+
+(define (u64:rbit32 x)
+  (let ((u (bitwise-and x 4294967295)))
+    (let loop ((i 0) (acc 0))
+      (if (>= i 32) acc
+          (let ((bit (bitwise-and (arithmetic-shift u (- i)) 1)))
+            (loop (+ i 1) (bitwise-ior (arithmetic-shift acc 1) bit)))))))
+
+(define (u64:rbit64 lo hi)
+  (vector (u64:rbit32 hi) (u64:rbit32 lo)))
+
+(define (u64:rev16-32 x)
+  (let ((u (bitwise-and x 4294967295)))
+    (bitwise-ior
+      (bitwise-ior (arithmetic-shift (bitwise-and u 255) 8)
+                   (bitwise-and (arithmetic-shift u -8) 255))
+      (bitwise-ior (arithmetic-shift (bitwise-and (arithmetic-shift u -16) 255) 24)
+                   (arithmetic-shift (bitwise-and (arithmetic-shift u -24) 255) 16)))))
+
+(define (u64:rev32-32 x)
+  (let ((u (bitwise-and x 4294967295)))
+    (bitwise-ior
+      (bitwise-ior (arithmetic-shift (bitwise-and u 255) 24)
+                   (arithmetic-shift (bitwise-and (arithmetic-shift u -8) 255) 16))
+      (bitwise-ior (arithmetic-shift (bitwise-and (arithmetic-shift u -16) 255) 8)
+                   (bitwise-and (arithmetic-shift u -24) 255)))))
+
+;; ── Exact 64x64 -> 128-bit unsigned multiply using 16-bit limbs (never overflows 61-bit fixnum!) ──
+(define (u64-mul128 alo ahi blo bhi)
+  (let* ((a0 (bitwise-and alo 65535))
+         (a1 (bitwise-and (arithmetic-shift alo -16) 65535))
+         (a2 (bitwise-and ahi 65535))
+         (a3 (bitwise-and (arithmetic-shift ahi -16) 65535))
+         (b0 (bitwise-and blo 65535))
+         (b1 (bitwise-and (arithmetic-shift blo -16) 65535))
+         (b2 (bitwise-and bhi 65535))
+         (b3 (bitwise-and (arithmetic-shift bhi -16) 65535))
+         (t0 (* a0 b0))
+         (r0 (bitwise-and t0 65535))
+         (c0 (arithmetic-shift t0 -16))
+         (t1 (+ c0 (* a0 b1) (* a1 b0)))
+         (r1 (bitwise-and t1 65535))
+         (c1 (arithmetic-shift t1 -16))
+         (t2 (+ c1 (* a0 b2) (* a1 b1) (* a2 b0)))
+         (r2 (bitwise-and t2 65535))
+         (c2 (arithmetic-shift t2 -16))
+         (t3 (+ c2 (* a0 b3) (* a1 b2) (* a2 b1) (* a3 b0)))
+         (r3 (bitwise-and t3 65535))
+         (c3 (arithmetic-shift t3 -16))
+         (t4 (+ c3 (* a1 b3) (* a2 b2) (* a3 b1)))
+         (r4 (bitwise-and t4 65535))
+         (c4 (arithmetic-shift t4 -16))
+         (t5 (+ c4 (* a2 b3) (* a3 b2)))
+         (r5 (bitwise-and t5 65535))
+         (c5 (arithmetic-shift t5 -16))
+         (t6 (+ c5 (* a3 b3)))
+         (r6 (bitwise-and t6 65535))
+         (r7 (arithmetic-shift t6 -16)))
+    (vector (bitwise-ior r0 (arithmetic-shift r1 16))
+            (bitwise-ior r2 (arithmetic-shift r3 16))
+            (bitwise-ior r4 (arithmetic-shift r5 16))
+            (bitwise-ior r6 (arithmetic-shift r7 16)))))
+
+(define (u64:mul alo ahi blo bhi)
+  (let ((p (u64-mul128 alo ahi blo bhi)))
+    (vector (vector-ref p 0) (vector-ref p 1))))
+
+(define (u64:umulh alo ahi blo bhi)
+  (let ((p (u64-mul128 alo ahi blo bhi)))
+    (vector (vector-ref p 2) (vector-ref p 3))))
+
+(define (u64:smulh alo ahi blo bhi)
+  (let* ((p (u64-mul128 alo ahi blo bhi))
+         (h-lo (vector-ref p 2))
+         (h-hi (vector-ref p 3))
+         (a-neg (>= (bitwise-and ahi 4294967295) 2147483648))
+         (b-neg (>= (bitwise-and bhi 4294967295) 2147483648))
+         (r1 (if a-neg
+                 (let ((sub (u64:add-with-carry h-lo h-hi (bitwise-xor blo 4294967295) (bitwise-xor bhi 4294967295) 1)))
+                   (vector (vector-ref sub 0) (vector-ref sub 1)))
+                 (vector h-lo h-hi)))
+         (r2 (if b-neg
+                 (let ((sub (u64:add-with-carry (vector-ref r1 0) (vector-ref r1 1) (bitwise-xor alo 4294967295) (bitwise-xor ahi 4294967295) 1)))
+                   (vector (vector-ref sub 0) (vector-ref sub 1)))
+                 r1)))
+    r2))
+
+;; ── Exact 32-bit and 64-bit division (ARMv8-A: div-by-0 returns 0, INT_MIN / -1 returns INT_MIN) ──
+(define (u64:udiv32 a b)
+  (let ((ua (bitwise-and a 4294967295))
+        (ub (bitwise-and b 4294967295)))
+    (if (= ub 0) 0 (quotient ua ub))))
+
+(define (u64:sdiv32 a b)
+  (let ((sa (u64:s32 a))
+        (sb (u64:s32 b)))
+    (cond
+      ((= sb 0) 0)
+      ((and (= sa -2147483648) (= sb -1)) 2147483648)
+      (else (bitwise-and (quotient sa sb) 4294967295)))))
+
+(define (u64-ge? alo ahi blo bhi)
+  (let ((ua-hi (bitwise-and ahi 4294967295))
+        (ub-hi (bitwise-and bhi 4294967295)))
+    (if (> ua-hi ub-hi) #t
+        (if (< ua-hi ub-hi) #f
+            (>= (bitwise-and alo 4294967295) (bitwise-and blo 4294967295))))))
+
+(define (u64-neg lo hi)
+  (let ((r (u64:add-with-carry (bitwise-xor lo 4294967295) (bitwise-xor hi 4294967295) 0 0 1)))
+    (vector (vector-ref r 0) (vector-ref r 1))))
+
+(define (u64:udiv64 alo ahi blo bhi)
+  (let ((ua-lo (bitwise-and alo 4294967295))
+        (ua-hi (bitwise-and ahi 4294967295))
+        (ub-lo (bitwise-and blo 4294967295))
+        (ub-hi (bitwise-and bhi 4294967295)))
+    (if (and (= ub-lo 0) (= ub-hi 0))
+        (vector 0 0)
+        (if (and (= ua-hi 0) (= ub-hi 0))
+            (vector (quotient ua-lo ub-lo) 0)
+            ;; Binary long division over 64 bits
+            (let loop ((i 63) (r-lo 0) (r-hi 0) (q-lo 0) (q-hi 0))
+              (if (< i 0)
+                  (vector q-lo q-hi)
+                  (let* ((bit (if (>= i 32)
+                                  (bitwise-and (arithmetic-shift ua-hi (- 32 i)) 1)
+                                  (bitwise-and (arithmetic-shift ua-lo (- i)) 1)))
+                         (nr-hi (bitwise-and (bitwise-ior (arithmetic-shift r-hi 1) (arithmetic-shift r-lo -31)) 4294967295))
+                         (nr-lo (bitwise-and (bitwise-ior (arithmetic-shift r-lo 1) bit) 4294967295)))
+                    (if (u64-ge? nr-lo nr-hi ub-lo ub-hi)
+                        (let* ((sub (u64:add-with-carry nr-lo nr-hi (bitwise-xor ub-lo 4294967295) (bitwise-xor ub-hi 4294967295) 1))
+                               (nq-lo (if (< i 32) (bitwise-ior q-lo (arithmetic-shift 1 i)) q-lo))
+                               (nq-hi (if (>= i 32) (bitwise-ior q-hi (arithmetic-shift 1 (- i 32))) q-hi)))
+                          (loop (- i 1) (vector-ref sub 0) (vector-ref sub 1) nq-lo nq-hi))
+                        (loop (- i 1) nr-lo nr-hi q-lo q-hi)))))))))
+
+(define (u64:sdiv64 alo ahi blo bhi)
+  (let ((ua-lo (bitwise-and alo 4294967295))
+        (ua-hi (bitwise-and ahi 4294967295))
+        (ub-lo (bitwise-and blo 4294967295))
+        (ub-hi (bitwise-and bhi 4294967295)))
+    (cond
+      ((and (= ub-lo 0) (= ub-hi 0)) (vector 0 0))
+      ((and (= ua-lo 0) (= ua-hi 2147483648) (= ub-lo 4294967295) (= ub-hi 4294967295))
+       (vector 0 2147483648))
+      (else
+       (let* ((aneg (>= ua-hi 2147483648))
+              (bneg (>= ub-hi 2147483648))
+              (aa (if aneg (u64-neg ua-lo ua-hi) (vector ua-lo ua-hi)))
+              (bb (if bneg (u64-neg ub-lo ub-hi) (vector ub-lo ub-hi)))
+              (q (u64:udiv64 (vector-ref aa 0) (vector-ref aa 1) (vector-ref bb 0) (vector-ref bb 1))))
+         (if (or (and aneg (not bneg)) (and (not aneg) bneg))
+             (u64-neg (vector-ref q 0) (vector-ref q 1))
+             q))))))
