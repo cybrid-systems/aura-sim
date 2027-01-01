@@ -1,0 +1,51 @@
+;; tests/test_hot_block_jit.aura — Verify #76 Hot-Block Profiling, Promotion & AOT/JIT-Safe Code Generation
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/bb_tcache" all:)
+(require "lib/sim/hot_block_jit" all:)
+
+(test:begin "test_hot_block_jit")
+
+;; Multi-BB loop (5,000 iters = 20,003 insts): BB0 (0x1008) <-> BB1 (0x1014)
+(define *words*
+  (list 3531763968 3531603969 2332033057 335544322 3573751839 4043310080 1426063233 3556769793))
+
+(define (load-prog! mem words base)
+  (let loop ((xs words) (a base))
+    (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (loop (cdr xs) (+ a 4))) #t)))
+
+(test:case "hot-block-profiler-promotes-hot-bbs-with-exact-result"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (tc  (bbtc:make 1024))
+           (mgr (hbjit:make tc 100 'interp)))
+      (load-prog! mem *words* 4096)
+      (cpu:set-pc! cpu 4096)
+      (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+      (let* ((t0 (current-time-ms))
+             (steps (hbjit:run-profiled! mgr cpu 1000 50000))
+             (dt (- (current-time-ms) t0))
+             (ips (if (> dt 0) (quotient (* steps 1000) dt) 0))
+             (st  (hbjit:stats mgr)))
+        (test:assert-eq 12502500 (cpu:halt-reason cpu) "Exact sum(1..5000) after hot-block promotion")
+        (test:assert-eq 20003 steps "Exact 20003 steps")
+        ;; Both BB0 (0x1008) and BB1 (0x1014) execute ~250 times in warmup (> threshold 100) -> 2 promotions!
+        (test:assert-eq 2 (cdr (assoc 'promotions st)) "2 hot BBs promoted (BB0 & BB1)")
+        (display (list 'BENCH_HOT_JIT 'backend 'interp 'steps steps 'ms dt 'inst/s ips 'stats st))
+        (newline)))))
+
+(test:case "aot-safe-flat-loop-emission-and-throughput"
+  (lambda ()
+    (let* ((src (hbjit:emit-aot-safe-loop 50000 0))
+           (fn  (eval src))
+           (t0  (current-time-ms))
+           (res (fn 0))
+           (dt  (- (current-time-ms) t0))
+           (ips (if (> dt 0) (quotient (* 50000 1000) dt) 0)))
+      (test:assert-eq 1250025000 res "AOT-safe flat loop computes exact sum(1..50000)")
+      (display (list 'BENCH_AOT_SAFE_LOOP 'iters 50000 'ms dt 'iter/s ips))
+      (newline))))
+
+(test:finish)

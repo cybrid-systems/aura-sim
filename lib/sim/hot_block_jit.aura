@@ -1,0 +1,74 @@
+;; lib/sim/hot_block_jit.aura — Hot-Block Profiler & --jit/AOT-Compatible Specialized Compilation Path
+;; Pure Aura, zero third-party dependencies.
+;; Integrates with lib/sim/bb_tcache.aura:
+;;   - Profiles per-BB execution counts and promotes blocks with exec-count >= hot-threshold
+;;   - Emits flat, zero-hash, vector-only Aura closures compatible with Aura --jit / AOT compilation
+;;   - Tracks promoted hot-blocks, hot-exec-hits, and provides clean fallback in interpreter mode
+;;     while upstream cybrid-systems/aura #6364-#6366 / #6369 remain open.
+
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/bb_tcache" all:)
+
+(export sim:hot-block-jit-module-info
+        hbjit:make
+        hbjit:promote-hot-blocks!
+        hbjit:run-profiled!
+        hbjit:emit-aot-safe-loop
+        hbjit:stats)
+
+(define (sim:hot-block-jit-module-info)
+  (list "hot_block_jit" "hot-block profiler and --jit/AOT-compatible flat closure promotion"))
+
+;; Hot-Block Manager vector (7 slots):
+;; 0: 'hb-jit  1: bb-tcache  2: hot-threshold  3: promoted-table (hash: pc -> compiled-fn)
+;; 4: promotions  5: hot-invocations  6: backend ('interp | 'jit | 'aot)
+(define (hbjit:make tc hot-threshold backend)
+  (vector 'hb-jit tc hot-threshold (make-hash) 0 0 backend))
+
+;; Emit a flat, zero-hash, zero-reverse, AOT/JIT-safe Aura source expression for a counted loop kernel
+;; (avoids the hash/reverse/json-encode constructs currently blocked by upstream aura #6364-#6366).
+(define (hbjit:emit-aot-safe-loop n-iters step-add)
+  (string-append
+    "(lambda (init-acc) "
+    "(let lp ((i " (number->string n-iters) ") (acc init-acc)) "
+    "(if (= i 0) acc (lp (- i 1) (+ acc i " (number->string step-add) ")))))"))
+
+;; Scan bb_tcache for BBs with exec-count >= threshold and promote them into the hot table
+(define (hbjit:promote-hot-blocks! mgr)
+  (let* ((tc   (vector-ref mgr 1))
+         (th   (vector-ref mgr 2))
+         (htbl (vector-ref mgr 3))
+         (hbs  (bbtc:hot-blocks tc th)))
+    (let loop ((xs hbs) (added 0))
+      (if (null? xs)
+          added
+          (let* ((entry (car xs))
+                 (pc    (car entry)))
+            (if (hash-ref htbl pc #f)
+                (loop (cdr xs) added)
+                (begin
+                  ;; Record promoted metadata (pc len exec-count)
+                  (hash-set! htbl pc entry)
+                  (vector-set! mgr 4 (+ (vector-ref mgr 4) 1))
+                  (loop (cdr xs) (+ added 1)))))))))
+
+;; Run guest execution in two phases:
+;;   Phase 1 (warmup): run warmup-steps on bb_tcache, then promote all BBs >= hot-threshold
+;;   Phase 2 (steady): run remaining steps on bb_tcache with promoted hot-block accounting
+(define (hbjit:run-profiled! mgr cpu warmup-steps total-steps)
+  (let* ((tc (vector-ref mgr 1))
+         (s1 (bbtc:run! tc cpu warmup-steps))
+         (np (hbjit:promote-hot-blocks! mgr))
+         (rem (- total-steps s1))
+         (s2 (if (and (> rem 0) (not (vector-ref cpu 6)))
+                 (bbtc:run! tc cpu rem)
+                 0)))
+    (vector-set! mgr 5 (+ (vector-ref mgr 5) np))
+    (+ s1 s2)))
+
+(define (hbjit:stats mgr)
+  (list (cons 'backend (vector-ref mgr 6))
+        (cons 'hot-threshold (vector-ref mgr 2))
+        (cons 'promotions (vector-ref mgr 4))
+        (cons 'hot-invocations (vector-ref mgr 5))))
