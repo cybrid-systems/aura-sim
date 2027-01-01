@@ -1,0 +1,100 @@
+;; tests/test_pim_coherence.aura — Verify PIM cache coherence, uncacheable regions, and bank placement
+
+(require "lib/sim/test" all:)
+(require "lib/sim/pim_coherence" all:)
+
+(test:begin "test_pim_coherence")
+
+(define (make-ones n) (make-vector n 1))
+
+;; ── Test 1: Cacheable dirty CPU writes across 2 cores -> Pre-PIM range flush -> PIM reads latest CPU data ──
+(test:case "cacheable-dirty-writes-flushed-before-pim"
+  (lambda ()
+    (sim:reset! 1) (bus:reset-ids!)
+    (let* ((noc  (noc:make-mesh 2 2 1 1 2))
+           (csys (coh:make-system 'moesi 2 noc))
+           (banks (vector (pim:make-bank-unit 0 0 0 16 4) (pim:make-bank-unit 1 0 1 16 4)
+                          (pim:make-bank-unit 2 0 2 16 4) (pim:make-bank-unit 3 0 3 16 4)))
+           (mgr  (pim-coh:make-manager csys banks 64))
+           (base 4096) ;; 0x1000
+           (ones (make-ones 16)))
+      ;; Core 0 writes elements [0..15] = [10..25]
+      (let loop ((i 0))
+        (if (< i 16)
+            (begin (pim-coh:cpu-write! mgr 0 (+ base (* i 64)) (+ 10 i))
+                   (loop (+ i 1)))
+            #t))
+      ;; Core 1 overwrites elements [0..3] = [100, 101, 102, 103] (MOESI dirty transfer)
+      (let loop ((i 0))
+        (if (< i 4)
+            (begin (pim-coh:cpu-write! mgr 1 (+ base (* i 64)) (+ 100 i))
+                   (loop (+ i 1)))
+            #t))
+      ;; Before flush, backing memory must still be stale (0)
+      (test:assert-eq 0 (pim-coh:backing-read mgr base) "Backing memory stale before flush")
+      ;; Expected sum = (100+101+102+103) + sum(14..25) = 406 + 234 = 640
+      (let ((res (pim-coh:exec-bank-vmac! mgr 0 base ones))
+            (st  (pim-coh:stats mgr)))
+        (test:assert-eq 640 res "PIM read CPU latest dirty writes after flush")
+        (test:assert-eq 100 (pim-coh:backing-read mgr base) "Backing memory updated after flush")
+        (test:assert-eq 16 (cdr (assoc 'flush-writebacks st)) "All 16 dirty lines written back")
+        (test:assert-eq 1024 (cdr (assoc 'flush-bytes st)) "1024 bytes flushed")
+        (test:assert-true (> (cdr (assoc 'flush-cycles st)) 0) "Flush cycles accounted")
+        (display (list 'BENCH_PIM_COH_FLUSH 'res res 'stats st)) (newline)))))
+
+;; ── Test 2: Uncacheable PIM region -> zero flush overhead, PIM immediately sees latest writes ──
+(test:case "uncacheable-pim-region-zero-flush"
+  (lambda ()
+    (sim:reset! 1) (bus:reset-ids!)
+    (let* ((noc  (noc:make-mesh 2 2 1 1 2))
+           (csys (coh:make-system 'moesi 2 noc))
+           (banks (vector (pim:make-bank-unit 0 0 0 16 4) (pim:make-bank-unit 1 0 1 16 4)))
+           (mgr  (pim-coh:make-manager csys banks 64))
+           (uc-base 131072) ;; 0x20000
+           (ones (make-ones 16)))
+      (pim-coh:add-uncacheable-region! mgr uc-base 4096)
+      (let loop ((i 0))
+        (if (< i 16)
+            (begin (pim-coh:cpu-write! mgr 0 (+ uc-base (* i 64)) (if (< i 4) (+ 100 i) (+ 10 i)))
+                   (loop (+ i 1)))
+            #t))
+      ;; Backing memory is already up-to-date without flush!
+      (test:assert-eq 100 (pim-coh:backing-read mgr uc-base) "Uncacheable write bypassed cache")
+      (let ((res (pim-coh:exec-bank-vmac! mgr 1 uc-base ones))
+            (st  (pim-coh:stats mgr)))
+        (test:assert-eq 640 res "PIM read exact data from uncacheable region")
+        (test:assert-eq 0 (cdr (assoc 'flush-writebacks st)) "Zero flush writebacks on uncacheable region")
+        (test:assert-eq 0 (cdr (assoc 'flush-cycles st)) "Zero flush cycles on uncacheable region")
+        (test:assert-eq 16 (cdr (assoc 'uncacheable-writes st)) "16 uncacheable writes tracked")
+        (display (list 'BENCH_PIM_COH_UC 'res res 'stats st)) (newline)))))
+
+;; ── Test 3: Bank-targeted data placement & cross-bank migration overhead accounting ──
+(test:case "bank-targeted-placement-and-migration"
+  (lambda ()
+    (sim:reset! 1) (bus:reset-ids!)
+    (let* ((noc  (noc:make-mesh 2 2 1 1 2))
+           (csys (coh:make-system 'mesi 2 noc))
+           (banks (vector (pim:make-bank-unit 0 0 0 16 4) (pim:make-bank-unit 1 0 1 16 4)
+                          (pim:make-bank-unit 2 0 2 16 4) (pim:make-bank-unit 3 0 3 16 4)))
+           (mgr  (pim-coh:make-manager csys banks 64))
+           (base 8192)
+           (ones (make-ones 16)))
+      (let loop ((i 0))
+        (if (< i 16)
+            (begin (pim-coh:cpu-write! mgr 0 (+ base (* i 64)) (+ 1 i))
+                   (loop (+ i 1)))
+            #t))
+      ;; Initial placement to bank 2
+      (let ((p1 (pim-coh:place-range! mgr base 16 2 'single-bank)))
+        (test:assert-eq 1024 (cdr (assoc 'placed-bytes p1)) "1024 bytes placed on bank 2")
+        (test:assert-eq 0 (cdr (assoc 'migrated-bytes p1)) "No migration on initial placement")
+        (test:assert-eq 136 (pim-coh:exec-placed-vmac! mgr 2 ones) "Bank 2 VMAC on placed data = 136"))
+      ;; Migrate from bank 2 to bank 3
+      (let ((p2 (pim-coh:place-range! mgr base 16 3 'single-bank))
+            (st (pim-coh:stats mgr)))
+        (test:assert-eq 1024 (cdr (assoc 'migrated-bytes p2)) "1024 bytes migrated from bank 2 to bank 3")
+        (test:assert-true (> (cdr (assoc 'placement-cycles p2)) 64) "Migration cycles > initial placement")
+        (test:assert-eq 136 (pim-coh:exec-placed-vmac! mgr 3 ones) "Bank 3 VMAC on migrated data = 136")
+        (display (list 'BENCH_PIM_PLACEMENT 'p2 p2 'stats st)) (newline)))))
+
+(test:finish)

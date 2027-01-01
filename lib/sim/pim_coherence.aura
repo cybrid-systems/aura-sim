@@ -1,0 +1,247 @@
+;; lib/sim/pim_coherence.aura — PIM Cache Coherence & Bank-Targeted Data Placement
+;; Pure Aura, zero third-party dependencies.
+;; Integrates with lib/sim/coherence.aura (MESI/MOESI), lib/sim/pim.aura, and lib/sim/bus.aura.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/noc" all:)
+(require "lib/sim/coherence" all:)
+(require "lib/sim/pim" all:)
+
+(define (sim:pim-coherence-module-info)
+  (list 'module 'sim/pim-coherence 'version "0.1.0"
+        'features '(range-flush uncacheable-region bank-placement overhead-stats)))
+
+;; Stats indices (13 slots):
+;; 0: flush-ops         1: flush-lines      2: flush-writebacks  3: flush-invalidations
+;; 4: flush-bytes       5: flush-cycles     6: uc-writes         7: uc-bytes
+;; 8: placement-ops     9: placement-bytes 10: migration-bytes  11: placement-cycles
+;; 12: pim-ops
+
+;; Manager vector (11 slots):
+;; 0: 'pim-coh-mgr
+;; 1: coh-sys
+;; 2: bank-units (vector of bank PIM units)
+;; 3: line-bytes (e.g. 64)
+;; 4: uc-regions (list of (base . end))
+;; 5: addr->bank (hash: base-line -> bank-id)
+;; 6: bank-mem   (vector of hashes: bank-id -> (line-idx -> val))
+;; 7: stats      (13-slot vector)
+;; 8: wb-lat-per-line (cycles per dirty writeback line, default 12)
+;; 9: master-ports (vector of bus master ports bound to each bank's cmd slave port)
+;; 10: resp-boxes  (vector of 1-slot response boxes)
+(define (pim-coh:make-manager coh-sys bank-units line-bytes)
+  (let* ((nb (vector-length bank-units))
+         (bmem (make-vector nb #f))
+         (mports (make-vector nb #f))
+         (rboxes (make-vector nb #f)))
+    (let loop ((i 0))
+      (if (< i nb)
+          (let* ((rb (vector #f))
+                 (mp (bus:make-port (string-append "pim-coh.m" (number->string i))
+                                    'master 'cmd 64 64 1
+                                    (lambda (t x) (vector-set! rb 0 (txn:payload x))))))
+            (bus:connect mp (pim:cmd-port (vector-ref bank-units i)) 1 64)
+            (vector-set! bmem i (make-hash))
+            (vector-set! mports i mp)
+            (vector-set! rboxes i rb)
+            (loop (+ i 1)))
+          (vector 'pim-coh-mgr coh-sys bank-units line-bytes '()
+                  (make-hash) bmem (make-vector 13 0) 12 mports rboxes)))))
+
+(define (pim-coh:line-state cache line)
+  (let ((e (hash-ref cache line #f)))
+    (if e (vector-ref e 0) 'I)))
+
+(define (pim-coh:line-val cache line)
+  (let ((e (hash-ref cache line #f)))
+    (if e (vector-ref e 1) 0)))
+
+(define (pim-coh:inc! mgr idx delta)
+  (let ((st (vector-ref mgr 7)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+;; Register an uncacheable PIM address range [base, base + size)
+(define (pim-coh:add-uncacheable-region! mgr base size)
+  (vector-set! mgr 4 (cons (cons base (+ base size)) (vector-ref mgr 4)))
+  #t)
+
+(define (pim-coh:uncacheable? mgr addr)
+  (let loop ((rs (vector-ref mgr 4)))
+    (if (null? rs)
+        #f
+        (let ((r (car rs)))
+          (if (and (>= addr (car r)) (< addr (cdr r)))
+              #t
+              (loop (cdr rs)))))))
+
+(define (pim-coh:range-uncacheable? mgr base size)
+  (let ((end (+ base size)))
+    (let loop ((rs (vector-ref mgr 4)))
+      (if (null? rs)
+          #f
+          (let ((r (car rs)))
+            (if (and (>= base (car r)) (<= end (cdr r)))
+                #t
+                (loop (cdr rs))))))))
+
+;; CPU write with automatic cacheable vs uncacheable PIM region routing.
+(define (pim-coh:cpu-write! mgr core addr val)
+  (let* ((csys (vector-ref mgr 1))
+         (lb   (vector-ref mgr 3))
+         (line (quotient addr lb)))
+    (if (pim-coh:uncacheable? mgr addr)
+        ;; Bypass CPU cache: write directly to backing memory & oracle
+        (begin
+          (hash-set! (vector-ref csys 5) line val)
+          (hash-set! (vector-ref csys 6) line val)
+          (pim-coh:inc! mgr 6 1)
+          (pim-coh:inc! mgr 7 lb)
+          #t)
+        ;; Cacheable: goes through MESI/MOESI coherent cache (leaves line in M state)
+        (coh:write! csys core line val))))
+
+;; Read backing memory directly (what PIM sees before/after flush)
+(define (pim-coh:backing-read mgr addr)
+  (let* ((csys (vector-ref mgr 1))
+         (lb   (vector-ref mgr 3))
+         (line (quotient addr lb)))
+    (hash-ref (vector-ref csys 5) line 0)))
+
+;; Flush and invalidate all CPU cache lines covering [base, base + size)
+;; so backing memory holds CPU's latest writes before PIM operates.
+(define (pim-coh:flush-range! mgr base size)
+  (if (pim-coh:range-uncacheable? mgr base size)
+      0
+      (let* ((csys (vector-ref mgr 1))
+             (lb   (vector-ref mgr 3))
+             (nc   (vector-ref csys 3))
+             (caches (vector-ref csys 4))
+             (mem  (vector-ref csys 5))
+             (wb-lat (vector-ref mgr 8))
+             (start-line (quotient base lb))
+             (end-line   (quotient (+ base size (- lb 1)) lb)))
+        (pim-coh:inc! mgr 0 1)
+        (let line-loop ((ln start-line) (wbs 0) (invs 0) (cyc 0))
+          (if (>= ln end-line)
+              (begin
+                (pim-coh:inc! mgr 1 (- end-line start-line))
+                (pim-coh:inc! mgr 2 wbs)
+                (pim-coh:inc! mgr 3 invs)
+                (pim-coh:inc! mgr 4 (* wbs lb))
+                (pim-coh:inc! mgr 5 cyc)
+                wbs)
+              (let core-loop ((c 0) (ln-wb 0) (ln-inv 0) (ln-cyc 0))
+                (if (>= c nc)
+                    (begin
+                      (coh:assert-invariants! csys ln)
+                      (line-loop (+ ln 1) (+ wbs ln-wb) (+ invs ln-inv) (+ cyc ln-cyc)))
+                    (let* ((cache (vector-ref caches c))
+                           (st (pim-coh:line-state cache ln)))
+                      (cond
+                        ((or (eq? st 'M) (eq? st 'O))
+                         ;; Dirty writeback to backing memory + invalidate CPU copy
+                         (hash-set! mem ln (pim-coh:line-val cache ln))
+                         (hash-set! cache ln (vector 'I 0))
+                         (core-loop (+ c 1) (+ ln-wb 1) (+ ln-inv 1) (+ ln-cyc wb-lat)))
+                        ((or (eq? st 'E) (eq? st 'S))
+                         ;; Clean invalidate so CPU won't read stale data after PIM mutates memory
+                         (hash-set! cache ln (vector 'I 0))
+                         (core-loop (+ c 1) ln-wb (+ ln-inv 1) (+ ln-cyc 1)))
+                        (else
+                         (core-loop (+ c 1) ln-wb ln-inv ln-cyc)))))))))))
+
+;; Bank-targeted data placement (and cross-bank migration accounting).
+(define (pim-coh:place-range! mgr base count target-bank policy)
+  (let* ((lb (vector-ref mgr 3))
+         (csys (vector-ref mgr 1))
+         (mem  (vector-ref csys 5))
+         (a2b  (vector-ref mgr 5))
+         (bmem (vector-ref mgr 6))
+         (nb   (vector-length bmem))
+         (start-line (quotient base lb)))
+    ;; Flush first so placed data reflects CPU's latest writes
+    (pim-coh:flush-range! mgr base (* count lb))
+    (pim-coh:inc! mgr 8 1)
+    (let loop ((i 0) (placed-bytes 0) (mig-bytes 0) (cyc 0))
+      (if (>= i count)
+          (begin
+            (pim-coh:inc! mgr 9 placed-bytes)
+            (pim-coh:inc! mgr 10 mig-bytes)
+            (pim-coh:inc! mgr 11 cyc)
+            (list (cons 'placed-bytes placed-bytes)
+                  (cons 'migrated-bytes mig-bytes)
+                  (cons 'placement-cycles cyc)))
+          (let* ((ln (+ start-line i))
+                 (dst-bk (if (eq? policy 'interleaved) (modulo i nb) target-bank))
+                 (prev-bk (hash-ref a2b ln -1))
+                 (val (hash-ref mem ln 0))
+                 (is-mig (and (>= prev-bk 0) (not (= prev-bk dst-bk)))))
+            (hash-set! a2b ln dst-bk)
+            (hash-set! (vector-ref bmem dst-bk) i val)
+            (loop (+ i 1)
+                  (+ placed-bytes lb)
+                  (+ mig-bytes (if is-mig lb 0))
+                  (+ cyc (if is-mig 16 4))))))))
+
+;; Coherent PIM bank vector MAC: flushes [base, base + len*line-bytes),
+;; loads latest coherent values into target bank's GRF-A, loads weights into GRF-B,
+;; submits '(vmac len) via bus.aura master port to lib/sim/pim.aura, runs sim, and returns result.
+(define (pim-coh:exec-bank-vmac! mgr bank-id base weights)
+  (let* ((lb (vector-ref mgr 3))
+         (len (vector-length weights))
+         (csys (vector-ref mgr 1))
+         (mem  (vector-ref csys 5))
+         (bk   (vector-ref (vector-ref mgr 2) bank-id))
+         (mp   (vector-ref (vector-ref mgr 9) bank-id))
+         (rb   (vector-ref (vector-ref mgr 10) bank-id))
+         (start-line (quotient base lb)))
+    (pim-coh:flush-range! mgr base (* len lb))
+    (let loop ((i 0))
+      (if (< i len)
+          (begin
+            (pim:set-grf-a! bk i (hash-ref mem (+ start-line i) 0))
+            (pim:set-grf-b! bk i (vector-ref weights i))
+            (loop (+ i 1)))
+          #t))
+    (pim-coh:inc! mgr 12 1)
+    (vector-set! rb 0 #f)
+    (pim:submit-cmd! mp bk (list 'vmac len))
+    (sim:run (+ (sim:now) 100))
+    (vector-ref (vector-ref rb 0) 1)))
+
+;; Coherent PIM bank VMAC using already-placed bank-local data
+(define (pim-coh:exec-placed-vmac! mgr bank-id weights)
+  (let* ((len (vector-length weights))
+         (bk   (vector-ref (vector-ref mgr 2) bank-id))
+         (mp   (vector-ref (vector-ref mgr 9) bank-id))
+         (rb   (vector-ref (vector-ref mgr 10) bank-id))
+         (bm   (vector-ref (vector-ref mgr 6) bank-id)))
+    (let loop ((i 0))
+      (if (< i len)
+          (begin
+            (pim:set-grf-a! bk i (hash-ref bm i 0))
+            (pim:set-grf-b! bk i (vector-ref weights i))
+            (loop (+ i 1)))
+          #t))
+    (pim-coh:inc! mgr 12 1)
+    (vector-set! rb 0 #f)
+    (pim:submit-cmd! mp bk (list 'vmac len))
+    (sim:run (+ (sim:now) 100))
+    (vector-ref (vector-ref rb 0) 1)))
+
+(define (pim-coh:stats mgr)
+  (let ((st (vector-ref mgr 7)))
+    (list (cons 'flush-ops           (vector-ref st 0))
+          (cons 'flush-lines         (vector-ref st 1))
+          (cons 'flush-writebacks    (vector-ref st 2))
+          (cons 'flush-invalidations (vector-ref st 3))
+          (cons 'flush-bytes         (vector-ref st 4))
+          (cons 'flush-cycles        (vector-ref st 5))
+          (cons 'uncacheable-writes  (vector-ref st 6))
+          (cons 'uncacheable-bytes   (vector-ref st 7))
+          (cons 'placement-ops       (vector-ref st 8))
+          (cons 'placement-bytes     (vector-ref st 9))
+          (cons 'migration-bytes     (vector-ref st 10))
+          (cons 'placement-cycles    (vector-ref st 11))
+          (cons 'pim-ops             (vector-ref st 12)))))
