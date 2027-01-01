@@ -1,0 +1,118 @@
+;; lib/sim/ub_cc.aura — Hot-Swappable Congestion Control (C-AQM, DCQCN), Traffic & Fault Injection
+;; Pure Aura, zero third-party dependencies.
+
+(load "lib/sim/ub_topo.aura")
+(load "lib/sim/ub_transport.aura")
+
+;; CC State per flow: [tag, algo, rate-gbps, max-rate, min-rate, alpha-fp1000, ecn-marks, cnp-count, tx-pkts]
+(define (ubcc:make-flow algo max-rate)
+  (vector 'ub-cc-flow algo max-rate max-rate 10 0 0 0 0))
+
+(define (ubcc:flow-rate f) (vector-ref f 2))
+(define (ubcc:flow-ecn f)  (vector-ref f 6))
+(define (ubcc:flow-cnp f)  (vector-ref f 7))
+
+;; Hot-swap CC algorithm ('c-aqm | 'dcqcn)
+(define (ubcc:set-algo! f algo) (vector-set! f 1 algo) f)
+
+;; C-AQM step: queue-occ vs k-min/k-max -> ECN mark & proportional rate adjustment
+(define (ubcc:step-caqm! f q-occ k-min k-max)
+  (let* ((rate (vector-ref f 2))
+         (rmax (vector-ref f 3))
+         (rmin (vector-ref f 4)))
+    (vector-set! f 8 (+ (vector-ref f 8) 1))
+    (cond
+      ((>= q-occ k-max)
+       (vector-set! f 6 (+ (vector-ref f 6) 1))
+       (vector-set! f 2 (max rmin (quotient (* rate 75) 100)))
+       'ecn-heavy)
+      ((>= q-occ k-min)
+       (vector-set! f 6 (+ (vector-ref f 6) 1))
+       (vector-set! f 2 (max rmin (quotient (* rate 90) 100)))
+       'ecn-mild)
+      (else
+       (vector-set! f 2 (min rmax (+ rate 8)))
+       'ramp-up))))
+
+;; DCQCN step: ECN triggers CNP -> alpha = (1-g)*alpha + g, rate *= (1 - alpha/2); else additive increase
+(define (ubcc:step-dcqcn! f q-occ k-min)
+  (let* ((rate (vector-ref f 2))
+         (rmax (vector-ref f 3))
+         (rmin (vector-ref f 4))
+         (alpha (vector-ref f 5)))
+    (vector-set! f 8 (+ (vector-ref f 8) 1))
+    (if (>= q-occ k-min)
+      (let* ((new-a (+ (quotient (* alpha 937) 1000) 63)) ; g = 1/16 ≈ 63/1000
+             (new-r (max rmin (quotient (* rate (- 2000 new-a)) 2000))))
+        (vector-set! f 5 new-a)
+        (vector-set! f 6 (+ (vector-ref f 6) 1))
+        (vector-set! f 7 (+ (vector-ref f 7) 1))
+        (vector-set! f 2 new-r)
+        'cnp-cut)
+      (let* ((new-a (quotient (* alpha 937) 1000))
+             (new-r (min rmax (+ rate 5))))
+        (vector-set! f 5 new-a)
+        (vector-set! f 2 new-r)
+        'dcqcn-ai))))
+
+(define (ubcc:step! f q-occ k-min k-max)
+  (if (eq? (vector-ref f 1) 'dcqcn)
+    (ubcc:step-dcqcn! f q-occ k-min)
+    (ubcc:step-caqm! f q-occ k-min k-max)))
+
+;; Traffic generators: return list of (src dst bytes) flows
+(define (ubcc:gen-p2p src dst bytes)
+  (list (list src dst bytes)))
+
+(define (ubcc:gen-all-reduce n-nodes bytes)
+  ;; Ring All-Reduce: 2*(N-1) steps, each node sends bytes/N to (i+1) mod N
+  (let ((chunk (max 64 (quotient bytes n-nodes))))
+    (let step ((s 0) (acc (list)))
+      (if (= s (* 2 (- n-nodes 1))) (reverse acc)
+        (let node ((i 0) (a2 acc))
+          (if (= i n-nodes) (step (+ s 1) a2)
+            (node (+ i 1) (cons (list i (remainder (+ i 1) n-nodes) chunk) a2))))))))
+
+(define (ubcc:gen-all-to-all n-nodes bytes)
+  (let ((chunk (max 64 (quotient bytes n-nodes))))
+    (let i ((u 0) (acc (list)))
+      (if (= u n-nodes) (reverse acc)
+        (let j ((v 0) (a2 acc))
+          (if (= v n-nodes) (i (+ u 1) a2)
+            (if (= u v) (j (+ v 1) a2)
+              (j (+ v 1) (cons (list u v chunk) a2)))))))))
+
+;; Fault injection: remove a failed link (u, v) from topology and recompute routes
+(define (ubcc:inject-link-down topo u v)
+  (let* ((kept (let loop ((ls (ubtopo:links topo)) (acc (list)))
+                 (if (null? ls) (reverse acc)
+                   (let* ((e (car ls)) (a (car e)) (b (cadr e)))
+                     (if (or (and (= a u) (= b v)) (and (= a v) (= b u)))
+                       (loop (cdr ls) acc)
+                       (loop (cdr ls) (cons e acc)))))))
+         (new-routes (ubtopo:build-routes (ubtopo:nodes topo) kept)))
+    (ubtopo:make (ubtopo:kind topo) (ubtopo:nodes topo) kept new-routes)))
+
+;; Simulate congestion-controlled transfer over a bottleneck queue (returns summary alist)
+(define (ubcc:sim-transfer algo total-pkts bottleneck-bw k-min k-max)
+  (let ((flow (ubcc:make-flow algo 200))
+        (q 0) (sent 0) (ticks 0) (max-q 0) (sum-rate 0))
+    (let loop ()
+      (if (and (< sent total-pkts) (< ticks 5000))
+        (let* ((r (ubcc:flow-rate flow))
+               (enq (max 1 (quotient r 20)))
+               (deq (max 1 (quotient bottleneck-bw 20)))
+               (nq (max 0 (- (+ q enq) deq))))
+          (set! q nq)
+          (if (> q max-q) (set! max-q q) #t)
+          (set! sent (+ sent enq))
+          (set! sum-rate (+ sum-rate r))
+          (set! ticks (+ ticks 1))
+          (ubcc:step! flow q k-min k-max)
+          (loop))
+        (list (cons 'algo algo)
+              (cons 'ticks ticks)
+              (cons 'avg-rate (quotient sum-rate (max 1 ticks)))
+              (cons 'max-queue max-q)
+              (cons 'ecn-marks (ubcc:flow-ecn flow))
+              (cons 'cnp-count (ubcc:flow-cnp flow)))))))

@@ -1,0 +1,99 @@
+;; lib/sim/ub_urma.aura — URMA Jetty (SQ/RQ), CQ, Notifications & Backpressure
+;; Pure Aura, zero third-party dependencies.
+
+(load "lib/sim/ub_mem.aura")
+
+;; Jetty:
+;; [tag, id, cna, eid, sq-cap, rq-cap, cq-cap, sq-list, rq-list, cq-list,
+;;  mem-node, irq-count, backpressure-count, completed-count, notify-fn]
+(define (urma:make-jetty id cna eid sq-cap rq-cap cq-cap mem-node notify-fn)
+  (vector 'urma-jetty id cna eid sq-cap rq-cap cq-cap (list) (list) (list)
+          mem-node 0 0 0 notify-fn))
+
+(define (urma:jetty-cq-len j) (length (vector-ref j 9)))
+(define (urma:jetty-sq-len j) (length (vector-ref j 7)))
+(define (urma:jetty-irq-count j) (vector-ref j 11))
+(define (urma:jetty-backpressure j) (vector-ref j 12))
+
+;; Post receive buffer to RQ: (vector wr-id local-uba)
+(define (urma:post-recv! j wr-id local-uba)
+  (if (>= (length (vector-ref j 8)) (vector-ref j 5))
+    (begin (vector-set! j 12 (+ (vector-ref j 12) 1)) #f)
+    (begin
+      (vector-set! j 8 (append (vector-ref j 8) (list (vector wr-id local-uba))))
+      #t)))
+
+;; Post work request to SQ:
+;; op: 'urma-write | 'urma-read | 'urma-send | 'urma-atomic
+(define (urma:post-send! j wr-id op peer-jetty local-uba remote-uba token-id token-val val-or-arg1 arg2)
+  (if (or (>= (length (vector-ref j 7)) (vector-ref j 4))
+          (>= (length (vector-ref j 9)) (vector-ref j 6)))
+    (begin (vector-set! j 12 (+ (vector-ref j 12) 1)) #f)
+    (begin
+      (vector-set! j 7
+        (append (vector-ref j 7)
+                (list (vector wr-id op peer-jetty local-uba remote-uba token-id token-val val-or-arg1 arg2))))
+      #t)))
+
+(define (urma:push-cqe! j wr-id status val lat-ns)
+  (vector-set! j 9 (append (vector-ref j 9) (list (vector wr-id status val lat-ns))))
+  (vector-set! j 13 (+ (vector-ref j 13) 1))
+  (vector-set! j 11 (+ (vector-ref j 11) 1))
+  (let ((cb (vector-ref j 14)))
+    (if cb (cb (vector-ref j 1) wr-id status) #t))
+  #t)
+
+;; Poll one CQE from CQ (or #f if empty)
+(define (urma:poll-cq! j)
+  (let ((cq (vector-ref j 9)))
+    (if (null? cq) #f
+      (begin (vector-set! j 9 (cdr cq)) (car cq)))))
+
+;; Progress one SQ entry on jetty j (with real cross-node memory + UMMU check)
+(define (urma:step! j fabric-lat-ns)
+  (let ((sq (vector-ref j 7)))
+    (if (null? sq) #f
+      (let* ((wqe (car sq))
+             (wr-id     (vector-ref wqe 0))
+             (op        (vector-ref wqe 1))
+             (peer      (vector-ref wqe 2))
+             (l-uba     (vector-ref wqe 3))
+             (r-uba     (vector-ref wqe 4))
+             (tok-id    (vector-ref wqe 5))
+             (tok-val   (vector-ref wqe 6))
+             (arg1      (vector-ref wqe 7))
+             (arg2      (vector-ref wqe 8))
+             (l-node    (vector-ref j 10))
+             (r-node    (vector-ref peer 10))
+             (r-eid     (vector-ref peer 3)))
+        (vector-set! j 7 (cdr sq))
+        (cond
+          ((eq? op 'urma-write)
+           (let ((res (ubmem:exec! r-node r-eid tok-id tok-val r-uba 'mem-wr arg1 0)))
+             (if (eq? (vector-ref res 0) 'ok)
+               (urma:push-cqe! j wr-id 'ok (vector-ref res 1) (+ fabric-lat-ns (vector-ref res 2)))
+               (urma:push-cqe! j wr-id (vector-ref res 1) 0 fabric-lat-ns))))
+          ((eq? op 'urma-read)
+           (let ((res (ubmem:exec! r-node r-eid tok-id tok-val r-uba 'mem-rd 0 0)))
+             (if (eq? (vector-ref res 0) 'ok)
+               (begin
+                 (vector-set! (ubmem:node-mem l-node) (quotient l-uba 8) (vector-ref res 1))
+                 (urma:push-cqe! j wr-id 'ok (vector-ref res 1) (+ (* 2 fabric-lat-ns) (vector-ref res 2))))
+               (urma:push-cqe! j wr-id (vector-ref res 1) 0 fabric-lat-ns))))
+          ((eq? op 'urma-atomic)
+           (let ((res (ubmem:exec! r-node r-eid tok-id tok-val r-uba 'fetch-add arg1 arg2)))
+             (if (eq? (vector-ref res 0) 'ok)
+               (urma:push-cqe! j wr-id 'ok (vector-ref res 1) (+ (* 2 fabric-lat-ns) (vector-ref res 2)))
+               (urma:push-cqe! j wr-id (vector-ref res 1) 0 fabric-lat-ns))))
+          ((eq? op 'urma-send)
+           (let ((rq (vector-ref peer 8)))
+             (if (null? rq)
+               (urma:push-cqe! j wr-id 'rnr-no-recv 0 fabric-lat-ns)
+               (let* ((rwqe (car rq))
+                      (r-wr-id (vector-ref rwqe 0))
+                      (dst-uba (vector-ref rwqe 1)))
+                 (vector-set! peer 8 (cdr rq))
+                 (vector-set! (ubmem:node-mem r-node) (quotient dst-uba 8) arg1)
+                 (urma:push-cqe! peer r-wr-id 'recv-ok arg1 fabric-lat-ns)
+                 (urma:push-cqe! j wr-id 'send-ok arg1 fabric-lat-ns)))))
+          (else (urma:push-cqe! j wr-id 'bad-op 0 0)))))))

@@ -1,0 +1,133 @@
+;; lib/sim/ub_mem.aura — UB Decoder, UMMU (TECT/TCT/MATT/MAPT), Memory Semantics & DRAM Timing
+;; Pure Aura, zero third-party dependencies.
+
+(load "lib/sim/ub_packet.aura")
+
+;; 1. UB Decoder: maps local PA ranges -> (base-pa, limit-pa, dst-cna, uba-base, perm-mask)
+;; perm-mask bits: 1=read, 2=write, 4=atomic
+(define (ubmem:make-decoder) (vector 'ub-decoder (list)))
+
+(define (ubmem:decoder-add-window! dec base-pa size dst-cna uba-base perm-mask)
+  (vector-set! dec 1
+    (cons (vector base-pa (+ base-pa size) dst-cna uba-base perm-mask)
+          (vector-ref dec 1)))
+  dec)
+
+;; Translate PA -> (vector 'ok dst-cna uba) or (vector 'fault 'no-window pa)
+(define (ubmem:decoder-translate dec pa op-perm)
+  (let loop ((ws (vector-ref dec 1)))
+    (if (null? ws)
+      (vector 'fault 'no-window pa)
+      (let* ((w (car ws))
+             (lo (vector-ref w 0))
+             (hi (vector-ref w 1)))
+        (if (and (>= pa lo) (< pa hi))
+          (if (= (bitwise-and (vector-ref w 4) op-perm) op-perm)
+            (vector 'ok (vector-ref w 2) (+ (vector-ref w 3) (- pa lo)))
+            (vector 'fault 'decoder-perm pa))
+          (loop (cdr ws)))))))
+
+;; 2. UMMU: TECT (Target Entity Context) -> TCT (Token Context) -> MATT/MAPT (UBA -> PA)
+;; TECT entry: (vector eid tct-list)
+;; TCT entry:  (vector token-id token-val perm-mask mapt-list)
+;; MAPT entry: (vector uba-base size host-pa)
+(define (ubmem:make-ummu)
+  ;; [tag, tect-list, hits, misses, faults, fault-log]
+  (vector 'ub-ummu (list) 0 0 0 (list)))
+
+(define (ubmem:ummu-register! ummu eid token-id token-val perm-mask uba-base size host-pa)
+  (let* ((mapt (list (vector uba-base size host-pa)))
+         (tct  (list (vector token-id token-val perm-mask mapt)))
+         (tect (vector eid tct)))
+    (vector-set! ummu 1 (cons tect (vector-ref ummu 1)))
+    ummu))
+
+(define (ubmem:ummu-fault! ummu reason eid token-id uba)
+  (vector-set! ummu 4 (+ (vector-ref ummu 4) 1))
+  (vector-set! ummu 5 (cons (list reason eid token-id uba) (vector-ref ummu 5)))
+  (vector 'fault reason uba))
+
+(define (ubmem:ummu-translate! ummu eid token-id token-val uba op-perm)
+  (let loop-tect ((ts (vector-ref ummu 1)))
+    (if (null? ts)
+      (begin (vector-set! ummu 3 (+ (vector-ref ummu 3) 1))
+             (ubmem:ummu-fault! ummu 'tect-miss eid token-id uba))
+      (let ((tect (car ts)))
+        (if (equal? (vector-ref tect 0) eid)
+          (let loop-tct ((cs (vector-ref tect 1)))
+            (if (null? cs)
+              (ubmem:ummu-fault! ummu 'tct-miss eid token-id uba)
+              (let ((tct (car cs)))
+                (if (= (vector-ref tct 0) token-id)
+                  (if (not (= (vector-ref tct 1) token-val))
+                    (ubmem:ummu-fault! ummu 'token-mismatch eid token-id uba)
+                    (if (not (= (bitwise-and (vector-ref tct 2) op-perm) op-perm))
+                      (ubmem:ummu-fault! ummu 'perm-denied eid token-id uba)
+                      (let loop-mapt ((ms (vector-ref tct 3)))
+                        (if (null? ms)
+                          (ubmem:ummu-fault! ummu 'mapt-miss eid token-id uba)
+                          (let* ((m (car ms))
+                                 (lo (vector-ref m 0))
+                                 (hi (+ lo (vector-ref m 1))))
+                            (if (and (>= uba lo) (< uba hi))
+                              (begin
+                                (vector-set! ummu 2 (+ (vector-ref ummu 2) 1))
+                                (vector 'ok (+ (vector-ref m 2) (- uba lo))))
+                              (loop-mapt (cdr ms))))))))
+                  (loop-tct (cdr cs))))))
+          (loop-tect (cdr ts)))))))
+
+;; 3. Remote Memory Node with DRAM row-buffer timing + Read/Write/Atomic semantics
+;; [tag, cna, eid, mem-vec (word-addressed), ummu, last-row, row-hit-ns, row-miss-ns, ops, total-lat-ns]
+(define (ubmem:make-node cna eid num-words row-hit-ns row-miss-ns)
+  (vector 'ub-mem-node cna eid (make-vector num-words 0) (ubmem:make-ummu) -1 row-hit-ns row-miss-ns 0 0))
+
+(define (ubmem:node-ummu n) (vector-ref n 4))
+(define (ubmem:node-mem n)  (vector-ref n 3))
+
+(define (ubmem:dram-lat! n host-pa)
+  (let* ((row (quotient host-pa 4096))
+         (lat (if (= row (vector-ref n 5)) (vector-ref n 6) (vector-ref n 7))))
+    (vector-set! n 5 row)
+    (vector-set! n 8 (+ (vector-ref n 8) 1))
+    (vector-set! n 9 (+ (vector-ref n 9) lat))
+    lat))
+
+;; Execute UB memory transaction on target node:
+;; op: 'mem-rd | 'mem-wr | 'cas | 'fetch-add | 'swap
+(define (ubmem:exec! n eid token-id token-val uba op arg1 arg2)
+  (let* ((perm (cond ((eq? op 'mem-rd) 1) ((eq? op 'mem-wr) 2) (else 4)))
+         (tr (ubmem:ummu-translate! (vector-ref n 4) eid token-id token-val uba perm)))
+    (if (eq? (vector-ref tr 0) 'fault)
+      tr
+      (let* ((host-pa (vector-ref tr 1))
+             (idx (quotient host-pa 8))
+             (mem (vector-ref n 3))
+             (lat (ubmem:dram-lat! n host-pa)))
+        (cond
+          ((eq? op 'mem-rd)
+           (vector 'ok (vector-ref mem idx) lat))
+          ((eq? op 'mem-wr)
+           (vector-set! mem idx arg1)
+           (vector 'ok arg1 lat))
+          ((eq? op 'fetch-add)
+           (let ((old (vector-ref mem idx)))
+             (vector-set! mem idx (+ old arg1))
+             (vector 'ok old lat)))
+          ((eq? op 'swap)
+           (let ((old (vector-ref mem idx)))
+             (vector-set! mem idx arg1)
+             (vector 'ok old lat)))
+          ((eq? op 'cas)
+           (let ((old (vector-ref mem idx)))
+             (if (= old arg1)
+               (begin (vector-set! mem idx arg2) (vector 'ok old lat))
+               (vector 'ok old lat))))
+          (else (vector 'fault 'bad-op op)))))))
+
+(define (ubmem:node-stats n)
+  (let ((u (vector-ref n 4)))
+    (list (cons 'ops (vector-ref n 8))
+          (cons 'total-lat-ns (vector-ref n 9))
+          (cons 'ummu-hits (vector-ref u 2))
+          (cons 'ummu-faults (vector-ref u 4)))))
