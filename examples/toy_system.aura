@@ -1,0 +1,60 @@
+;; examples/toy_system.aura — 用配置 DSL 搭一个最小玩具系统（TrafficGen -> ToyMem）并运行
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+(require "lib/sim/dsl" all:)
+
+(defcomponent 'toy-gen
+  (dsl:param-spec "num-reqs" 4 1 1000)
+  (dsl:param-spec "stride" 64 4 4096)
+  (dsl:port-spec "req" 'master 'req 48 64 1)
+  (dsl:hooks-spec
+    ;; init
+    (lambda (c)
+      (hash-set! (comp:state c) "resp-count" 0)
+      (port:set-handler! (comp:port c "req")
+        (lambda (tick txn)
+          (let ((cnt (+ (hash-ref (comp:state c) "resp-count" 0) 1)))
+            (hash-set! (comp:state c) "resp-count" cnt)))))
+    ;; startup
+    (lambda (c)
+      (let ((n (comp:param c "num-reqs" 4))
+            (stride (comp:param c "stride" 64))
+            (p (comp:port c "req"))
+            (i 0))
+        (while (< i n)
+          (bus:send! p (bus:make-txn 'read (* i stride) 64 (port:name p) "mem0.req" 0 #f i))
+          (set! i (+ i 1)))))
+    #f #f #f #f))
+
+(defcomponent 'toy-mem
+  (dsl:param-spec "service-ticks" 5 1 1000)
+  (dsl:port-spec "req" 'slave 'req 48 64 1)
+  (dsl:hooks-spec
+    (lambda (c)
+      (hash-set! (comp:state c) "served" 0)
+      (let ((lat (comp:param c "service-ticks" 5))
+            (p (comp:port c "req")))
+        (port:set-handler! p
+          (lambda (tick txn)
+            (hash-set! (comp:state c) "served" (+ (hash-ref (comp:state c) "served" 0) 1))
+            (sim:schedule lat
+              (lambda (t2 req) (bus:respond! p req (+ (txn:addr req) 1) 'ok))
+              txn)))))
+    #f #f #f #f #f))
+
+(let* ((res (experiment "toy-demo" 42 500
+              (lambda ()
+                (defsystem "toy-soc"
+                  (dsl:clock-domain-spec "sys" 1)
+                  (instance 'toy-gen "gen0" '("num-reqs" 6) (dsl:clock-ref "sys"))
+                  (instance 'toy-mem "mem0" '("service-ticks" 4)
+                            (dsl:addr-range 0 65536) (dsl:clock-ref "sys"))
+                  (connect "gen0.req" "mem0.req" 3 64)))))
+       (sys (list-ref res 5))
+       (gen (comp:find (dsl:sys-root sys) "toy-soc.gen0"))
+       (mem (comp:find (dsl:sys-root sys) "toy-soc.mem0")))
+  (display "toy-system done: end-tick=") (display (list-ref res 3))
+  (display " served=") (display (hash-ref (comp:state mem) "served" 0))
+  (display " resp-count=") (display (hash-ref (comp:state gen) "resp-count" 0))
+  (newline))

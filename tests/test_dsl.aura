@@ -1,0 +1,131 @@
+;; tests/test_dsl.aura — 配置 DSL 测试（系统搭建、参数化生成、加载期错误检查）
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+(require "lib/sim/dsl" all:)
+
+(test:begin "dsl")
+
+(define (register-toy-types!)
+  (dsl:reset!)
+  (defcomponent 'gen
+    (dsl:param-spec "count" 4 1 100)
+    (dsl:port-spec "out" 'master 'req 48 64 1)
+    (dsl:hooks-spec
+      (lambda (c)
+        (hash-set! (comp:state c) "done" 0)
+        (port:set-handler! (comp:port c "out")
+          (lambda (tick txn)
+            (hash-set! (comp:state c) "done" (+ (hash-ref (comp:state c) "done" 0) 1)))))
+      (lambda (c)
+        (let ((n (comp:param c "count" 4))
+              (p (comp:port c "out"))
+              (i 0))
+          (while (< i n)
+            (bus:send! p (bus:make-txn 'read (* i 64) 64 (port:name p) "mem.in" 0 #f i))
+            (set! i (+ i 1)))))
+      #f #f #f #f))
+  (defcomponent 'mem
+    (dsl:param-spec "latency" 2 0 100)
+    (dsl:port-spec "in" 'slave 'req 48 64 1)
+    (dsl:hooks-spec
+      (lambda (c)
+        (let ((p (comp:port c "in"))
+              (lat (comp:param c "latency" 2)))
+          (port:set-handler! p
+            (lambda (tick txn)
+              (sim:schedule lat
+                (lambda (t2 req) (bus:respond! p req 42 'ok))
+                txn)))))
+      #f #f #f #f #f)))
+
+(test:case "build-and-run-toy-system"
+  (lambda ()
+    (register-toy-types!)
+    (let* ((res (experiment "exp1" 1 200
+                  (lambda ()
+                    (defsystem "soc"
+                      (dsl:clock-domain-spec "cpu" 1)
+                      (instance 'gen "g0" '("count" 5) (dsl:clock-ref "cpu"))
+                      (instance 'mem "m0" (dsl:addr-range 0 4096) (dsl:clock-ref "cpu"))
+                      (connect "g0.out" "m0.in" 3 64)))))
+           (sys (list-ref res 5))
+           (g0 (comp:find (dsl:sys-root sys) "soc.g0"))
+           (m0 (comp:find (dsl:sys-root sys) "soc.m0")))
+      (test:assert-eq 5 (hash-ref (comp:state g0) "done" 0) "all 5 responses received")
+      (test:assert-eq 2 (comp:param m0 "latency" -1) "default param applied")
+      (test:assert-eq 'finished (comp:lifecycle-state g0) "lifecycle finished"))))
+
+(test:case "parametric-system-generation"
+  (lambda ()
+    (register-toy-types!)
+    ;; Aura function generates N (gen, mem) pairs parametrically
+    (define (make-n-pairs n)
+      (let ((clauses '())
+            (i 0))
+        (while (< i n)
+          (let ((gn (string-append "g" (number->string i)))
+                (mn (string-append "m" (number->string i))))
+            (set! clauses
+              (append clauses
+                (list
+                  (instance 'gen gn '("count" 3))
+                  (instance 'mem mn (dsl:addr-range (* i 4096) 4096))
+                  (connect (string-append gn ".out") (string-append mn ".in") 2 64)))))
+          (set! i (+ i 1)))
+        clauses))
+    (let* ((res (experiment "param-exp" 1 200
+                  (lambda () (defsystem "multi" (make-n-pairs 3)))))
+           (sys (list-ref res 5))
+           (root (dsl:sys-root sys)))
+      (test:assert-eq 3 (length (dsl:sys-links sys)) "3 links generated")
+      (test:assert-eq 3 (hash-ref (comp:state (comp:find root "multi.g0")) "done" 0) "g0 done")
+      (test:assert-eq 3 (hash-ref (comp:state (comp:find root "multi.g1")) "done" 0) "g1 done")
+      (test:assert-eq 3 (hash-ref (comp:state (comp:find root "multi.g2")) "done" 0) "g2 done"))))
+
+(test:case "load-time-validation-errors"
+  (lambda ()
+    (register-toy-types!)
+    ;; Parameter out of range
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-param"
+          (instance 'gen "g0" '("count" 999))))
+      "param > max rejected")
+    ;; Unknown parameter
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-unknown-param"
+          (instance 'gen "g0" '("no-such-param" 1))))
+      "unknown param rejected")
+    ;; Address map overlap
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-addr"
+          (instance 'mem "m0" (dsl:addr-range 0 4096))
+          (instance 'mem "m1" (dsl:addr-range 2048 4096))))
+      "overlapping addr-range rejected")
+    ;; Clock domain inconsistency
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-clock-period"
+          (dsl:clock-domain-spec "cpu" 2)
+          (dsl:clock-domain-spec "cpu" 4)))
+      "inconsistent clock period rejected")
+    ;; Undefined clock domain reference
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-clock-ref"
+          (instance 'gen "g0" (dsl:clock-ref "missing"))))
+      "undefined clock domain ref rejected")
+    ;; Port role mismatch at connect time
+    (test:assert-error
+      (lambda ()
+        (defsystem "bad-connect"
+          (instance 'gen "g0")
+          (instance 'gen "g1")
+          (connect "g0.out" "g1.out" 1 64)))
+      "master-master connect rejected")))
+
+(test:finish)

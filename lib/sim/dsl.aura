@@ -1,0 +1,362 @@
+;; lib/sim/dsl.aura — aura-sim 配置 DSL（纯 Aura S 表达式 + 零开销构建）
+;;
+;; 形式：
+;;   (defcomponent type-sym spec-list ...)
+;;   (defsystem sys-name clauses ...)
+;;   (instance type-sym name param-alist ...)
+;;   (connect "compA.portA" "compB.portB" latency bandwidth [backpressure...])
+;;   (experiment name opts ...)
+;;
+;; 加载期完整检查：
+;;   - 参数默认值填充与范围检查 [min, max]
+;;   - 端口类型、角色、位宽与协议版本检查（委托 bus:connect）
+;;   - 地址映射重叠检查（两两区间校验）
+;;   - 时钟域一致性检查（同名时钟域周期一致且 > 0）
+;;   - 配置错误报告精确位置（系统/组件/实例/参数）与原因
+;;
+;; 因为全部形式均为一等 Aura 表达式，系统配置可直接用 Aura 函数、循环与条件参数化生成。
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+
+(export sim:dsl-module-info
+        dsl:reset!
+        defcomponent dsl:param-spec dsl:port-spec dsl:hooks-spec
+        dsl:addr-range dsl:clock-domain-spec dsl:clock-ref
+        instance connect defsystem experiment
+        dsl:sys-root dsl:sys-name dsl:sys-links dsl:sys-clocks dsl:sys-addr-map
+        dsl:run-system!)
+
+(define (sim:dsl-module-info)
+  (list "dsl" "configuration DSL with load-time validation and parametric generation"))
+
+;; ── Component type registry ──
+;; type-sym -> #(dsl-ctype type-sym param-specs port-specs hooks-vec capabilities)
+(define *dsl-registry* (hash))
+
+(define (dsl:reset!)
+  (set! *dsl-registry* (hash))
+  #t)
+
+;; Spec constructors (used inside defcomponent)
+(define (dsl:param-spec name default min-val max-val)
+  (list 'param name default min-val max-val))
+
+(define (dsl:port-spec name role kind addr-width data-width proto-ver)
+  (list 'port name role kind addr-width data-width proto-ver))
+
+(define (dsl:hooks-spec init-fn startup-fn pause-fn resume-fn drain-fn finish-fn)
+  (list 'hooks init-fn startup-fn pause-fn resume-fn drain-fn finish-fn))
+
+(define (dsl:addr-range base size)
+  (list 'addr-range base size))
+
+(define (dsl:clock-domain-spec name period-ticks)
+  (list 'clock-domain name period-ticks))
+
+(define (dsl:clock-ref name)
+  (list 'clock name))
+
+;; Register a component blueprint
+(define (defcomponent type-sym . specs)
+  (let ((param-specs '())
+        (port-specs '())
+        (hooks (make-vector 6 #f))
+        (caps '())
+        (xs specs))
+    (while (pair? xs)
+      (let ((s (car xs)))
+        (if (not (pair? s))
+            (error (string-append "config error [defcomponent " (symbol->string type-sym)
+                                  "]: invalid spec clause"))
+            (let ((tag (car s)))
+              (cond
+                ((eq? tag 'param)
+                 (set! param-specs (append param-specs (list s))))
+                ((eq? tag 'port)
+                 (set! port-specs (append port-specs (list s))))
+                ((eq? tag 'hooks)
+                 (let ((h (cdr s)))
+                   (vector-set! hooks 0 (list-ref h 0))
+                   (vector-set! hooks 1 (list-ref h 1))
+                   (vector-set! hooks 2 (list-ref h 2))
+                   (vector-set! hooks 3 (list-ref h 3))
+                   (vector-set! hooks 4 (list-ref h 4))
+                   (vector-set! hooks 5 (list-ref h 5))))
+                ((eq? tag 'caps)
+                 (set! caps (cdr s)))
+                (else
+                 (error (string-append "config error [defcomponent " (symbol->string type-sym)
+                                       "]: unknown spec tag '" (symbol->string tag) "'")))))))
+      (set! xs (cdr xs)))
+    (let ((ct (make-vector 6 #f)))
+      (vector-set! ct 0 'dsl-ctype)
+      (vector-set! ct 1 type-sym)
+      (vector-set! ct 2 param-specs)
+      (vector-set! ct 3 port-specs)
+      (vector-set! ct 4 hooks)
+      (vector-set! ct 5 caps)
+      (hash-set! *dsl-registry* type-sym ct)
+      ct)))
+
+;; ── System clauses: instance & connect ──
+;; (instance type-sym name (list (cons "param" val) ...) [optional clauses: addr-range, clock-ref])
+(define (instance type-sym name . opts)
+  (list 'instance type-sym name opts))
+
+;; (connect "compA.portA" "compB.portB" latency bandwidth [bp-opts])
+(define (connect ep-a ep-b latency bandwidth . bp-opts)
+  (list 'connect ep-a ep-b latency bandwidth bp-opts))
+
+;; Split "comp.port" -> (list "comp" "port")
+(define (dsl-split-endpoint sys-name ep)
+  (let ((n (string-length ep))
+        (dot -1)
+        (i 0))
+    (while (and (< i n) (< dot 0))
+      (if (= (char->integer (string-ref ep i)) 46) ;; '.'
+          (set! dot i)
+          '())
+      (set! i (+ i 1)))
+    (if (or (<= dot 0) (>= (+ dot 1) n))
+        (error (string-append "config error [system=" sys-name ", endpoint=" ep
+                              "]: expected 'component.port' syntax"))
+        (list (substring ep 0 dot) (substring ep (+ dot 1) n)))))
+
+;; Check two address ranges [b1, b1+s1) and [b2, b2+s2) for overlap
+(define (dsl-check-addr-overlap! sys-name existing comp-name base size)
+  (if (<= size 0)
+      (error (string-append "config error [system=" sys-name ", instance=" comp-name
+                            "]: addr-range size must be > 0"))
+      '())
+  (let ((end (+ base size))
+        (xs existing))
+    (while (pair? xs)
+      (let* ((e (car xs))
+             (ec (list-ref e 0))
+             (eb (list-ref e 1))
+             (es (list-ref e 2))
+             (ee (+ eb es)))
+        (if (and (< base ee) (< eb end))
+            (error (string-append "config error [system=" sys-name ", instance=" comp-name
+                                  "]: address map overlap [" (number->string base) ", "
+                                  (number->string end) ") conflicts with " ec " ["
+                                  (number->string eb) ", " (number->string ee) ")"))
+            '()))
+      (set! xs (cdr xs)))))
+
+;; Build and validate a complete system
+;; Returns #(dsl-system name root-comp links clocks-hash addr-map)
+(define (defsystem sys-name . clauses)
+  (let ((root (comp:make sys-name 'system (hash) '()))
+        (inst-table (hash))
+        (clocks (hash))
+        (addr-map '())
+        (links '())
+        (pending-connects '())
+        (pending-clock-refs '()))
+    ;; Flatten nested lists of clauses so parametric generators can return lists of clauses!
+    (define (process-clause c)
+      (if (null? c)
+          '()
+          (if (and (pair? c) (not (symbol? (car c))))
+              ;; List of clauses from a parametric generator function
+              (let ((xs c))
+                (while (pair? xs)
+                  (process-clause (car xs))
+                  (set! xs (cdr xs))))
+              (let ((tag (car c)))
+                (cond
+                  ((eq? tag 'clock-domain)
+                   (let ((cname (list-ref c 1))
+                         (period (list-ref c 2)))
+                     (if (<= period 0)
+                         (error (string-append "config error [system=" sys-name ", clock=" cname
+                                               "]: period must be > 0"))
+                         '())
+                     (let ((prev (hash-ref clocks cname #f)))
+                       (if prev
+                           (if (not (= (sim:clock-period prev) period))
+                               (error (string-append "config error [system=" sys-name ", clock=" cname
+                                                     "]: inconsistent period " (number->string period)
+                                                     " vs existing " (number->string (sim:clock-period prev))))
+                               '())
+                           (hash-set! clocks cname (sim:make-clock-domain cname period))))))
+                  ((eq? tag 'instance)
+                   (let* ((type-sym (list-ref c 1))
+                          (inst-name (list-ref c 2))
+                          (opts (list-ref c 3))
+                          (ct (hash-ref *dsl-registry* type-sym #f)))
+                     (if (not ct)
+                         (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                               "]: unknown component type '" (symbol->string type-sym) "'"))
+                         '())
+                     (if (hash-ref inst-table inst-name #f)
+                         (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                               "]: duplicate instance name"))
+                         '())
+                     ;; Parse overrides, addr-ranges, clock-refs
+                     (let ((overrides (hash))
+                           (xs opts))
+                       (while (pair? xs)
+                         (let ((o (car xs)))
+                           (cond
+                             ((and (pair? o) (eq? (car o) 'addr-range))
+                              (let ((base (list-ref o 1))
+                                    (sz (list-ref o 2)))
+                                (dsl-check-addr-overlap! sys-name addr-map inst-name base sz)
+                                (set! addr-map (append addr-map (list (list inst-name base sz))))))
+                             ((and (pair? o) (eq? (car o) 'clock))
+                              (set! pending-clock-refs (append pending-clock-refs (list (list inst-name (list-ref o 1))))))
+                             ((and (pair? o) (string? (car o)))
+                              (hash-set! overrides (car o) (cadr o)))
+                             (else
+                              (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                                    "]: invalid instance option")))))
+                         (set! xs (cdr xs)))
+                       ;; Apply defaults & validate parameter ranges
+                       (let ((params (hash))
+                             (known (hash))
+                             (ps (vector-ref ct 2)))
+                         (while (pair? ps)
+                           (let* ((spec (car ps))
+                                  (pname (list-ref spec 1))
+                                  (pdef (list-ref spec 2))
+                                  (pmin (list-ref spec 3))
+                                  (pmax (list-ref spec 4))
+                                  (val (if (hash-has-key? overrides pname)
+                                           (hash-ref overrides pname)
+                                           pdef)))
+                             (hash-set! known pname #t)
+                             (if (and pmin (or (not (number? val)) (< val pmin)))
+                                 (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                                       ", param=" pname "]: value "
+                                                       (if (number? val) (number->string val) "non-number")
+                                                       " < min " (number->string pmin)))
+                                 '())
+                             (if (and pmax (or (not (number? val)) (> val pmax)))
+                                 (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                                       ", param=" pname "]: value "
+                                                       (if (number? val) (number->string val) "non-number")
+                                                       " > max " (number->string pmax)))
+                                 '())
+                             (hash-set! params pname val))
+                           (set! ps (cdr ps)))
+                         ;; Reject unknown parameters
+                         (let ((okeys (hash-keys overrides)))
+                           (while (pair? okeys)
+                             (if (not (hash-ref known (car okeys) #f))
+                                 (error (string-append "config error [system=" sys-name ", instance=" inst-name
+                                                       ", param=" (car okeys) "]: unknown parameter for type '"
+                                                       (symbol->string type-sym) "'"))
+                                 '())
+                             (set! okeys (cdr okeys))))
+                         ;; Build component instance
+                         (let ((comp (comp:make inst-name type-sym params (vector-ref ct 5))))
+                           (let ((h (vector-ref ct 4)))
+                             (comp:set-hooks! comp
+                               (vector-ref h 0) (vector-ref h 1) (vector-ref h 2)
+                               (vector-ref h 3) (vector-ref h 4) (vector-ref h 5)))
+                           ;; Materialize typed ports
+                           (let ((ports (vector-ref ct 3)))
+                             (while (pair? ports)
+                               (let* ((pspec (car ports))
+                                      (pt-name (list-ref pspec 1))
+                                      (pt-role (list-ref pspec 2))
+                                      (pt-kind (list-ref pspec 3))
+                                      (pt-aw (list-ref pspec 4))
+                                      (pt-dw (list-ref pspec 5))
+                                      (pt-pv (list-ref pspec 6))
+                                      (full-name (string-append inst-name "." pt-name)))
+                                 (comp:add-port! comp pt-name
+                                   (bus:make-port full-name pt-role pt-kind pt-aw pt-dw pt-pv #f)))
+                               (set! ports (cdr ports))))
+                           (comp:add-child! root comp)
+                           (hash-set! inst-table inst-name comp))))))
+                  ((eq? tag 'connect)
+                   (set! pending-connects (append pending-connects (list c))))
+                  (else
+                   (error (string-append "config error [system=" sys-name
+                                         "]: unknown clause '" (symbol->string tag) "'"))))))))
+
+    (let ((cs clauses))
+      (while (pair? cs)
+        (process-clause (car cs))
+        (set! cs (cdr cs))))
+
+    ;; Validate all clock domain references
+    (let ((refs pending-clock-refs))
+      (while (pair? refs)
+        (let* ((r (car refs))
+               (iname (list-ref r 0))
+               (cname (list-ref r 1)))
+          (if (not (hash-ref clocks cname #f))
+              (error (string-append "config error [system=" sys-name ", instance=" iname
+                                    "]: undefined clock domain '" cname "'"))
+              '()))
+        (set! refs (cdr refs))))
+
+    ;; Wire all connections (performs full port role/kind/width/protocol checks)
+    (let ((conns pending-connects))
+      (while (pair? conns)
+        (let* ((cn (car conns))
+               (ep-a (dsl-split-endpoint sys-name (list-ref cn 1)))
+               (ep-b (dsl-split-endpoint sys-name (list-ref cn 2)))
+               (lat (list-ref cn 3))
+               (bw (list-ref cn 4))
+               (bp-opts (list-ref cn 5))
+               (ca (hash-ref inst-table (list-ref ep-a 0) #f))
+               (cb (hash-ref inst-table (list-ref ep-b 0) #f)))
+          (if (not ca)
+              (error (string-append "config error [system=" sys-name ", connect=" (list-ref cn 1)
+                                    "]: unknown instance '" (list-ref ep-a 0) "'"))
+              '())
+          (if (not cb)
+              (error (string-append "config error [system=" sys-name ", connect=" (list-ref cn 2)
+                                    "]: unknown instance '" (list-ref ep-b 0) "'"))
+              '())
+          (let* ((pa (comp:port ca (list-ref ep-a 1)))
+                 (pb (comp:port cb (list-ref ep-b 1)))
+                 (lnk (bus:connect pa pb lat bw)))
+            (if (and (pair? bp-opts) (= (length bp-opts) 3))
+                (bus:enable-backpressure! lnk
+                  (list-ref bp-opts 0) (list-ref bp-opts 1) (list-ref bp-opts 2))
+                '())
+            (set! links (append links (list lnk)))))
+        (set! conns (cdr conns))))
+
+    (comp:mark-connected! root)
+    (let ((sys (make-vector 6 #f)))
+      (vector-set! sys 0 'dsl-system)
+      (vector-set! sys 1 sys-name)
+      (vector-set! sys 2 root)
+      (vector-set! sys 3 links)
+      (vector-set! sys 4 clocks)
+      (vector-set! sys 5 addr-map)
+      sys)))
+
+(define (dsl:sys-name s) (vector-ref s 1))
+(define (dsl:sys-root s) (vector-ref s 2))
+(define (dsl:sys-links s) (vector-ref s 3))
+(define (dsl:sys-clocks s) (vector-ref s 4))
+(define (dsl:sys-addr-map s) (vector-ref s 5))
+
+;; Run a system through its full lifecycle: init -> startup -> sim:run -> drain -> finish
+(define (dsl:run-system! sys until-tick)
+  (let ((root (dsl:sys-root sys)))
+    (comp:init! root)
+    (comp:startup! root)
+    (sim:run until-tick)
+    (comp:drain! root)
+    (comp:finish! root)
+    (sim:now)))
+
+;; Experiment definition & runner
+;; (experiment name seed until-tick sys-thunk)
+(define (experiment name seed until-tick sys-thunk)
+  (sim:reset! seed)
+  (bus:reset-ids!)
+  (let ((sys (sys-thunk)))
+    (let ((end-tick (dsl:run-system! sys until-tick)))
+      (list 'experiment-result name seed end-tick (sim:event-count) sys))))
