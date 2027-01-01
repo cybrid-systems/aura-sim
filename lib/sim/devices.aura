@@ -1,0 +1,793 @@
+;; lib/sim/devices.aura — ARM64 Base Devices: PL011 UART, GICv3, Generic Timer, PSCI, MMIO Map & FDT/DTB
+;;
+;; Pure Aura, modular on lib/sim/bus.aura and lib/sim/kernel.aura, zero third-party deps.
+;; Uses QEMU ARM64 virt physical address conventions:
+;;   GICD:        0x08000000 (64 KB)
+;;   GICR:        0x080A0000 (128 KB per core)
+;;   PL011 UART0: 0x09000000 (4 KB, SPI 33)
+;;   VirtIO-MMIO: 0x0A000000 (512 B per slot, SPI 48+)
+;;   RAM:         0x40000000
+
+(require "std/bytes" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+
+(export sim:devices-module-info
+        ;; Standard QEMU virt base addresses & IRQ numbers
+        VIRT_GICD_BASE VIRT_GICR_BASE VIRT_PL011_BASE VIRT_VIRTIO_BASE VIRT_RAM_BASE
+        IRQ_TIMER_VIRT IRQ_TIMER_PHYS IRQ_PL011 IRQ_VIRTIO_BASE
+        ;; GICv3 ICC_* and Generic Timer system register keys
+        SYSREG_ICC_PMR_EL1 SYSREG_ICC_IAR1_EL1 SYSREG_ICC_EOIR1_EL1
+        SYSREG_ICC_CTLR_EL1 SYSREG_ICC_SRE_EL1 SYSREG_ICC_IGRPEN1_EL1
+        SYSREG_ICC_BPR1_EL1 SYSREG_ICC_SGI1R_EL1
+        SYSREG_CNTFRQ_EL0 SYSREG_CNTPCT_EL0 SYSREG_CNTVCT_EL0
+        SYSREG_CNTP_TVAL_EL0 SYSREG_CNTP_CTL_EL0 SYSREG_CNTP_CVAL_EL0
+        SYSREG_CNTV_TVAL_EL0 SYSREG_CNTV_CTL_EL0 SYSREG_CNTV_CVAL_EL0
+        ;; PSCI function IDs
+        PSCI_VERSION PSCI_CPU_SUSPEND PSCI_CPU_OFF PSCI_CPU_ON
+        PSCI_AFFINITY_INFO PSCI_SYSTEM_OFF PSCI_SYSTEM_RESET
+        ;; Physical address map & MMIO router over aura bus
+        mmio:make-map mmio:register! mmio:find mmio:read! mmio:write! mmio:stats
+        ;; PL011 UART
+        pl011:make pl011:tx-output pl011:clear-tx! pl011:push-rx! pl011:stats
+        ;; GICv3
+        gic:make gic:raise-irq! gic:lower-irq! gic:pending-irq?
+        gic:ack-irq! gic:eoi-irq! gic:sysreg-read gic:sysreg-write! gic:stats
+        ;; ARM Generic Timer
+        timer:make timer:tick! timer:now timer:sysreg-read timer:sysreg-write! timer:stats
+        ;; PSCI
+        psci:make-handler psci:stats
+        ;; Combined sysreg wiring helper (GICv3 + Timer -> a64_sys)
+        dev:wire-sysregs!
+        ;; FDT / DTB v17 generator & header parser
+        fdt:build-virt-dtb fdt:load-into-mem! fdt:parse-header)
+
+(define (sim:devices-module-info)
+  (list "devices" "ARM64 PL011 UART, GICv3, Generic Timer, PSCI, MMIO address map, and FDT/DTB builder"))
+
+;; Standard QEMU ARM64 virt physical addresses (decimal)
+(define VIRT_GICD_BASE   134217728)  ;; 0x08000000
+(define VIRT_GICR_BASE   134873088)  ;; 0x080A0000
+(define VIRT_PL011_BASE  150994944)  ;; 0x09000000
+(define VIRT_VIRTIO_BASE 167772160)  ;; 0x0A000000
+(define VIRT_RAM_BASE    1073741824) ;; 0x40000000
+
+;; Standard ARM64 virt IRQ IDs (PPI 16..31, SPI 32+)
+(define IRQ_TIMER_VIRT   27)
+(define IRQ_TIMER_PHYS   30)
+(define IRQ_PL011        33)
+(define IRQ_VIRTIO_BASE  48)
+
+;; GICv3 ICC_* system register keys
+(define SYSREG_ICC_PMR_EL1     (sys:reg-key 3 0 4 6 0))
+(define SYSREG_ICC_SGI1R_EL1   (sys:reg-key 3 0 12 11 5))
+(define SYSREG_ICC_IAR1_EL1    (sys:reg-key 3 0 12 12 0))
+(define SYSREG_ICC_EOIR1_EL1   (sys:reg-key 3 0 12 12 1))
+(define SYSREG_ICC_BPR1_EL1    (sys:reg-key 3 0 12 12 3))
+(define SYSREG_ICC_CTLR_EL1    (sys:reg-key 3 0 12 12 4))
+(define SYSREG_ICC_SRE_EL1     (sys:reg-key 3 0 12 12 5))
+(define SYSREG_ICC_IGRPEN1_EL1 (sys:reg-key 3 0 12 12 7))
+
+;; ARM Generic Timer system register keys
+(define SYSREG_CNTFRQ_EL0    (sys:reg-key 3 3 14 0 0))
+(define SYSREG_CNTPCT_EL0    (sys:reg-key 3 3 14 0 1))
+(define SYSREG_CNTVCT_EL0    (sys:reg-key 3 3 14 0 2))
+(define SYSREG_CNTP_TVAL_EL0 (sys:reg-key 3 3 14 2 0))
+(define SYSREG_CNTP_CTL_EL0  (sys:reg-key 3 3 14 2 1))
+(define SYSREG_CNTP_CVAL_EL0 (sys:reg-key 3 3 14 2 2))
+(define SYSREG_CNTV_TVAL_EL0 (sys:reg-key 3 3 14 3 0))
+(define SYSREG_CNTV_CTL_EL0  (sys:reg-key 3 3 14 3 1))
+(define SYSREG_CNTV_CVAL_EL0 (sys:reg-key 3 3 14 3 2))
+
+;; PSCI v1.1 SMC32/SMC64 function IDs
+(define PSCI_VERSION       2214592512) ;; 0x84000000
+(define PSCI_CPU_SUSPEND   3288334337) ;; 0xC4000001
+(define PSCI_CPU_OFF       2214592514) ;; 0x84000002
+(define PSCI_CPU_ON        3288334339) ;; 0xC4000003
+(define PSCI_AFFINITY_INFO 3288334340) ;; 0xC4000004
+(define PSCI_SYSTEM_OFF    2214592520) ;; 0x84000008
+(define PSCI_SYSTEM_RESET  2214592521) ;; 0x84000009
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 1. Physical Address Map & MMIO Router over aura bus (with overlap check)
+;; ══════════════════════════════════════════════════════════════════════
+;; Map: #(mmio-map regions-list read-count write-count bus-master-port)
+;; Region: #(name base end read-fn write-fn)
+(define (mmio:make-map)
+  (let* ((mport (bus:make-port "mmio.cpu" 'master 'req 64 64 1 (lambda (t x) #t)))
+         (sport (bus:make-port "mmio.fabric" 'slave 'req 64 64 1
+                  (lambda (t x) (bus:respond! sport x (txn:payload x) 'mmio)))))
+    (bus:connect mport sport 1 64)
+    (vector 'mmio-map '() 0 0 mport)))
+
+(define (mmio:register! m name base size read-fn write-fn)
+  (if (<= size 0)
+      (error (string-append "mmio:register!: invalid size for " name))
+      #t)
+  (let ((end (+ base size)))
+    (let loop ((rs (vector-ref m 1)))
+      (if (null? rs)
+          (begin
+            (vector-set! m 1 (cons (vector name base end read-fn write-fn) (vector-ref m 1)))
+            #t)
+          (let* ((r (car rs))
+                 (rname (vector-ref r 0))
+                 (rb (vector-ref r 1))
+                 (re (vector-ref r 2)))
+            (if (and (< base re) (< rb end))
+                (error (string-append "mmio:register!: address overlap between " name " and " rname))
+                (loop (cdr rs))))))))
+
+(define (mmio:find m addr)
+  (let loop ((rs (vector-ref m 1)))
+    (if (null? rs)
+        #f
+        (let ((r (car rs)))
+          (if (and (>= addr (vector-ref r 1)) (< addr (vector-ref r 2)))
+              r
+              (loop (cdr rs)))))))
+
+(define (mmio:read! m addr size)
+  (let ((r (mmio:find m addr)))
+    (if (not r)
+        #f
+        (begin
+          (vector-set! m 2 (+ (vector-ref m 2) 1))
+          (bus:send! (vector-ref m 4)
+                     (bus:make-txn 'read addr size "cpu" (vector-ref r 0) 0 #f 'mmio))
+          ((vector-ref r 3) (- addr (vector-ref r 1)) size)))))
+
+(define (mmio:write! m addr size val)
+  (let ((r (mmio:find m addr)))
+    (if (not r)
+        #f
+        (begin
+          (vector-set! m 3 (+ (vector-ref m 3) 1))
+          (bus:send! (vector-ref m 4)
+                     (bus:make-txn 'write addr size "cpu" (vector-ref r 0) 0 val 'mmio))
+          ((vector-ref r 4) (- addr (vector-ref r 1)) size val)
+          #t))))
+
+(define (mmio:stats m)
+  (list (cons 'regions (length (vector-ref m 1)))
+        (cons 'reads   (vector-ref m 2))
+        (cons 'writes  (vector-ref m 3))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 2. PL011 UART
+;; ══════════════════════════════════════════════════════════════════════
+;; State: #(pl011 tx-chars-rev rx-queue imsc ris cr lcr-h gic irq-id tx-count rx-count)
+(define (pl011:make gic irq-id)
+  (vector 'pl011 '() '() 0 0 769 0 gic irq-id 0 0))
+
+(define (pl011-update-irq! u)
+  (let ((gic (vector-ref u 7))
+        (mis (bitwise-and (vector-ref u 3) (vector-ref u 4))))
+    (if gic
+        (if (not (= mis 0))
+            (gic:raise-irq! gic (vector-ref u 8) 0)
+            (gic:lower-irq! gic (vector-ref u 8) 0))
+        #f)))
+
+(define (pl011:push-rx! u ch)
+  (let ((b (if (char? ch) (char->integer ch) (bitwise-and ch 255))))
+    (vector-set! u 2 (append (vector-ref u 2) (list b)))
+    (vector-set! u 4 (bitwise-ior (vector-ref u 4) 16)) ;; RXRIS bit 4
+    (pl011-update-irq! u)
+    #t))
+
+(define (pl011:tx-output u)
+  (list->string (reverse (vector-ref u 1))))
+
+(define (pl011:clear-tx! u)
+  (vector-set! u 1 '())
+  #t)
+
+(define (pl011-read u off size)
+  (cond
+    ((= off 0) ;; UARTDR
+     (let ((rx (vector-ref u 2)))
+       (if (null? rx)
+           0
+           (let ((b (car rx)) (rest (cdr rx)))
+             (vector-set! u 2 rest)
+             (vector-set! u 10 (+ (vector-ref u 10) 1))
+             (if (null? rest)
+                 (begin (vector-set! u 4 (bitwise-and (vector-ref u 4) (- 0 17)))
+                        (pl011-update-irq! u))
+                 #f)
+             b))))
+    ((= off 24) ;; UARTFR (0x18): TXFE=bit7 (128), RXFE=bit4 (16)
+     (+ 128 (if (null? (vector-ref u 2)) 16 0)))
+    ((= off 44) (vector-ref u 6)) ;; UARTLCR_H (0x2C)
+    ((= off 48) (vector-ref u 5)) ;; UARTCR (0x30)
+    ((= off 56) (vector-ref u 3)) ;; UARTIMSC (0x38)
+    ((= off 60) (vector-ref u 4)) ;; UARTRIS (0x3C)
+    ((= off 64) (bitwise-and (vector-ref u 3) (vector-ref u 4))) ;; UARTMIS (0x40)
+    ;; PrimeCell Peripheral IDs (0xFE0..0xFFC -> PL011)
+    ((= off 4064) 17)  ;; 0xFE0 -> 0x11
+    ((= off 4068) 16)  ;; 0xFE4 -> 0x10
+    ((= off 4072) 20)  ;; 0xFE8 -> 0x14
+    ((= off 4076) 0)   ;; 0xFEC -> 0x00
+    ((= off 4080) 13)  ;; 0xFF0 -> 0x0D
+    ((= off 4084) 240) ;; 0xFF4 -> 0xF0
+    ((= off 4088) 5)   ;; 0xFF8 -> 0x05
+    ((= off 4092) 177) ;; 0xFFC -> 0xB1
+    (else 0)))
+
+(define (pl011-write! u off size val)
+  (cond
+    ((= off 0) ;; UARTDR TX
+     (let ((b (bitwise-and val 255)))
+       (vector-set! u 1 (cons (integer->char b) (vector-ref u 1)))
+       (vector-set! u 9 (+ (vector-ref u 9) 1))
+       (vector-set! u 4 (bitwise-ior (vector-ref u 4) 32)) ;; TXRIS bit 5
+       (pl011-update-irq! u)))
+    ((= off 44) (vector-set! u 6 val))
+    ((= off 48) (vector-set! u 5 val))
+    ((= off 56) (vector-set! u 3 val) (pl011-update-irq! u))
+    ((= off 68) ;; UARTICR (0x44)
+     (vector-set! u 4 (bitwise-and (vector-ref u 4) (bitwise-xor (bitwise-and val 2047) 2047)))
+     (pl011-update-irq! u))
+    (else #t)))
+
+(define (pl011:stats u)
+  (list (cons 'tx-bytes (vector-ref u 9))
+        (cons 'rx-bytes (vector-ref u 10))))
+
+;; Register PL011 into MMIO map
+(define (pl011-mmio-attach! u mmap base)
+  (mmio:register! mmap "pl011" base 4096
+                  (lambda (off sz) (pl011-read u off sz))
+                  (lambda (off sz val) (pl011-write! u off sz val))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 3. GICv3 (Distributor + Redistributor + ICC_* CPU Interface)
+;; ══════════════════════════════════════════════════════════════════════
+;; Supports up to 16 cores, 256 IRQs (0..15 SGI, 16..31 PPI per-core, 32..255 SPI shared)
+;; State: #(gic n-cores gicd-ctlr spi-en spi-pend spi-prio spi-route
+;;              ppi-en-vec ppi-pend-vec icc-pmr icc-grp1 icc-sre icc-active
+;;              stats #(raised acked eoi sgis))
+(define (gic:make . args)
+  (let* ((ncores (if (null? args) 1 (car args)))
+         (spi-en   (make-vector 256 #f))
+         (spi-pend (make-vector 256 #f))
+         (spi-prio (make-vector 256 160)) ;; default prio 0xA0
+         (spi-rt   (make-vector 256 0))
+         (ppi-en   (make-vector ncores #f))
+         (ppi-pend (make-vector ncores #f))
+         (pmr      (make-vector ncores 255))
+         (grp1     (make-vector ncores 1))
+         (sre      (make-vector ncores 7))
+         (active   (make-vector ncores 1023)))
+    (let loop ((i 0))
+      (if (< i ncores)
+          (begin
+            (vector-set! ppi-en i (make-vector 32 #f))
+            (vector-set! ppi-pend i (make-vector 32 #f))
+            (loop (+ i 1)))
+          (vector 'gicv3 ncores 3 spi-en spi-pend spi-prio spi-rt
+                  ppi-en ppi-pend pmr grp1 sre active (make-vector 4 0))))))
+
+(define (gic-inc-stat! g idx)
+  (let ((st (vector-ref g 13)))
+    (vector-set! st idx (+ (vector-ref st idx) 1))))
+
+(define (gic:raise-irq! g irq core)
+  (gic-inc-stat! g 0)
+  (if (< irq 32)
+      (vector-set! (vector-ref (vector-ref g 8) core) irq #t)
+      (if (< irq 256)
+          (vector-set! (vector-ref g 4) irq #t)
+          #f)))
+
+(define (gic:lower-irq! g irq core)
+  (if (< irq 32)
+      (vector-set! (vector-ref (vector-ref g 8) core) irq #f)
+      (if (< irq 256)
+          (vector-set! (vector-ref g 4) irq #f)
+          #f)))
+
+(define (gic-highest-pending g core)
+  (if (or (= (vector-ref g 2) 0) (= (vector-ref (vector-ref g 10) core) 0))
+      1023 ;; spurious
+      (let* ((pmr (vector-ref (vector-ref g 9) core))
+             (pe (vector-ref (vector-ref g 7) core))
+             (pp (vector-ref (vector-ref g 8) core))
+             (se (vector-ref g 3))
+             (sp (vector-ref g 4))
+             (sprio (vector-ref g 5))
+             (srt (vector-ref g 6)))
+        ;; Check SGI/PPI (0..31) first (default priority 0xA0 < pmr)
+        (let loop-p ((i 0))
+          (if (< i 32)
+              (if (and (vector-ref pe i) (vector-ref pp i) (< 160 pmr))
+                  i
+                  (loop-p (+ i 1)))
+              ;; Check SPI (32..255) routed to this core
+              (let loop-s ((j 32) (best 1023) (best-p pmr))
+                (if (>= j 256)
+                    best
+                    (if (and (vector-ref se j) (vector-ref sp j)
+                             (= (vector-ref srt j) core)
+                             (< (vector-ref sprio j) best-p))
+                        (loop-s (+ j 1) j (vector-ref sprio j))
+                        (loop-s (+ j 1) best best-p)))))))))
+
+(define (gic:pending-irq? g core)
+  (not (= (gic-highest-pending g core) 1023)))
+
+(define (gic:ack-irq! g core)
+  (let ((irq (gic-highest-pending g core)))
+    (if (not (= irq 1023))
+        (begin
+          (gic-inc-stat! g 1)
+          (gic:lower-irq! g irq core)
+          (vector-set! (vector-ref g 12) core irq))
+        #f)
+    irq))
+
+(define (gic:eoi-irq! g core irq)
+  (gic-inc-stat! g 2)
+  (vector-set! (vector-ref g 12) core 1023)
+  #t)
+
+;; GICD MMIO read/write
+(define (gicd-read g off size)
+  (cond
+    ((= off 0) (vector-ref g 2)) ;; GICD_CTLR
+    ((= off 4) (+ 7 (arithmetic-shift (- (vector-ref g 1) 1) 5))) ;; GICD_TYPER
+    ((and (>= off 256) (< off 288)) ;; GICD_ISENABLERn (0x100)
+     (let ((base (* (- off 256) 8)) (se (vector-ref g 3)))
+       (let loop ((b 0) (acc 0))
+         (if (>= b 32) acc
+             (let ((idx (+ base b)))
+               (loop (+ b 1) (if (and (< idx 256) (vector-ref se idx))
+                                 (bitwise-ior acc (arithmetic-shift 1 b)) acc)))))))
+    (else 0)))
+
+(define (gicd-write! g off size val)
+  (cond
+    ((= off 0) (vector-set! g 2 val)) ;; GICD_CTLR
+    ((and (>= off 256) (< off 288)) ;; GICD_ISENABLERn (0x100)
+     (let ((base (* (quotient (- off 256) 4) 32)) (se (vector-ref g 3)))
+       (let loop ((b 0))
+         (if (< b 32)
+             (begin
+               (if (and (not (= (bitwise-and val (arithmetic-shift 1 b)) 0)) (< (+ base b) 256))
+                   (vector-set! se (+ base b) #t) #f)
+               (loop (+ b 1)))
+             #t))))
+    ((and (>= off 384) (< off 416)) ;; GICD_ICENABLERn (0x180)
+     (let ((base (* (quotient (- off 384) 4) 32)) (se (vector-ref g 3)))
+       (let loop ((b 0))
+         (if (< b 32)
+             (begin
+               (if (and (not (= (bitwise-and val (arithmetic-shift 1 b)) 0)) (< (+ base b) 256))
+                   (vector-set! se (+ base b) #f) #f)
+               (loop (+ b 1)))
+             #t))))
+    ((and (>= off 512) (< off 544)) ;; GICD_ISPENDRn (0x200)
+     (let ((base (* (quotient (- off 512) 4) 32)) (sp (vector-ref g 4)))
+       (let loop ((b 0))
+         (if (< b 32)
+             (begin
+               (if (and (not (= (bitwise-and val (arithmetic-shift 1 b)) 0)) (< (+ base b) 256))
+                   (vector-set! sp (+ base b) #t) #f)
+               (loop (+ b 1)))
+             #t))))
+    ((and (>= off 1024) (< off 1280)) ;; GICD_IPRIORITYR (0x400)
+     (let ((idx (- off 1024)) (sprio (vector-ref g 5)))
+       (if (< idx 256) (vector-set! sprio idx (bitwise-and val 255)) #f)))
+    ((and (>= off 24576) (< off 26624)) ;; GICD_IROUTER (0x6000)
+     (let ((idx (quotient (- off 24576) 8)) (srt (vector-ref g 6)))
+       (if (< idx 256) (vector-set! srt idx (bitwise-and val 15)) #f)))
+    (else #t)))
+
+;; GICR MMIO read/write (128KB stride per core: 0x00000 RD_base, 0x10000 SGI_base)
+(define (gicr-read g off size)
+  (let* ((core (min (- (vector-ref g 1) 1) (quotient off 131072)))
+         (sub (remainder off 131072)))
+    (cond
+      ((= sub 20) 0) ;; GICR_WAKER (0x14): ChildrenAsleep=0
+      ((= sub 65792) ;; SGI_base + ISENABLER0 (0x10100)
+       (let ((pe (vector-ref (vector-ref g 7) core)))
+         (let loop ((b 0) (acc 0))
+           (if (>= b 32) acc
+               (loop (+ b 1) (if (vector-ref pe b) (bitwise-ior acc (arithmetic-shift 1 b)) acc))))))
+      (else 0))))
+
+(define (gicr-write! g off size val)
+  (let* ((core (min (- (vector-ref g 1) 1) (quotient off 131072)))
+         (sub (remainder off 131072)))
+    (cond
+      ((= sub 65792) ;; SGI_base + ISENABLER0 (0x10100)
+       (let ((pe (vector-ref (vector-ref g 7) core)))
+         (let loop ((b 0))
+           (if (< b 32)
+               (begin
+                 (if (not (= (bitwise-and val (arithmetic-shift 1 b)) 0))
+                     (vector-set! pe b #t) #f)
+                 (loop (+ b 1)))
+               #t))))
+      ((= sub 65920) ;; SGI_base + ICENABLER0 (0x10180)
+       (let ((pe (vector-ref (vector-ref g 7) core)))
+         (let loop ((b 0))
+           (if (< b 32)
+               (begin
+                 (if (not (= (bitwise-and val (arithmetic-shift 1 b)) 0))
+                     (vector-set! pe b #f) #f)
+                 (loop (+ b 1)))
+               #t))))
+      ((= sub 66048) ;; SGI_base + ISPENDR0 (0x10200)
+       (let ((pp (vector-ref (vector-ref g 8) core)))
+         (let loop ((b 0))
+           (if (< b 32)
+               (begin
+                 (if (not (= (bitwise-and val (arithmetic-shift 1 b)) 0))
+                     (vector-set! pp b #t) #f)
+                 (loop (+ b 1)))
+               #t))))
+      (else #t))))
+
+;; GICv3 ICC_* system register handlers
+(define (gic:sysreg-read g core key)
+  (cond
+    ((= key SYSREG_ICC_PMR_EL1)     (vector (vector-ref (vector-ref g 9) core) 0))
+    ((= key SYSREG_ICC_IAR1_EL1)    (vector (gic:ack-irq! g core) 0))
+    ((= key SYSREG_ICC_SRE_EL1)     (vector (vector-ref (vector-ref g 11) core) 0))
+    ((= key SYSREG_ICC_IGRPEN1_EL1) (vector (vector-ref (vector-ref g 10) core) 0))
+    ((= key SYSREG_ICC_CTLR_EL1)    (vector 0 0))
+    ((= key SYSREG_ICC_BPR1_EL1)    (vector 0 0))
+    (else #f)))
+
+(define (gic:sysreg-write! g core key lo hi)
+  (cond
+    ((= key SYSREG_ICC_PMR_EL1)     (vector-set! (vector-ref g 9) core (bitwise-and lo 255)) #t)
+    ((= key SYSREG_ICC_EOIR1_EL1)   (gic:eoi-irq! g core (bitwise-and lo 1023)) #t)
+    ((= key SYSREG_ICC_SRE_EL1)     (vector-set! (vector-ref g 11) core (bitwise-ior lo 1)) #t)
+    ((= key SYSREG_ICC_IGRPEN1_EL1) (vector-set! (vector-ref g 10) core (bitwise-and lo 1)) #t)
+    ((= key SYSREG_ICC_CTLR_EL1)    #t)
+    ((= key SYSREG_ICC_BPR1_EL1)    #t)
+    ((= key SYSREG_ICC_SGI1R_EL1)
+     ;; SGI1R_EL1: INTID[27:24], TargetList[15:0]
+     (let ((intid (bitwise-and (arithmetic-shift lo -24) 15))
+           (tlist (bitwise-and lo 65535))
+           (nc (vector-ref g 1)))
+       (gic-inc-stat! g 3)
+       (let loop ((c 0))
+         (if (< c nc)
+             (begin
+               (if (not (= (bitwise-and tlist (arithmetic-shift 1 c)) 0))
+                   (gic:raise-irq! g intid c)
+                   #f)
+               (loop (+ c 1)))
+             #t))))
+    (else #f)))
+
+(define (gic:stats g)
+  (let ((st (vector-ref g 13)))
+    (list (cons 'raised (vector-ref st 0))
+          (cons 'acked  (vector-ref st 1))
+          (cons 'eoi    (vector-ref st 2))
+          (cons 'sgis   (vector-ref st 3)))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 4. ARM Generic Timer (Physical PPI 30 & Virtual PPI 27)
+;; ══════════════════════════════════════════════════════════════════════
+;; State: #(timer freq cnt p-ctl p-cval v-ctl v-cval gic core p-fires v-fires)
+;; CTL bits: bit0=ENABLE, bit1=IMASK, bit2=ISTATUS (read-only)
+(define (timer:make gic core . args)
+  (let ((freq (if (null? args) 62500000 (car args))))
+    (vector 'a64-timer freq 0 0 0 0 0 gic core 0 0)))
+
+(define (timer:now t) (vector-ref t 2))
+
+(define (timer-check-irq! t)
+  (let ((cnt (vector-ref t 2))
+        (gic (vector-ref t 7))
+        (core (vector-ref t 8)))
+    ;; Physical timer (PPI 30)
+    (let* ((pctl (vector-ref t 3))
+           (pen  (not (= (bitwise-and pctl 1) 0)))
+           (pmsk (not (= (bitwise-and pctl 2) 0)))
+           (pmet (and pen (>= cnt (vector-ref t 4)))))
+      (if pmet
+          (begin
+            (vector-set! t 3 (bitwise-ior pctl 4)) ;; ISTATUS=1
+            (if (and gic (not pmsk))
+                (begin (vector-set! t 9 (+ (vector-ref t 9) 1))
+                       (gic:raise-irq! gic IRQ_TIMER_PHYS core))
+                #f))
+          (begin
+            (vector-set! t 3 (bitwise-and pctl 3)) ;; ISTATUS=0
+            (if gic (gic:lower-irq! gic IRQ_TIMER_PHYS core) #f))))
+    ;; Virtual timer (PPI 27)
+    (let* ((vctl (vector-ref t 5))
+           (ven  (not (= (bitwise-and vctl 1) 0)))
+           (vmsk (not (= (bitwise-and vctl 2) 0)))
+           (vmet (and ven (>= cnt (vector-ref t 6)))))
+      (if vmet
+          (begin
+            (vector-set! t 5 (bitwise-ior vctl 4))
+            (if (and gic (not vmsk))
+                (begin (vector-set! t 10 (+ (vector-ref t 10) 1))
+                       (gic:raise-irq! gic IRQ_TIMER_VIRT core))
+                #f))
+          (begin
+            (vector-set! t 5 (bitwise-and vctl 3))
+            (if gic (gic:lower-irq! gic IRQ_TIMER_VIRT core) #f))))))
+
+(define (timer:tick! t delta)
+  (vector-set! t 2 (+ (vector-ref t 2) delta))
+  (timer-check-irq! t))
+
+(define (timer:sysreg-read t key)
+  (cond
+    ((= key SYSREG_CNTFRQ_EL0)    (u64:from-int (vector-ref t 1)))
+    ((= key SYSREG_CNTPCT_EL0)    (u64:from-int (vector-ref t 2)))
+    ((= key SYSREG_CNTVCT_EL0)    (u64:from-int (vector-ref t 2)))
+    ((= key SYSREG_CNTP_CTL_EL0)  (vector (vector-ref t 3) 0))
+    ((= key SYSREG_CNTP_CVAL_EL0) (u64:from-int (vector-ref t 4)))
+    ((= key SYSREG_CNTP_TVAL_EL0) (u64:from-int (- (vector-ref t 4) (vector-ref t 2))))
+    ((= key SYSREG_CNTV_CTL_EL0)  (vector (vector-ref t 5) 0))
+    ((= key SYSREG_CNTV_CVAL_EL0) (u64:from-int (vector-ref t 6)))
+    ((= key SYSREG_CNTV_TVAL_EL0) (u64:from-int (- (vector-ref t 6) (vector-ref t 2))))
+    (else #f)))
+
+(define (timer:sysreg-write! t key lo hi)
+  (let ((val (u64:to-addr lo hi)))
+    (cond
+      ((= key SYSREG_CNTP_CTL_EL0)
+       (vector-set! t 3 (bitwise-and lo 3)) (timer-check-irq! t) #t)
+      ((= key SYSREG_CNTP_CVAL_EL0)
+       (vector-set! t 4 val) (timer-check-irq! t) #t)
+      ((= key SYSREG_CNTP_TVAL_EL0)
+       (let ((s32 (if (>= lo 2147483648) (- lo 4294967296) lo)))
+         (vector-set! t 4 (+ (vector-ref t 2) s32)) (timer-check-irq! t) #t))
+      ((= key SYSREG_CNTV_CTL_EL0)
+       (vector-set! t 5 (bitwise-and lo 3)) (timer-check-irq! t) #t)
+      ((= key SYSREG_CNTV_CVAL_EL0)
+       (vector-set! t 6 val) (timer-check-irq! t) #t)
+      ((= key SYSREG_CNTV_TVAL_EL0)
+       (let ((s32 (if (>= lo 2147483648) (- lo 4294967296) lo)))
+         (vector-set! t 6 (+ (vector-ref t 2) s32)) (timer-check-irq! t) #t))
+      (else #f))))
+
+(define (timer:stats t)
+  (list (cons 'freq (vector-ref t 1))
+        (cons 'cnt  (vector-ref t 2))
+        (cons 'phys-fires (vector-ref t 9))
+        (cons 'virt-fires (vector-ref t 10))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 5. PSCI v1.1 Handler (CPU_ON, CPU_OFF, SYSTEM_OFF, SYSTEM_RESET)
+;; ══════════════════════════════════════════════════════════════════════
+;; Returns #(psci-obj handler-fn stats-vec)
+(define (psci:make-handler . args)
+  (let* ((on-cpu-on (if (null? args) #f (car args)))
+         (st (make-vector 5 0)) ;; #(calls cpu-on cpu-off sys-off sys-reset)
+         (fn (lambda (cpu sys fn-id x1 x2 x3)
+               (vector-set! st 0 (+ (vector-ref st 0) 1))
+               (cond
+                 ((= fn-id PSCI_VERSION) 65537) ;; v1.1 (0x00010001)
+                 ((= fn-id PSCI_CPU_ON)
+                  (vector-set! st 1 (+ (vector-ref st 1) 1))
+                  (if on-cpu-on (on-cpu-on x1 x2 x3) 0))
+                 ((= fn-id PSCI_CPU_OFF)
+                  (vector-set! st 2 (+ (vector-ref st 2) 1))
+                  (cpu:halt! cpu 'psci-cpu-off)
+                  0)
+                 ((= fn-id PSCI_CPU_SUSPEND) 0)
+                 ((= fn-id PSCI_AFFINITY_INFO) 0) ;; ON
+                 ((= fn-id PSCI_SYSTEM_OFF)
+                  (vector-set! st 3 (+ (vector-ref st 3) 1))
+                  (cpu:halt! cpu 'psci-system-off)
+                  0)
+                 ((= fn-id PSCI_SYSTEM_RESET)
+                  (vector-set! st 4 (+ (vector-ref st 4) 1))
+                  (cpu:halt! cpu 'psci-system-reset)
+                  0)
+                 (else -1))))) ;; NOT_SUPPORTED
+    (vector 'psci fn st)))
+
+(define (psci:stats p)
+  (let ((st (vector-ref p 2)))
+    (list (cons 'calls     (vector-ref st 0))
+          (cons 'cpu-on    (vector-ref st 1))
+          (cons 'cpu-off   (vector-ref st 2))
+          (cons 'sys-off   (vector-ref st 3))
+          (cons 'sys-reset (vector-ref st 4)))))
+
+;; Wire GICv3, Generic Timer, PSCI, and MMIO regions onto a CPU + sys + mmio-map
+(define (dev:wire-sysregs! c s gic tmr psci-obj)
+  (let ((core (sys:core-id s)))
+    (sys:set-ext-sysreg-handlers! s
+      (lambda (cpu sys key)
+        (let ((gv (gic:sysreg-read gic core key)))
+          (if gv gv (timer:sysreg-read tmr key))))
+      (lambda (cpu sys key lo hi)
+        (if (gic:sysreg-write! gic core key lo hi)
+            #t
+            (timer:sysreg-write! tmr key lo hi))))
+    (sys:set-pending-irq-fn! s (lambda (cpu sys) (gic:pending-irq? gic core)))
+    (if psci-obj (sys:set-psci-handler! s (vector-ref psci-obj 1)) #f)
+    #t))
+
+;; Convenience: register GICD, GICR, PL011 into mmio-map
+(define (dev:register-virt-mmio! mmap gic uart)
+  (mmio:register! mmap "gicd" VIRT_GICD_BASE 65536
+                  (lambda (off sz) (gicd-read gic off sz))
+                  (lambda (off sz val) (gicd-write! gic off sz val)))
+  (mmio:register! mmap "gicr" VIRT_GICR_BASE (* (vector-ref gic 1) 131072)
+                  (lambda (off sz) (gicr-read gic off sz))
+                  (lambda (off sz val) (gicr-write! gic off sz val)))
+  (pl011-mmio-attach! uart mmap VIRT_PL011_BASE)
+  #t)
+
+(export dev:register-virt-mmio!)
+
+;; ══════════════════════════════════════════════════════════════════════
+;; 6. Flattened Device Tree (FDT / DTB v17) Pure Aura Binary Generator
+;; ══════════════════════════════════════════════════════════════════════
+;; Big-endian helpers on byte lists
+(define (fdt-u32be v)
+  (list (bitwise-and (arithmetic-shift v -24) 255)
+        (bitwise-and (arithmetic-shift v -16) 255)
+        (bitwise-and (arithmetic-shift v -8) 255)
+        (bitwise-and v 255)))
+
+(define (fdt-str-bytes s)
+  (let* ((bs (string->bytes s))
+         (n (bytes-length bs)))
+    (let loop ((i 0) (acc '()))
+      (if (< i n)
+          (loop (+ i 1) (cons (bytes-ref bs i) acc))
+          (reverse (cons 0 acc))))))
+
+(define (fdt-pad4 blist)
+  (let ((rem (remainder (length blist) 4)))
+    (if (= rem 0) blist
+        (append blist (make-list (- 4 rem) 0)))))
+
+(define (make-list n v)
+  (let loop ((i 0) (acc '()))
+    (if (< i n) (loop (+ i 1) (cons v acc)) acc)))
+
+;; Build a minimal valid FDT v17 DTB for ARM64 virt (chosen/bootargs, memory, cpus, pl011, gicv3, timer, psci, virtio-mmio)
+(define (fdt:build-virt-dtb n-cpus ram-size bootargs)
+  (let* ((strings '())
+         (str-off (make-hash))
+         (str-len 0)
+         (intern-str!
+           (lambda (name)
+             (let ((ex (hash-ref str-off name #f)))
+               (if ex ex
+                   (let ((off str-len)
+                         (bs (fdt-str-bytes name)))
+                     (hash-set! str-off name off)
+                     (set! strings (append strings bs))
+                     (set! str-len (+ str-len (length bs)))
+                     off)))))
+         (struct '())
+         (emit! (lambda (bs) (set! struct (append struct bs))))
+         (begin-node! (lambda (name)
+                        (emit! (fdt-u32be 1)) ;; FDT_BEGIN_NODE
+                        (emit! (fdt-pad4 (fdt-str-bytes name)))))
+         (end-node! (lambda () (emit! (fdt-u32be 2)))) ;; FDT_END_NODE
+         (prop! (lambda (name val-bytes)
+                  (let ((noff (intern-str! name)))
+                    (emit! (fdt-u32be 3)) ;; FDT_PROP
+                    (emit! (fdt-u32be (length val-bytes)))
+                    (emit! (fdt-u32be noff))
+                    (emit! (fdt-pad4 val-bytes))))))
+    ;; Root node /
+    (begin-node! "")
+    (prop! "compatible" (fdt-str-bytes "linux,dummy-virt"))
+    (prop! "#address-cells" (fdt-u32be 2))
+    (prop! "#size-cells" (fdt-u32be 2))
+    ;; chosen
+    (begin-node! "chosen")
+    (prop! "bootargs" (fdt-str-bytes bootargs))
+    (prop! "stdout-path" (fdt-str-bytes "/pl011@9000000"))
+    (end-node!)
+    ;; memory
+    (begin-node! "memory@40000000")
+    (prop! "device_type" (fdt-str-bytes "memory"))
+    (prop! "reg" (append (fdt-u32be 0) (fdt-u32be VIRT_RAM_BASE)
+                         (fdt-u32be 0) (fdt-u32be ram-size)))
+    (end-node!)
+    ;; cpus
+    (begin-node! "cpus")
+    (prop! "#address-cells" (fdt-u32be 1))
+    (prop! "#size-cells" (fdt-u32be 0))
+    (let loop ((i 0))
+      (if (< i n-cpus)
+          (begin
+            (begin-node! (string-append "cpu@" (number->string i)))
+            (prop! "device_type" (fdt-str-bytes "cpu"))
+            (prop! "compatible" (fdt-str-bytes "arm,cortex-a53"))
+            (prop! "enable-method" (fdt-str-bytes "psci"))
+            (prop! "reg" (fdt-u32be i))
+            (end-node!)
+            (loop (+ i 1)))
+          #t))
+    (end-node!)
+    ;; psci
+    (begin-node! "psci")
+    (prop! "compatible" (fdt-str-bytes "arm,psci-1.0"))
+    (prop! "method" (fdt-str-bytes "hvc"))
+    (end-node!)
+    ;; pl011
+    (begin-node! "pl011@9000000")
+    (prop! "compatible" (fdt-str-bytes "arm,pl011"))
+    (prop! "reg" (append (fdt-u32be 0) (fdt-u32be VIRT_PL011_BASE) (fdt-u32be 0) (fdt-u32be 4096)))
+    (end-node!)
+    ;; gicv3
+    (begin-node! "intc@8000000")
+    (prop! "compatible" (fdt-str-bytes "arm,gic-v3"))
+    (prop! "reg" (append (fdt-u32be 0) (fdt-u32be VIRT_GICD_BASE) (fdt-u32be 0) (fdt-u32be 65536)
+                         (fdt-u32be 0) (fdt-u32be VIRT_GICR_BASE) (fdt-u32be 0) (fdt-u32be (* n-cpus 131072))))
+    (end-node!)
+    ;; timer
+    (begin-node! "timer")
+    (prop! "compatible" (fdt-str-bytes "arm,armv8-timer"))
+    (end-node!)
+    ;; virtio-mmio slot 0
+    (begin-node! "virtio_mmio@a000000")
+    (prop! "compatible" (fdt-str-bytes "virtio,mmio"))
+    (prop! "reg" (append (fdt-u32be 0) (fdt-u32be VIRT_VIRTIO_BASE) (fdt-u32be 0) (fdt-u32be 512)))
+    (end-node!)
+    (end-node!)
+    (emit! (fdt-u32be 9)) ;; FDT_END
+    ;; Assemble 40-byte FDT v17 header + 16-byte empty memrsvmap + struct + strings
+    (let* ((off-mem-rsvmap 40)
+           (off-dt-struct 56)
+           (sz-dt-struct (length struct))
+           (off-dt-strings (+ off-dt-struct sz-dt-struct))
+           (sz-dt-strings (length strings))
+           (totalsize (+ off-dt-strings sz-dt-strings))
+           (hdr (append
+                  (fdt-u32be 3490578157) ;; 0xD00DFEED magic
+                  (fdt-u32be totalsize)
+                  (fdt-u32be off-dt-struct)
+                  (fdt-u32be off-dt-strings)
+                  (fdt-u32be off-mem-rsvmap)
+                  (fdt-u32be 17) ;; version
+                  (fdt-u32be 16) ;; last_comp_version
+                  (fdt-u32be 0)  ;; boot_cpuid_phys
+                  (fdt-u32be sz-dt-strings)
+                  (fdt-u32be sz-dt-struct)
+                  (make-list 16 0))) ;; empty memrsvmap terminator
+           (all-bytes (append hdr struct strings))
+           (out (make-bytes totalsize 0)))
+      (let loop ((i 0) (bs all-bytes))
+        (if (null? bs)
+            out
+            (begin (bytes-set! out i (car bs)) (loop (+ i 1) (cdr bs))))))))
+
+(define (fdt:load-into-mem! mem addr dtb)
+  (let ((n (bytes-length dtb)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (mem:write-u8! mem (+ addr i) (bytes-ref dtb i)) (loop (+ i 1)))
+          n))))
+
+(define (fdt-read-u32be b off)
+  (+ (arithmetic-shift (bytes-ref b off) 24)
+     (arithmetic-shift (bytes-ref b (+ off 1)) 16)
+     (arithmetic-shift (bytes-ref b (+ off 2)) 8)
+     (bytes-ref b (+ off 3))))
+
+(define (fdt:parse-header dtb)
+  (list (cons 'magic           (fdt-read-u32be dtb 0))
+        (cons 'totalsize       (fdt-read-u32be dtb 4))
+        (cons 'off-dt-struct   (fdt-read-u32be dtb 8))
+        (cons 'off-dt-strings  (fdt-read-u32be dtb 12))
+        (cons 'version         (fdt-read-u32be dtb 20))
+        (cons 'size-dt-strings (fdt-read-u32be dtb 32))
+        (cons 'size-dt-struct  (fdt-read-u32be dtb 36))))

@@ -1,0 +1,118 @@
+;; tests/test_devices.aura — Tests & benchmarks for PL011, GICv3, Generic Timer, PSCI, MMIO map & DTB
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/devices" all:)
+
+(test:begin "test_devices")
+
+(define (enc-movz rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 165 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-hvc imm16) (+ 3556769794 (arithmetic-shift imm16 5)))
+(define ENC_ERET 3600745440)
+(define (enc-mrs rt op0 op1 crn crm op2)
+  (+ 3576692736 (arithmetic-shift (- op0 2) 19) (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12) (arithmetic-shift crm 8) (arithmetic-shift op2 5) rt))
+(define (enc-msr-reg op0 op1 crn crm op2 rt)
+  (+ 3574595584 (arithmetic-shift (- op0 2) 19) (arithmetic-shift op1 16)
+     (arithmetic-shift crn 12) (arithmetic-shift crm 8) (arithmetic-shift op2 5) rt))
+
+;; 1. Physical address map overlap detection + PL011 TX/RX output
+(test:case "MMIO address map overlap check and PL011 UART output" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((mmap (mmio:make-map))
+         (gic  (gic:make 1))
+         (uart (pl011:make gic IRQ_PL011)))
+    (dev:register-virt-mmio! mmap gic uart)
+    ;; Overlapping region must throw error
+    (test:assert-error "overlapping MMIO region rejected"
+      (lambda ()
+        (mmio:register! mmap "bad-overlap" (+ VIRT_PL011_BASE 256) 512
+                        (lambda (o s) 0) (lambda (o s v) #t))))
+    ;; Write "Hello ARM64!\n" to PL011 UARTDR via MMIO bus
+    (let ((msg "Hello ARM64!\n"))
+      (let loop ((i 0))
+        (if (< i (string-length msg))
+            (begin (mmio:write! mmap VIRT_PL011_BASE 4 (char->integer (string-ref msg i)))
+                   (loop (+ i 1)))
+            #t)))
+    (test:assert-eq (pl011:tx-output uart) "Hello ARM64!\n" "PL011 TX captured")
+    ;; Push RX byte and read back
+    (pl011:push-rx! uart 65)
+    (test:assert-eq (mmio:read! mmap VIRT_PL011_BASE 4) 65 "PL011 RX read 'A'"))))
+
+;; 2. Generic Timer interrupt delivered through GICv3 -> CPU EL1h IRQ vector -> ICC_IAR1/EOIR1
+(test:case "Generic Timer PPI 30 delivered via GICv3 to EL1h IRQ handler" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((mem  (mem:make))
+         (c    (cpu:make mem))
+         (s    (sys:attach! c (sys:make 0)))
+         (mmap (mmio:make-map))
+         (gic  (gic:make 1))
+         (uart (pl011:make gic IRQ_PL011))
+         (tmr  (timer:make gic 0 62500000))
+         (psci (psci:make-handler))
+         (vbar 65536))
+    (dev:register-virt-mmio! mmap gic uart)
+    (dev:wire-sysregs! c s gic tmr psci)
+    (sys:write-reg-int! c s SYSREG_VBAR_EL1 vbar)
+    ;; Enable PPI 30 in GICR_ISENABLER0 (bit 30 = 1073741824)
+    (mmio:write! mmap (+ VIRT_GICR_BASE 65792) 4 1073741824)
+    ;; Program physical timer TVAL = 10, CTL = 1 (enable, unmasked)
+    (timer:sysreg-write! tmr SYSREG_CNTP_TVAL_EL0 10 0)
+    (timer:sysreg-write! tmr SYSREG_CNTP_CTL_EL0 1 0)
+    ;; Unmask IRQ in PSTATE
+    (sys:set-daif! s 0)
+    ;; EL1h main loop: NOP, NOP
+    (mem:write-u32! mem 8192 3573751839)
+    (mem:write-u32! mem 8196 3573751839)
+    ;; EL1h IRQ handler at VBAR + 0x280:
+    ;;   MRS x10, ICC_IAR1_EL1; MSR ICC_EOIR1_EL1, x10; MSR CNTP_CTL_EL0, xzr; ERET
+    (mem:write-u32! mem (+ vbar 640) (enc-mrs 10 3 0 12 12 0))
+    (mem:write-u32! mem (+ vbar 644) (enc-msr-reg 3 0 12 12 1 10))
+    (mem:write-u32! mem (+ vbar 648) (enc-msr-reg 3 3 14 2 1 31))
+    (mem:write-u32! mem (+ vbar 652) ENC_ERET)
+    (cpu:set-pc! c 8192)
+    (timer:tick! tmr 5)
+    (test:assert-eq (gic:pending-irq? gic 0) #f "timer not yet fired at tick 5")
+    (timer:tick! tmr 5)
+    (test:assert-eq (gic:pending-irq? gic 0) #t "timer PPI 30 pending at tick 10")
+    ;; Step CPU: takes IRQ -> acks PPI 30 -> EOI -> disables timer -> ERET
+    (sys:run! c s 5)
+    (test:assert-eq (cpu:get-x-int c 10) IRQ_TIMER_PHYS "ICC_IAR1_EL1 returned PPI 30")
+    (test:assert-eq (cpu:pc c) 8192 "ERET returned to interrupted PC"))))
+
+;; 3. PSCI SYSTEM_OFF halts simulation cleanly + FDT/DTB v17 binary build & verify
+(test:case "PSCI SYSTEM_OFF halts simulation and FDT/DTB v17 header valid" (lambda ()
+  (let* ((mem  (mem:make))
+         (c    (cpu:make mem))
+         (s    (sys:attach! c (sys:make 0)))
+         (gic  (gic:make 4))
+         (tmr  (timer:make gic 0))
+         (psci (psci:make-handler)))
+    (dev:wire-sysregs! c s gic tmr psci)
+    ;; HVC #0 with x0 = PSCI_SYSTEM_OFF (0x84000008)
+    (mem:write-u32! mem 4096 (enc-hvc 0))
+    (cpu:set-pc! c 4096)
+    (cpu:set-x-int! c 0 PSCI_SYSTEM_OFF)
+    (sys:step! c s)
+    (test:assert-eq (cpu:halted? c) #t "PSCI SYSTEM_OFF halted CPU")
+    (test:assert-eq (cpu:halt-reason c) 'psci-system-off "halt reason = psci-system-off")
+    ;; Build 4-CPU virt DTB and verify FDT v17 header
+    (let* ((t0 (current-time-ms))
+           (dtb (fdt:build-virt-dtb 4 268435456 "console=ttyAMA0 root=/dev/vda rw"))
+           (dt (max 1 (- (current-time-ms) t0)))
+           (hdr (fdt:parse-header dtb))
+           (loaded (fdt:load-into-mem! mem 1140850688 dtb)))
+      (test:assert-eq (cdr (assq 'magic hdr)) 3490578157 "FDT magic 0xD00DFEED")
+      (test:assert-eq (cdr (assq 'version hdr)) 17 "FDT version 17")
+      (test:assert-eq loaded (bytes-length dtb) "DTB loaded into RAM")
+      (display (list 'BENCH_DEVICES 'dtb-bytes loaded 'dtb-build-ms dt
+                     'psci (psci:stats psci) 'gic (gic:stats gic)))
+      (newline)))))
+
+(test:finish)
