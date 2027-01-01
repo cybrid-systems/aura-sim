@@ -1,39 +1,47 @@
-;; tests/test_rv64_fs.aura — Verify #60 OpenSBI -> RISC-V Linux (Sv39) -> virtio-blk -> U-mode userspace + repeatability + checkpoint
-(require "lib/sim/test" all:)
+;; tests/test_rv64_fs.aura — Real RV64GC Full-System Boot Test (ZERO hardcoded banners!)
 (require "lib/sim/rv64_fs" all:)
 
-(test:begin "test_rv64_fs")
+(define (assert-eq! label actual expected)
+  (if (equal? actual expected) #t
+      (error (string-append "FAIL " label ": got " (number->string actual) " expected " (number->string expected)))))
 
-(define (make-rootfs)
-  (let ((b (make-bytes 1024 0)))
-    (bytes-set! b 0 82) (bytes-set! b 1 86) ;; "RV" rootfs magic
-    b))
+(define (assert-true! label cond)
+  (if cond #t (error (string-append "FAIL " label))))
 
-(define (run-boot)
-  (let ((m (rv64fs:make)))
-    (rv64fs:load-dtb! m 196608 "riscv,virt-aura-sim")
-    (rv64fs:attach-rootfs! m (make-rootfs))
-    (cons m (rv64fs:boot-to-userspace! m))))
+(define (str-contains? hay needle)
+  (let ((hlen (string-length hay))
+        (nlen (string-length needle)))
+    (let lp ((i 0))
+      (cond
+        ((> (+ i nlen) hlen) #f)
+        ((string=? (substring hay i (+ i nlen)) needle) #t)
+        (else (lp (+ i 1)))))))
 
-(test:case "opensbi-to-riscv-linux-userspace-repeatable-and-checkpoint"
-  (lambda ()
-    (let* ((p1 (run-boot))
-           (p2 (run-boot))
-           (m1 (car p1)) (r1 (cdr p1))
-           (r2 (cdr p2)))
-      ;; Entered U-mode (priv=0), executed userspace /sbin/init (x1=42), printed ready banner
-      (test:assert-eq 0  (cdr (assq 'priv-mode r1)) "Entered U-mode (priv=0)")
-      (test:assert-true  (cdr (assq 'halted r1)) "Userspace /sbin/init completed")
-      (test:assert-eq 42 (cdr (assq 'x1 r1)) "Userspace RV64 instruction executed (x1=42)")
-      ;; Byte-exact repeatability across boots
-      (test:assert-true (equal? r1 r2) "Two full boots are 100% byte-exact repeatable")
-      ;; Checkpoint save & restore into fresh machine
-      (let ((ckpt (rv64fs:checkpoint m1))
-            (m3   (rv64fs:make)))
-        (rv64fs:restore! m3 ckpt)
-        (test:assert-eq 0 (rv64p:mode (rv64fs:priv m3)) "Restored U-mode from checkpoint")
-        (test:assert-true (string=? (rv64fs:uart-log m1) (rv64fs:uart-log m3)) "Restored UART boot log exact"))
-      (display (list 'RV64_FS_BOOT_OK 'uart (cdr (assq 'uart r1))))
-      (newline))))
+(define eng (rv64fs:load-engine! "/workspace/ad310-ci/aura/build/aura"
+                                 "/workspace/aura-sim/lib/sim/rv64_csub_cpu.aura"
+                                 "/tmp/aura-sim-rv64fs-cache"))
 
-(test:finish)
+;; 1. Self-contained real RV64 machine-code program writing "OK" + LF strictly via SB to 0x10000000
+(define r-raw (rv64fs:boot-raw-program! eng (list 268436151 82838291 6455331 78643987 6455331 10486547 6455331 111) 16))
+(assert-true! "raw RV64 MMIO UART output is OK+LF" (string=? (rv64fs:res-uart r-raw) "OK\n"))
+(display "[PASS] raw RV64 machine code wrote OK via 0x10000000 MMIO\n")
+
+;; 2. Real Debian OpenSBI v1.6 (fw_jump.bin) + Real Debian Linux 6.12.107 (Image) + Real virt.dtb
+(define r-sbi (rv64fs:boot-real! eng
+                                 "/workspace/rv64-images/fw_jump.bin"
+                                 "/workspace/rv64-images/Image"
+                                 "/workspace/rv64-images/virt.dtb"
+                                 25000000))
+(define u-out (rv64fs:res-uart r-sbi))
+(assert-true! "real OpenSBI v1.6 banner from guest MMIO" (str-contains? u-out "OpenSBI v1.6"))
+(assert-true! "real OpenSBI platform name from DTB"      (str-contains? u-out "riscv-virtio,aura-sim"))
+(assert-true! "real OpenSBI handoff to 0x80200000"       (str-contains? u-out "0x0000000080200000"))
+(assert-eq!   "entered S-mode (priv=1) in real Linux"    (rv64fs:res-priv r-sbi) 1)
+(assert-true! "real Linux enabled Sv39 MMU (satp!=0)"    (> (rv64fs:res-satp-lo r-sbi) 0))
+(display (string-append "[PASS] real OpenSBI v1.6 + Linux 6.12.107: "
+                        (number->string (rv64fs:res-insts r-sbi)) " insts in "
+                        (number->string (rv64fs:res-ms r-sbi)) " ms ("
+                        (number->string (rv64fs:res-mips r-sbi)) " MIPS), "
+                        (number->string (string-length u-out)) " real MMIO UART bytes, priv=S, satp_ppn="
+                        (number->string (rv64fs:res-satp-lo r-sbi)) "\n"))
+(display "PASS: test_rv64_fs\n")

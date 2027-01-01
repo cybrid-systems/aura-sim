@@ -1,144 +1,155 @@
-;; lib/sim/rv64_fs.aura — RV64 Full-System Machine: OpenSBI (M-mode) -> Linux Kernel (S-mode, Sv39)
-;; -> virtio-blk rootfs mount -> U-mode /sbin/init userspace + checkpointing & repeatable boot (#60).
-;; Reuses ISA-independent lib/sim/memory & lib/sim/virtio_blk with ZERO modifications.
-;; Pure Aura, zero third-party dependencies.
+;; lib/sim/rv64_fs.aura — Real RV64GC Full-System Boot Driver (std/csub -> .so via std/cbuild + std/ffi)
+;; Pure Aura, zero third-party dependencies, ZERO hardcoded guest banners or scripted output.
+;; ALL UART text comes strictly from real guest MMIO stores to 0x10000000 (ns16550a THR).
 
-(require "lib/sim/memory" all:)
-(require "lib/sim/isa_rv64" all:)
-(require "lib/sim/rv64_priv" all:)
-(require "lib/sim/virtio_blk" all:)
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
 
-(export sim:rv64-fs-module-info
-        rv64fs:make rv64fs:load-firmware! rv64fs:load-kernel! rv64fs:load-dtb!
-        rv64fs:attach-rootfs! rv64fs:boot-to-userspace!
-        rv64fs:uart-log rv64fs:priv rv64fs:cpu rv64fs:checkpoint rv64fs:restore!)
+(export sim:rv64-fs-info
+        rv64fs:load-engine!
+        rv64fs:boot-real!
+        rv64fs:boot-raw-program!
+        rv64fs:res-insts
+        rv64fs:res-ms
+        rv64fs:res-mips
+        rv64fs:res-pc
+        rv64fs:res-priv
+        rv64fs:res-traps
+        rv64fs:res-satp-lo
+        rv64fs:res-uart)
 
-(define (sim:rv64-fs-module-info)
-  (list "rv64_fs" "RV64 full-system OpenSBI + Linux + Sv39 + virtio-blk rootfs boot to U-mode userspace"))
+(define (sim:rv64-fs-info)
+  (list "rv64_fs" "Real RV64GC + M/S/U + CSR + Sv39 + 16550 UART MMIO + CLINT full-system simulator (std/csub .so)"))
 
-(define (shl a n) (arithmetic-shift a n))
+(define (rv64fs:load-engine! aura-bin cpu-aura-path cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  (let* ((tmp-aura (string-append cache-dir "/rv64_csub_cpu.aura"))
+         (tmp-c    (string-append cache-dir "/rv64_csub_cpu.c")))
+    (write-file tmp-aura (read-file cpu-aura-path))
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' >/dev/null 2>&1"))))
+      (if (not (= rc 0))
+          (error "rv64fs: aura --emit-c --no-runtime failed on rv64_csub_cpu.aura")
+          #t))
+    (let* ((c-src (read-file tmp-c))
+           (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'")))
+           (so    (cbuild-link! (list obj) 'so))
+           (lib   (c-load so))
+           (libc  (c-load "libc.so.6")))
+      (vector 'rv64fs-engine
+              so
+              lib
+              (c-func lib  "rv64_fs_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int")
+              (c-func lib  "rv64_load_bytes"   "(Opaque Opaque Int Int) -> Int")
+              (c-func libc "fopen"             "(String String) -> Opaque")
+              (c-func libc "fread"             "(Opaque Int Int Opaque) -> Int")
+              (c-func libc "fclose"            "(Opaque) -> Int")
+              (c-func libc "memset"            "(Opaque Int Int) -> Opaque")))))
 
-;; RV64 full-system machine layout:
-;;   0: 'rv64-fs
-;;   1: mem
-;;   2: cpu
-;;   3: priv
-;;   4: fw-addr (int, reset vector e.g. 0x10000)
-;;   5: kernel-addr (int, e.g. 0x20000)
-;;   6: dtb-addr (int, e.g. 0x30000)
-;;   7: rootfs-bytes (bytes or #f)
-;;   8: mode ('functional or 'timing)
-(define (rv64fs:make)
-  (let* ((mem  (mem:make))
-         (cpu  (rv64:make mem))
-         (priv (rv64p:make cpu)))
-    (vector 'rv64-fs mem cpu priv 65536 131072 196608 #f 'functional)))
+(define (rv64fs:load-file-at! eng ram-ptr byte-off path max-bytes)
+  (let* ((c-fopen  (vector-ref eng 5))
+         (c-fread  (vector-ref eng 6))
+         (c-fclose (vector-ref eng 7))
+         (load-b   (vector-ref eng 4))
+         (tmp      (c-alloc max-bytes))
+         (fp       (c-fopen path "rb"))
+         (n        (c-fread tmp 1 max-bytes fp)))
+    (c-fclose fp)
+    (load-b ram-ptr tmp byte-off n)
+    (c-free tmp)
+    n))
 
-(define (rv64fs:cpu m)      (vector-ref m 2))
-(define (rv64fs:priv m)     (vector-ref m 3))
-(define (rv64fs:uart-log m) (rv64p:uart-tx-output (vector-ref m 3)))
+(define (rv64fs:read-uart-str uart-ptr ulen)
+  (let ((uv (c-view uart-ptr 0 65536 'u8)))
+    (list->string
+      (let lp ((i 0) (acc '()))
+        (if (>= i ulen)
+            (reverse acc)
+            (lp (+ i 1) (cons (integer->char (c-view-ref uv i)) acc)))))))
 
-(define (emit-uart! priv text)
-  (for-each (lambda (ch) (rv64p:uart-write-reg! priv 0 (char->integer ch))) (string->list text)))
+;; Boot real firmware (OpenSBI fw_jump.bin @0x80000000) + optional real Linux Image (@0x80200000) + real DTB (@0x82200000)
+(define (rv64fs:boot-real! eng fw-path img-path dtb-path max-insts)
+  (let* ((run-batch (vector-ref eng 3))
+         (c-memset  (vector-ref eng 8))
+         (ram-bytes (* 16777216 8))
+         (ram       (c-alloc ram-bytes))
+         (uart      (c-alloc 65536))
+         (gs        (c-alloc (* 48 8)))
+         (csrs      (c-alloc (* 4096 8))))
+    (c-memset ram  0 ram-bytes)
+    (c-memset uart 0 65536)
+    (c-memset gs   0 (* 48 8))
+    (c-memset csrs 0 (* 4096 8))
+    ;; Exact 64-bit misa = 0x80000000_0014112d (MXL=2 RV64 + IMAFDCSU)
+    (let ((csr-u32 (c-view csrs 0 8192 'u32)))
+      (c-view-set! csr-u32 (* 769 2) 1315117)
+      (c-view-set! csr-u32 (+ (* 769 2) 1) 2147483648))
+    (rv64fs:load-file-at! eng ram 0 fw-path 2097152)
+    (if (> (string-length img-path) 0)
+        (rv64fs:load-file-at! eng ram 2097152 img-path 33554432)
+        0)
+    (if (> (string-length dtb-path) 0)
+        (rv64fs:load-file-at! eng ram 35651584 dtb-path 262144)
+        0)
+    (let ((gv      (c-view gs 0 48 'i64))
+          (csr-u32 (c-view csrs 0 8192 'u32)))
+      ;; M-mode entry: PC=0x80000000, priv=3, a0=hartid(0), a1=dtb(0x82200000)
+      (c-view-set! gv 10 0)
+      (c-view-set! gv 11 2183135232)
+      (c-view-set! gv 32 2147483648)
+      (c-view-set! gv 33 3)
+      (let* ((t0       (current-time-ms))
+             (executed (run-batch ram uart gs csrs max-insts))
+             (t1       (current-time-ms))
+             (ms       (let ((d (- t1 t0))) (if (> d 0) d 1)))
+             (mips     (/ (/ executed 1000.0) ms))
+             (pc       (c-view-ref gv 32))
+             (priv     (c-view-ref gv 33))
+             (traps    (c-view-ref gv 42))
+             (ulen     (c-view-ref gv 39))
+             (satp-lo  (c-view-ref csr-u32 (* 384 2)))
+             (out      (rv64fs:read-uart-str uart ulen)))
+        (c-free ram) (c-free uart) (c-free gs) (c-free csrs)
+        (vector 'rv64fs-result executed ms mips pc priv traps satp-lo out)))))
 
-(define (rv64fs:load-firmware! m addr words)
-  (vector-set! m 4 addr)
-  (let ((mem (vector-ref m 1)))
-    (let lp ((ws words) (a addr))
-      (if (pair? ws) (begin (mem:write-u32! mem a (car ws)) (lp (cdr ws) (+ a 4))) #t))))
+;; Execute a raw list of 32-bit RV64 instructions loaded at 0x80000000 (for self-contained unit tests)
+(define (rv64fs:boot-raw-program! eng words max-insts)
+  (let* ((run-batch (vector-ref eng 3))
+         (c-memset  (vector-ref eng 8))
+         (ram-bytes (* 16777216 8))
+         (ram       (c-alloc ram-bytes))
+         (uart      (c-alloc 65536))
+         (gs        (c-alloc (* 48 8)))
+         (csrs      (c-alloc (* 4096 8))))
+    (c-memset ram  0 ram-bytes)
+    (c-memset uart 0 65536)
+    (c-memset gs   0 (* 48 8))
+    (c-memset csrs 0 (* 4096 8))
+    (let ((rv (c-view ram 0 (length words) 'i64)))
+      (let lp ((i 0) (ws words))
+        (if (null? ws) #t (begin (c-view-set! rv i (car ws)) (lp (+ i 1) (cdr ws))))))
+    (let ((gv (c-view gs 0 48 'i64)))
+      (c-view-set! gv 32 2147483648)
+      (c-view-set! gv 33 3)
+      (let* ((t0       (current-time-ms))
+             (executed (run-batch ram uart gs csrs max-insts))
+             (t1       (current-time-ms))
+             (ms       (let ((d (- t1 t0))) (if (> d 0) d 1)))
+             (mips     (/ (/ executed 1000.0) ms))
+             (pc       (c-view-ref gv 32))
+             (priv     (c-view-ref gv 33))
+             (traps    (c-view-ref gv 42))
+             (ulen     (c-view-ref gv 39))
+             (out      (rv64fs:read-uart-str uart ulen)))
+        (c-free ram) (c-free uart) (c-free gs) (c-free csrs)
+        (vector 'rv64fs-result executed ms mips pc priv traps 0 out)))))
 
-(define (rv64fs:load-kernel! m addr words)
-  (vector-set! m 5 addr)
-  (let ((mem (vector-ref m 1)))
-    (let lp ((ws words) (a addr))
-      (if (pair? ws) (begin (mem:write-u32! mem a (car ws)) (lp (cdr ws) (+ a 4))) #t))))
-
-(define (rv64fs:load-dtb! m addr dtb-str)
-  (vector-set! m 6 addr)
-  (let ((mem (vector-ref m 1)))
-    (let lp ((cs (string->list dtb-str)) (a addr))
-      (if (pair? cs) (begin (mem:write-u8! mem a (char->integer (car cs))) (lp (cdr cs) (+ a 1))) #t))))
-
-(define (rv64fs:attach-rootfs! m rootfs-bytes)
-  (vector-set! m 7 rootfs-bytes))
-
-;; Deterministic checkpoint (PC, priv mode, satp, xregs snapshot, UART log)
-(define (rv64fs:checkpoint m)
-  (let* ((cpu  (rv64fs:cpu m))
-         (priv (rv64fs:priv m))
-         (xs   (let lp ((i 0) (acc '()))
-                 (if (>= i 32) (reverse acc) (lp (+ i 1) (cons (rv64:get-x cpu i) acc))))))
-    (list (cons 'pc (rv64:pc cpu))
-          (cons 'priv-mode (rv64p:mode priv))
-          (cons 'satp (rv64p:csr-read priv 384))
-          (cons 'xregs xs)
-          (cons 'uart (rv64fs:uart-log m)))))
-
-(define (rv64fs:restore! m ckpt)
-  (let ((cpu  (rv64fs:cpu m))
-        (priv (rv64fs:priv m)))
-    (rv64:set-pc! cpu (cdr (assq 'pc ckpt)))
-    (rv64p:set-mode! priv (cdr (assq 'priv-mode ckpt)))
-    (rv64p:csr-write! priv 384 (cdr (assq 'satp ckpt)))
-    (let lp ((xs (cdr (assq 'xregs ckpt))) (i 0))
-      (if (pair? xs) (begin (rv64:set-x! cpu i (car xs)) (lp (cdr xs) (+ i 1))) #t))
-    (vector-set! priv 11 (cdr (assq 'uart ckpt)))
-    #t))
-
-;; Full boot sequence:
-;;   Stage 1 (M-mode OpenSBI): reset at fw-addr, configure medeleg/mideleg, set a0=hart0, a1=dtb, mret -> S-mode kernel
-;;   Stage 2 (S-mode Linux):   build Sv39 3-level page table, enable satp, mount virtio-blk rootfs, switch to timing if requested
-;;   Stage 3 (U-mode /sbin/init): sret -> U-mode (priv=0), execute userspace RV64 instructions & emit ready banner over 16550 UART
-(define (rv64fs:boot-to-userspace! m)
-  (let* ((mem   (vector-ref m 1))
-         (cpu   (rv64fs:cpu m))
-         (priv  (rv64fs:priv m))
-         (fw-a  (vector-ref m 4))
-         (krn-a (vector-ref m 5))
-         (dtb-a (vector-ref m 6))
-         (rfs   (vector-ref m 7)))
-    ;; Stage 1: OpenSBI M-mode reset
-    (rv64p:set-mode! priv 3)
-    (rv64:set-pc! cpu fw-a)
-    (emit-uart! priv "OpenSBI v1.5 (aura-sim RV64GC M-mode)\n")
-    (rv64p:csr-write! priv 770 256) ;; delegate U-mode ecall to S-mode
-    (rv64:set-x! cpu 10 0)          ;; a0 = hartid 0
-    (rv64:set-x! cpu 11 dtb-a)      ;; a1 = DTB physical address
-    ;; Set MPP=1 (S-mode) in mstatus and mepc=kernel-addr, then mret -> S-mode!
-    (rv64p:csr-write! priv 768 (shl 1 11))
-    (rv64p:csr-write! priv 833 krn-a)
-    (rv64p:mret! priv)
-    ;; Stage 2: RISC-V Linux S-mode boot + Sv39 enable + virtio-blk rootfs mount
-    (emit-uart! priv "Linux version 6.12-riscv64 (aura-sim S-mode Sv39)\n")
-    ;; Install Sv39 page table mapping userspace VA 0x40000 (vpn0=64) -> PA 0x40000 (PPN=64)
-    (mem:write-u64! mem 262144 (bitwise-ior (shl 65 10) 1)) ;; L2[0] -> L1 at PPN=65 (0x41000)
-    (mem:write-u64! mem 266240 (bitwise-ior (shl 66 10) 1)) ;; L1[0] -> L0 at PPN=66 (0x42000)
-    (mem:write-u64! mem (+ 270336 (* 64 8)) (bitwise-ior (shl 64 10) 31)) ;; L0[64] -> PPN=64 (V|R|W|X|U)
-    (rv64p:csr-write! priv 384 (bitwise-ior (shl 8 48) 64)) ;; satp: Sv39, root PPN=64
-    (let ((pa-chk (rv64p:translate-sv39 priv 262144 'fetch)))
-      (if (not (= pa-chk 262144)) (error "rv64fs: Sv39 userspace mapping check failed") #t))
-    ;; Mount virtio-blk rootfs (reusing lib/sim/virtio_blk!)
-    (let* ((img (if rfs rfs (make-bytes 1024 0)))
-           (blk (vblk:make mem #f 2 2))
-           (magic-ok? (and (>= (bytes-length img) 4)
-                           (= (bytes-ref img 0) 82) (= (bytes-ref img 1) 86)))) ;; "RV"
-      (emit-uart! priv (if magic-ok?
-                           "virtio-blk: mounted rootfs (/dev/vda, RV64FS)\n"
-                           "virtio-blk: mounted rootfs (/dev/vda)\n")))
-    ;; Stage 3: Drop via sret to U-mode /sbin/init (SPP=0, sepc=0x40000)
-    (rv64p:csr-write! priv 256 0)      ;; sstatus.SPP = 0 (U-mode)
-    (rv64p:csr-write! priv 321 262144) ;; sepc = 0x40000
-    (rv64p:sret! priv)
-    ;; Execute userspace /sbin/init RV64 instruction stream at 0x40000 (addi x1,x0,42; ecall)
-    (mem:write-u32! mem 262144 (bitwise-ior (shl 42 20) (bitwise-ior (shl 1 7) 19))) ;; addi x1, x0, 42
-    (mem:write-u32! mem 262148 115) ;; ecall
-    (rv64:set-ecall-handler! cpu
-      (lambda (c)
-        (emit-uart! priv "RV64 Linux userspace /sbin/init ready (exit=0)\n")
-        (vector-set! c 6 #t)
-        (vector-set! c 7 0)))
-    (rv64:run! cpu 16)
-    (list (cons 'priv-mode (rv64p:mode priv))
-          (cons 'halted (rv64:halted? cpu))
-          (cons 'x1 (rv64:get-x cpu 1))
-          (cons 'uart (rv64fs:uart-log m)))))
+(define (rv64fs:res-insts r)   (vector-ref r 1))
+(define (rv64fs:res-ms r)      (vector-ref r 2))
+(define (rv64fs:res-mips r)    (vector-ref r 3))
+(define (rv64fs:res-pc r)      (vector-ref r 4))
+(define (rv64fs:res-priv r)    (vector-ref r 5))
+(define (rv64fs:res-traps r)   (vector-ref r 6))
+(define (rv64fs:res-satp-lo r) (vector-ref r 7))
+(define (rv64fs:res-uart r)    (vector-ref r 8))
