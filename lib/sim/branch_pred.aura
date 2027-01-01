@@ -1,0 +1,260 @@
+;; lib/sim/branch_pred.aura — Branch predictor strategy slot, baselines (static, bimodal, gshare), BTB & RAS
+;;
+;; Pure Aura, zero third-party dependencies, O(1) fixed-vector hot paths.
+;; Designed to plug cleanly into inorder_core (#16), ooo_core (#20), and runtime hot-swap (#21).
+
+(require "lib/sim/isa" all:)
+(require "lib/sim/inorder_core" all:)
+
+(export sim:bp-module-info
+        bp:make-static-not-taken bp:make-static-btfnt
+        bp:make-bimodal bp:make-gshare
+        bp:make-btb bp:make-ras
+        bp:make-predictor bp:predictor?
+        bp:name bp:predict! bp:update! bp:reset!
+        bp:stats bp:accuracy bp:mpki
+        bp:attach-inorder! bp:swap-strategy!)
+
+(define (sim:bp-module-info)
+  (list "branch_pred" "branch predictor strategy slot with static, bimodal, gshare, BTB and RAS"))
+
+;; ── Fast A64 branch target decoder (for static BTFNT & direct call/ret detection) ──
+(define (bp-decode-direct-target pc word)
+  (let ((op6 (bitwise-and (arithmetic-shift word -26) 63)))
+    (cond
+      ;; B (000101) / BL (100101): imm26
+      ((or (= op6 5) (= op6 37))
+       (let* ((imm26 (bitwise-and word 67108863))
+              (s (if (>= imm26 33554432) (- imm26 67108864) imm26)))
+         (+ pc (* s 4))))
+      ;; B.cond (01010100 in 31..24) or CBZ/CBNZ (x011010x in 31..24): imm19 at 23..5
+      ((or (= (bitwise-and (arithmetic-shift word -24) 255) 84)
+           (= (bitwise-and (arithmetic-shift word -25) 63) 26))
+       (let* ((imm19 (bitwise-and (arithmetic-shift word -5) 524287))
+              (s (if (>= imm19 262144) (- imm19 524288) imm19)))
+         (+ pc (* s 4))))
+      ;; TBZ/TBNZ (x011011x in 31..24): imm14 at 18..5
+      ((= (bitwise-and (arithmetic-shift word -25) 63) 27)
+       (let* ((imm14 (bitwise-and (arithmetic-shift word -5) 16383))
+              (s (if (>= imm14 8192) (- imm14 16384) imm14)))
+         (+ pc (* s 4))))
+      (else #f))))
+
+(define (bp-is-call? word)
+  (or (= (bitwise-and (arithmetic-shift word -26) 63) 37)                   ;; BL
+      (= (bitwise-and (arithmetic-shift word -10) 4194303) 3510208)))       ;; BLR
+
+(define (bp-is-ret? word)
+  (= (bitwise-and (arithmetic-shift word -10) 4194303) 3512256))            ;; RET
+
+(define (bp-is-uncond? word)
+  (let ((op6 (bitwise-and (arithmetic-shift word -26) 63)))
+    (or (= op6 5) (= op6 37)
+        (= (bitwise-and (arithmetic-shift word -25) 127) 107))))            ;; BR/BLR/RET
+
+;; ── BTB (direct-mapped: #(bp-btb mask tags targets)) ──
+(define (bp:make-btb entries)
+  (let ((n (if (> entries 0) entries 256)))
+    (vector 'bp-btb (- n 1) (make-vector n -1) (make-vector n 0))))
+
+(define (btb-lookup btb pc)
+  (let ((idx (bitwise-and (arithmetic-shift pc -2) (vector-ref btb 1))))
+    (if (= (vector-ref (vector-ref btb 2) idx) pc)
+        (vector-ref (vector-ref btb 3) idx)
+        #f)))
+
+(define (btb-update! btb pc target)
+  (let ((idx (bitwise-and (arithmetic-shift pc -2) (vector-ref btb 1))))
+    (vector-set! (vector-ref btb 2) idx pc)
+    (vector-set! (vector-ref btb 3) idx target)))
+
+;; ── RAS (circular return address stack: #(bp-ras cap sp count stack)) ──
+(define (bp:make-ras depth)
+  (let ((n (if (> depth 0) depth 16)))
+    (vector 'bp-ras n 0 0 (make-vector n 0))))
+
+(define (ras-push! ras ret-addr)
+  (let* ((cap (vector-ref ras 1))
+         (sp (vector-ref ras 2))
+         (cnt (vector-ref ras 3))
+         (stk (vector-ref ras 4)))
+    (vector-set! stk sp ret-addr)
+    (vector-set! ras 2 (remainder (+ sp 1) cap))
+    (if (< cnt cap) (vector-set! ras 3 (+ cnt 1)) #f)))
+
+(define (ras-pop! ras)
+  (let ((cnt (vector-ref ras 3)))
+    (if (<= cnt 0)
+        #f
+        (let* ((cap (vector-ref ras 1))
+               (sp (remainder (+ (- (vector-ref ras 2) 1) cap) cap))
+               (stk (vector-ref ras 4)))
+          (vector-set! ras 2 sp)
+          (vector-set! ras 3 (- cnt 1))
+          (vector-ref stk sp)))))
+
+;; ── Strategy implementations: #(bp-strat name dir-predict dir-update reset state) ──
+;; 1. Static always-not-taken
+(define (bp:make-static-not-taken)
+  (vector 'bp-strat 'static-not-taken
+          (lambda (pc word) #f)
+          (lambda (pc taken) #t)
+          (lambda () #t)
+          #f))
+
+;; 2. Static BTFNT (backward taken, forward not-taken)
+(define (bp:make-static-btfnt)
+  (vector 'bp-strat 'static-btfnt
+          (lambda (pc word)
+            (let ((tgt (bp-decode-direct-target pc word)))
+              (and tgt (< tgt pc))))
+          (lambda (pc taken) #t)
+          (lambda () #t)
+          #f))
+
+;; 3. Bimodal (2-bit saturating counters, initialized to weakly taken = 2)
+(define (bp:make-bimodal entries)
+  (let* ((n (if (> entries 0) entries 512))
+         (mask (- n 1))
+         (tbl (make-vector n 2)))
+    (vector 'bp-strat 'bimodal
+            (lambda (pc word)
+              (>= (vector-ref tbl (bitwise-and (arithmetic-shift pc -2) mask)) 2))
+            (lambda (pc taken)
+              (let* ((idx (bitwise-and (arithmetic-shift pc -2) mask))
+                     (v (vector-ref tbl idx)))
+                (vector-set! tbl idx
+                  (if taken
+                      (if (< v 3) (+ v 1) 3)
+                      (if (> v 0) (- v 1) 0)))))
+            (lambda ()
+              (let loop ((i 0))
+                (if (< i n) (begin (vector-set! tbl i 2) (loop (+ i 1))) #t)))
+            tbl)))
+
+;; 4. Gshare (global history XOR pc>>2 indexing 2-bit saturating counters)
+(define (bp:make-gshare entries ghr-bits)
+  (let* ((n (if (> entries 0) entries 1024))
+         (mask (- n 1))
+         (ghr-mask (- (arithmetic-shift 1 (if (> ghr-bits 0) ghr-bits 8)) 1))
+         (tbl (make-vector n 2))
+         (ghr (vector 0)))
+    (vector 'bp-strat 'gshare
+            (lambda (pc word)
+              (let ((idx (bitwise-and (bitwise-xor (arithmetic-shift pc -2) (vector-ref ghr 0)) mask)))
+                (>= (vector-ref tbl idx) 2)))
+            (lambda (pc taken)
+              (let* ((g (vector-ref ghr 0))
+                     (idx (bitwise-and (bitwise-xor (arithmetic-shift pc -2) g) mask))
+                     (v (vector-ref tbl idx)))
+                (vector-set! tbl idx
+                  (if taken
+                      (if (< v 3) (+ v 1) 3)
+                      (if (> v 0) (- v 1) 0)))
+                (vector-set! ghr 0
+                  (bitwise-and (+ (arithmetic-shift g 1) (if taken 1 0)) ghr-mask))))
+            (lambda ()
+              (vector-set! ghr 0 0)
+              (let loop ((i 0))
+                (if (< i n) (begin (vector-set! tbl i 2) (loop (+ i 1))) #t)))
+            (cons tbl ghr))))
+
+;; ── Predictor container with BTB + RAS + accuracy/MPKI stats ──
+;; #(bp-pred strat btb ras stats-vec last-pred-table)
+;; stats-vec: #(0:lookups 1:correct 2:mispredicts 3:btb-hits 4:ras-hits)
+(define (bp:make-predictor strat btb-entries ras-depth)
+  (vector 'bp-pred
+          strat
+          (bp:make-btb btb-entries)
+          (bp:make-ras ras-depth)
+          (vector 0 0 0 0 0)
+          (hash)))
+
+(define (bp:predictor? x)
+  (and (vector? x) (= (vector-length x) 6) (eq? (vector-ref x 0) 'bp-pred)))
+
+(define (bp:name p) (vector-ref (vector-ref p 1) 1))
+
+(define (bp:swap-strategy! p new-strat)
+  (vector-set! p 1 new-strat)
+  p)
+
+(define (bp:reset! p)
+  ((vector-ref (vector-ref p 1) 4))
+  (let ((st (vector-ref p 4)))
+    (vector-set! st 0 0) (vector-set! st 1 0) (vector-set! st 2 0)
+    (vector-set! st 3 0) (vector-set! st 4 0))
+  #t)
+
+(define (bp:predict! p pc word)
+  (let* ((strat (vector-ref p 1))
+         (btb (vector-ref p 2))
+         (ras (vector-ref p 3))
+         (st (vector-ref p 4))
+         (lpt (vector-ref p 5))
+         (fallthrough (+ pc 4))
+         (call? (bp-is-call? word))
+         (ret? (bp-is-ret? word))
+         (uncond? (bp-is-uncond? word))
+         (taken? (if uncond? #t ((vector-ref strat 2) pc word))))
+    (vector-set! st 0 (+ (vector-ref st 0) 1))
+    (if call? (ras-push! ras fallthrough) #f)
+    (let ((target
+           (if (not taken?)
+               fallthrough
+               (if ret?
+                   (let ((r (ras-pop! ras)))
+                     (if r
+                         (begin (vector-set! st 4 (+ (vector-ref st 4) 1)) r)
+                         (let ((b (btb-lookup btb pc)))
+                           (if b (begin (vector-set! st 3 (+ (vector-ref st 3) 1)) b) fallthrough))))
+                   (let ((b (btb-lookup btb pc)))
+                     (if b
+                         (begin (vector-set! st 3 (+ (vector-ref st 3) 1)) b)
+                         (let ((dt (bp-decode-direct-target pc word)))
+                           (if dt dt fallthrough))))))))
+      (hash-set! lpt pc (cons taken? target))
+      (cons taken? target))))
+
+(define (bp:update! p pc taken? actual-target is-call? is-ret?)
+  (let* ((strat (vector-ref p 1))
+         (btb (vector-ref p 2))
+         (st (vector-ref p 4))
+         (lpt (vector-ref p 5))
+         (prev (hash-ref lpt pc #f)))
+    ((vector-ref strat 3) pc taken?)
+    (if taken? (btb-update! btb pc actual-target) #f)
+    (if prev
+        (if (and (eq? (car prev) taken?) (= (cdr prev) actual-target))
+            (vector-set! st 1 (+ (vector-ref st 1) 1))
+            (vector-set! st 2 (+ (vector-ref st 2) 1)))
+        #f)
+    #t))
+
+(define (bp:accuracy p)
+  (let* ((st (vector-ref p 4))
+         (tot (+ (vector-ref st 1) (vector-ref st 2))))
+    (if (> tot 0) (/ (* (vector-ref st 1) 1.0) tot) 1.0)))
+
+(define (bp:mpki p committed-insts)
+  (let ((st (vector-ref p 4)))
+    (if (> committed-insts 0)
+        (/ (* (vector-ref st 2) 1000.0) committed-insts)
+        0.0)))
+
+(define (bp:stats p committed-insts)
+  (let ((st (vector-ref p 4)))
+    (list (cons 'strategy (bp:name p))
+          (cons 'lookups (vector-ref st 0))
+          (cons 'correct (vector-ref st 1))
+          (cons 'mispredicts (vector-ref st 2))
+          (cons 'accuracy (bp:accuracy p))
+          (cons 'mpki (bp:mpki p committed-insts))
+          (cons 'btb-hits (vector-ref st 3))
+          (cons 'ras-hits (vector-ref st 4)))))
+
+(define (bp:attach-inorder! core p)
+  (inorder:set-predictor! core
+    (lambda (pc word) (bp:predict! p pc word))
+    (lambda (pc taken target is-call is-ret) (bp:update! p pc taken target is-call is-ret)))
+  p)
