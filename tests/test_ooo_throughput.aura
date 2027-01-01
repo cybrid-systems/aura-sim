@@ -1,0 +1,47 @@
+;; tests/test_ooo_throughput.aura — Verify #78 Detailed OOO Throughput Optimization & Exact Semantics
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+
+(test:begin "test_ooo_throughput")
+
+(define *words*
+  (list 3531610368 3531603969 2432697410 2432697443 2432697476
+        2332033057 4043310080 1426063201 3556769793))
+
+(test:case "detailed-ooo-throughput-and-exactness"
+  (lambda ()
+    (sim:reset! 1) (bus:reset-ids!)
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (bp  (bp:make-predictor (bp:make-bimodal 64) 64 8))
+           (cfg (ooo:default-config)))
+      (let lp ((xs *words*) (a 4096))
+        (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (lp (cdr xs) (+ a 4))) #t))
+      (cpu:set-pc! cpu 4096)
+      (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+      (let* ((core (ooo:make cpu cfg)))
+        (ooo:set-predictor! core bp)
+        (ooo:attach-default-memory! core)
+        (let* ((t0 (current-time-ms)))
+          (ooo:run! core 5000)
+          (let* ((dt   (- (current-time-ms) t0))
+                 (st   (ooo:stats-summary core))
+                 (inst (cdr (assq 'committed st)))
+                 (cyc  (cdr (assq 'cycles st)))
+                 (ipc  (cdr (assq 'ipc st)))
+                 (ips  (if (> dt 0) (quotient (* inst 1000) dt) 0))
+                 (cps  (if (> dt 0) (quotient (* cyc  1000) dt) 0)))
+            (test:assert-eq 20100 (cpu:get-x-lo cpu 1) "Exact sum(1..200) = 20100")
+            (test:assert-eq 200   (cpu:get-x-lo cpu 2) "Exact x2 = 200")
+            (test:assert-eq 1203  inst                 "Exact 1203 committed instructions")
+            (test:assert-true (> ipc 2.5)              "4-way ILP IPC > 2.5")
+            (test:assert-true (> ips 1350)             "Optimized OOO throughput > 1,350 inst/s (faster than 1,247 baseline)")
+            (display (list 'BENCH_OOO_OPT 'insts inst 'cycles cyc 'ipc ipc 'ms dt 'inst/s ips 'cycles/s cps))
+            (newline)))))))
+
+(test:finish)

@@ -993,32 +993,47 @@
 ;; Fetch / Decode / Execute Loop (with optional #15 decode cache & #14 trace)
 ;; ══════════════════════════════════════════════════════════════════════
 
+(define (cpu-step-slow! c pc mem dc)
+  (let* ((entry (if dc ((vector-ref dc 1) dc pc mem) #f))
+         (word (if entry (vector-ref entry 0) (mem:read-u32 mem pc)))
+         (d (if entry (vector-ref entry 1) (isa:decode word)))
+         (handler (if entry (vector-ref entry 2) (if d (hash-ref *a64-exec-table* (isa:decoded-semantics d) #f) #f))))
+    (if (not d)
+        (begin
+          (cpu-raise-exception! c 'undefined-instruction pc word "undefined A64 instruction")
+          #f)
+        (if (not handler)
+            (begin
+              (cpu-raise-exception! c 'unimplemented-instruction pc word (isa:decoded-name d))
+              #f)
+            (begin
+              (vector-set! c 3 (+ pc 4))
+              (handler c d pc word)
+              (vector-set! c 8 (+ (vector-ref c 8) 1))
+              (let ((tf (vector-ref c 10)))
+                (if tf (tf pc word c) #f))
+              (not (vector-ref c 6)))))))
+
 (define (cpu:step! c)
   (if (vector-ref c 6)
       #f
       (let* ((pc (vector-ref c 3))
              (mem (vector-ref c 5))
              (dc (vector-ref c 11))
-             (entry (if dc ((vector-ref dc 1) dc pc mem) #f))
-             (word (if entry (vector-ref entry 0) (mem:read-u32 mem pc)))
-             (d (if entry (vector-ref entry 1) (isa:decode word)))
-             (handler (if entry (vector-ref entry 2) (if d (hash-ref *a64-exec-table* (isa:decoded-semantics d) #f) #f))))
-        (if (not d)
-            (begin
-              (cpu-raise-exception! c 'undefined-instruction pc word "undefined A64 instruction")
-              #f)
-            (if (not handler)
-                (begin
-                  (cpu-raise-exception! c 'unimplemented-instruction pc word (isa:decoded-name d))
-                  #f)
-                (begin
-                  ;; Default next PC = pc + 4 (branch handlers override PC)
-                  (vector-set! c 3 (+ pc 4))
-                  (handler c d pc word)
-                  (vector-set! c 8 (+ (vector-ref c 8) 1))
-                  (let ((tf (vector-ref c 10)))
-                    (if tf (tf pc word c) #f))
-                  (not (vector-ref c 6))))))))
+             (tf (vector-ref c 10)))
+        (if (and dc (not tf) (= (vector-ref mem 3) (vector-ref dc 5)))
+            (let ((idx (bitwise-and (arithmetic-shift pc -2) (vector-ref dc 2))))
+              (if (= (vector-ref (vector-ref dc 3) idx) pc)
+                  (let ((cfn (vector-ref (vector-ref dc 9) idx)))
+                    (if cfn
+                        (let ((npc (cfn c (vector-ref c 1) (vector-ref c 2))))
+                          (if (>= npc 0) (vector-set! c 3 npc) #f)
+                          (vector-set! c 8 (+ (vector-ref c 8) 1))
+                          (vector-set! dc 6 (+ (vector-ref dc 6) 1))
+                          (not (vector-ref c 6)))
+                        (cpu-step-slow! c pc mem dc)))
+                  (cpu-step-slow! c pc mem dc)))
+            (cpu-step-slow! c pc mem dc)))))
 
 (define (cpu:run! c max-steps)
   (let ((dc (vector-ref c 11))

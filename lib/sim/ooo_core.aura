@@ -17,6 +17,19 @@
 (require "lib/sim/cpu_a64_ext" all:)
 (require "lib/sim/inorder_core" all:)
 (require "lib/sim/branch_pred" all:)
+(require "lib/sim/decode_cache" all:)
+
+;; Direct-mapped 512-entry instruction-word -> uop cache (classification is a pure function of the 32-bit word!)
+(define *ooo-uop-words* (make-vector 512 -1))
+(define *ooo-uop-vals*  (make-vector 512 #f))
+(define (ooo-classify-cached word)
+  (let ((idx (bitwise-and (bitwise-xor word (arithmetic-shift word -11)) 511)))
+    (if (= (vector-ref *ooo-uop-words* idx) word)
+        (vector-ref *ooo-uop-vals* idx)
+        (let ((u (ooo-classify-cached word)))
+          (vector-set! *ooo-uop-words* idx word)
+          (vector-set! *ooo-uop-vals* idx u)
+          u))))
 
 (export sim:ooo-module-info
         ooo:default-config ooo:make ooo:core?
@@ -91,6 +104,7 @@
   (let* ((c (make-vector 24 #f))
          (pr (make-vector 256 #t)))
     (vector-set! c 0 'ooo-core)
+    (if (not (vector-ref cpu 11)) (dcache:attach! cpu (dcache:make 1024)) #f)
     (vector-set! c 1 cpu)
     (vector-set! c 2 (if cfg cfg (ooo:default-config)))
     (vector-set! c 3 (cpu:pc cpu))
@@ -190,17 +204,19 @@
          (ref (vector-ref c 13)))
     (vector-set! c 16 now)
 
-    ;; 1. Complete ALU/MUL instructions whose ready-tick <= now
-    (for-each
-      (lambda (re)
-        (if (and (vector-ref re 9) (not (vector-ref re 11)) (not (vector-ref re 14))
-                 (>= (vector-ref re 10) 0) (<= (vector-ref re 10) now))
-            (begin
-              (vector-set! re 11 #t)
-              (let ((dp (vector-ref re 5)))
-                (if (>= dp 0) (vector-set! pr dp #t) #f)))
-            #f))
-      (vector-ref c 5))
+    ;; 1. Complete ALU/MUL instructions whose ready-tick <= now (zero-alloc loop)
+    (let comp-loop ((xs (vector-ref c 5)))
+      (if (null? xs)
+          #f
+          (let ((re (car xs)))
+            (if (and (vector-ref re 9) (not (vector-ref re 11)) (not (vector-ref re 14))
+                     (>= (vector-ref re 10) 0) (<= (vector-ref re 10) now))
+                (begin
+                  (vector-set! re 11 #t)
+                  (let ((dp (vector-ref re 5)))
+                    (if (>= dp 0) (vector-set! pr dp #t) #f)))
+                #f)
+            (comp-loop (cdr xs)))))
 
     ;; 2. In-order ROB commit (up to width instructions per cycle)
     (let commit-loop ((k 0) (flushed? #f))
@@ -256,73 +272,68 @@
                           (commit-loop (+ k 1) #t))
                         (commit-loop (+ k 1) #f)))))))))
 
-    ;; 3. Out-of-order Issue & Execute (scan ROB/IQ for ready unissued uops)
-    (let ((alu-used (vector 0))
-          (mul-used (vector 0))
-          (mem-used (vector 0)))
-      (for-each
-        (lambda (re)
-          (if (not (vector-ref re 9))
-              (let* ((ps1 (vector-ref re 7))
-                     (ps2 (vector-ref re 8))
-                     (r1 (or (< ps1 0) (vector-ref pr ps1)))
-                     (r2 (or (< ps2 0) (vector-ref pr ps2))))
-                (if (and r1 r2)
-                    (let* ((u (vector-ref re 3))
-                           (is-mem? (vector-ref re 14))
-                           (kind (vector-ref u 7)))
-                      (cond
-                        (is-mem?
-                         (if (< (vector-ref mem-used 0) mem-cap)
-                             (let* ((is-st? (vector-ref u 4))
-                                    (addr (vector-ref re 15))
-                                    (le (vector re is-st? addr #f #f)))
-                               (vector-set! mem-used 0 (+ (vector-ref mem-used 0) 1))
-                               (vector-set! re 9 #t)
-                               (vector-set! c 23 (+ (vector-ref c 23) 1))
-                               (vector-set! c 12 (append (vector-ref c 12) (list le)))
-                               (if is-st?
-                                   ;; Store completes in LSQ in 1 cycle & sends write on bus
-                                   (begin
-                                     (vector-set! le 3 #t)
-                                     (vector-set! re 11 #t)
-                                     (vector-set! c 21 (+ (vector-ref c 21) 1))
-                                     (bus:send! (vector-ref c 11)
-                                       (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f 'store)))
-                                   ;; Load: check LSQ store-to-load forwarding first!
-                                   (let ((fwd (lsq-find-older-store (vector-ref c 12) (vector-ref re 0) addr)))
-                                     (if fwd
-                                         (begin
-                                           (vector-set! le 3 #t)
-                                           (vector-set! le 4 #t)
-                                           (vector-set! re 11 #t)
-                                           (let ((dp (vector-ref re 5)))
-                                             (if (>= dp 0) (vector-set! pr dp #t) #f))
-                                           (vector-set! c 20 (+ (vector-ref c 20) 1)))
-                                         (begin
-                                           (vector-set! c 21 (+ (vector-ref c 21) 1))
-                                           (bus:send! (vector-ref c 11)
-                                             (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f le)))))))
-                             #f))
-                        ((eq? kind 'mul)
-                         (if (< (vector-ref mul-used 0) mul-cap)
-                             (begin
-                               (vector-set! mul-used 0 (+ (vector-ref mul-used 0) 1))
-                               (vector-set! re 9 #t)
-                               (vector-set! re 10 (+ now mul-lat))
-                               (vector-set! c 23 (+ (vector-ref c 23) 1)))
-                             #f))
-                        (else
-                         (if (< (vector-ref alu-used 0) alu-cap)
-                             (begin
-                               (vector-set! alu-used 0 (+ (vector-ref alu-used 0) 1))
-                               (vector-set! re 9 #t)
-                               (vector-set! re 10 (+ now 1))
-                               (vector-set! c 23 (+ (vector-ref c 23) 1)))
-                             #f))))
-                    #f))
-              #f))
-        (vector-ref c 5)))
+    ;; 3. Out-of-order Issue & Execute (zero-alloc scan of ROB/IQ for ready unissued uops)
+    (let iss-loop ((xs (vector-ref c 5)) (alu-used 0) (mul-used 0) (mem-used 0))
+      (if (null? xs)
+          #f
+          (let ((re (car xs)))
+            (if (vector-ref re 9)
+                (iss-loop (cdr xs) alu-used mul-used mem-used)
+                (let* ((ps1 (vector-ref re 7))
+                       (ps2 (vector-ref re 8)))
+                  (if (and (or (< ps1 0) (vector-ref pr ps1))
+                           (or (< ps2 0) (vector-ref pr ps2)))
+                      (let* ((u (vector-ref re 3))
+                             (is-mem? (vector-ref re 14))
+                             (kind (vector-ref u 7)))
+                        (cond
+                          (is-mem?
+                           (if (< mem-used mem-cap)
+                               (let* ((is-st? (vector-ref u 4))
+                                      (addr (vector-ref re 15))
+                                      (le (vector re is-st? addr #f #f)))
+                                 (vector-set! re 9 #t)
+                                 (vector-set! c 23 (+ (vector-ref c 23) 1))
+                                 (vector-set! c 12 (append (vector-ref c 12) (list le)))
+                                 (if is-st?
+                                     (begin
+                                       (vector-set! le 3 #t)
+                                       (vector-set! re 11 #t)
+                                       (vector-set! c 21 (+ (vector-ref c 21) 1))
+                                       (bus:send! (vector-ref c 11)
+                                         (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f 'store)))
+                                     (let ((fwd (lsq-find-older-store (vector-ref c 12) (vector-ref re 0) addr)))
+                                       (if fwd
+                                           (begin
+                                             (vector-set! le 3 #t)
+                                             (vector-set! le 4 #t)
+                                             (vector-set! re 11 #t)
+                                             (let ((dp (vector-ref re 5)))
+                                               (if (>= dp 0) (vector-set! pr dp #t) #f))
+                                             (vector-set! c 20 (+ (vector-ref c 20) 1)))
+                                           (begin
+                                             (vector-set! c 21 (+ (vector-ref c 21) 1))
+                                             (bus:send! (vector-ref c 11)
+                                               (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f le))))))
+                                 (iss-loop (cdr xs) alu-used mul-used (+ mem-used 1)))
+                               (iss-loop (cdr xs) alu-used mul-used mem-used)))
+                          ((eq? kind 'mul)
+                           (if (< mul-used mul-cap)
+                               (begin
+                                 (vector-set! re 9 #t)
+                                 (vector-set! re 10 (+ now mul-lat))
+                                 (vector-set! c 23 (+ (vector-ref c 23) 1))
+                                 (iss-loop (cdr xs) alu-used (+ mul-used 1) mem-used))
+                               (iss-loop (cdr xs) alu-used mul-used mem-used)))
+                          (else
+                           (if (< alu-used alu-cap)
+                               (begin
+                                 (vector-set! re 9 #t)
+                                 (vector-set! re 10 (+ now 1))
+                                 (vector-set! c 23 (+ (vector-ref c 23) 1))
+                                 (iss-loop (cdr xs) (+ alu-used 1) mul-used mem-used))
+                               (iss-loop (cdr xs) alu-used mul-used mem-used)))))
+                      (iss-loop (cdr xs) alu-used mul-used mem-used)))))))
 
     ;; 4. Fetch + Rename + Dispatch (up to width instructions per cycle)
     (if (not (cpu:halted? cpu))
