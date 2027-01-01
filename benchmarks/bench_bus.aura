@@ -1,0 +1,37 @@
+;; benchmarks/bench_bus.aura — aura bus 事务吞吐基准（txns/sec）
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(define (run-bus-bench n-txns)
+  (sim:reset! 1)
+  (bus:reset-ids!)
+  (let ((completed 0)
+        (p-m #f)
+        (p-s #f))
+    (set! p-m (bus:make-port "bench.m" 'master 'req 48 64 1
+                (lambda (tick resp)
+                  (set! completed (+ completed 1))
+                  (if (< completed n-txns)
+                      (bus:send! p-m (bus:make-txn 'read (* completed 64) 64 "bench.m" "bench.s" 0 #f #f))
+                      '()))))
+    (set! p-s (bus:make-port "bench.s" 'slave 'req 48 64 1
+                (lambda (tick req)
+                  (bus:respond! p-s req 0 #f))))
+    (bus:connect p-m p-s 4 64)
+    ;; Kick off 16 in-flight transactions
+    (let ((i 0))
+      (while (< i 16)
+        (bus:send! p-m (bus:make-txn 'read (* i 64) 64 "bench.m" "bench.s" 0 #f #f))
+        (set! i (+ i 1))))
+    (let ((t0 (monotonic-ms)))
+      (sim:run -1)
+      (let* ((t1 (monotonic-ms))
+             (dt (if (> (- t1 t0) 0) (- t1 t0) 1))
+             (tps (quotient (* completed 1000) dt)))
+        (display "bench_bus: roundtrips=") (display completed)
+        (display " total_txns=") (display (* completed 2))
+        (display " ms=") (display dt)
+        (display " txns/sec=") (display (* tps 2))
+        (newline)))))
+
+(run-bus-bench 2500)

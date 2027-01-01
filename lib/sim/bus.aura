@@ -1,5 +1,248 @@
-;; lib/sim/bus.aura — aura bus transaction interconnect
-(export sim:bus-module-info)
+;; lib/sim/bus.aura — aura bus：带时间戳事务、类型化端口、链路延迟与带宽模型
+;;
+;; 注意：本模块是仿真时钟上的组件事务互联总线（aura bus），
+;; 与 Aura 标准库的本机多进程工具总线 std/bus 职责完全不同，不依赖宿主套接字。
+;;
+;; 性能设计：
+;;   - 事务采用定长 11 槽 vector，字段访问全为 O(1) vector-ref
+;;   - 端口、链路均为定长 vector，连接时预注册整数 kernel handler 槽位，热路径零哈希查找
+
+(require "lib/sim/kernel" all:)
+
+(export sim:bus-module-info
+        bus:reset-ids! bus:next-txn-id!
+        bus:make-txn bus:make-response bus:txn?
+        txn:id txn:kind txn:addr txn:size txn:src txn:dst
+        txn:issue-tick txn:qos txn:payload txn:meta
+        bus:make-port bus:port? port:name port:role port:kind
+        port:addr-width port:data-width port:protocol-version
+        port:set-handler! port:link
+        bus:connect bus:link? link:latency link:bandwidth
+        link:sent-count link:recv-count
+        bus:send! bus:respond!)
 
 (define (sim:bus-module-info)
-  (list "bus" "aura bus transaction interconnect"))
+  (list "bus" "aura bus transaction interconnect (typed ports, latency/bandwidth)"))
+
+;; ── Transaction ID generator ──
+(define *bus-next-txn-id* 1)
+
+(define (bus:reset-ids!)
+  (set! *bus-next-txn-id* 1)
+  #t)
+
+(define (bus:next-txn-id!)
+  (let ((id *bus-next-txn-id*))
+    (set! *bus-next-txn-id* (+ id 1))
+    id))
+
+;; ── Immutable transaction record (11-slot vector) ──
+;; 0: 'sim-txn  1: id  2: kind  3: addr  4: size  5: src
+;; 6: dst       7: issue-tick   8: qos   9: payload  10: meta
+(define (bus:make-txn kind addr size src dst qos payload meta)
+  (let ((v (make-vector 11 #f)))
+    (vector-set! v 0 'sim-txn)
+    (vector-set! v 1 (bus:next-txn-id!))
+    (vector-set! v 2 kind)
+    (vector-set! v 3 addr)
+    (vector-set! v 4 size)
+    (vector-set! v 5 src)
+    (vector-set! v 6 dst)
+    (vector-set! v 7 (sim:now))
+    (vector-set! v 8 qos)
+    (vector-set! v 9 payload)
+    (vector-set! v 10 meta)
+    v))
+
+(define (bus:make-response req-txn payload meta)
+  (let ((v (make-vector 11 #f)))
+    (vector-set! v 0 'sim-txn)
+    (vector-set! v 1 (vector-ref req-txn 1))
+    (vector-set! v 2 'resp)
+    (vector-set! v 3 (vector-ref req-txn 3))
+    (vector-set! v 4 (vector-ref req-txn 4))
+    (vector-set! v 5 (vector-ref req-txn 6))
+    (vector-set! v 6 (vector-ref req-txn 5))
+    (vector-set! v 7 (sim:now))
+    (vector-set! v 8 (vector-ref req-txn 8))
+    (vector-set! v 9 payload)
+    (vector-set! v 10 meta)
+    v))
+
+(define (bus:txn? x) (and (vector? x) (= (vector-length x) 11) (eq? (vector-ref x 0) 'sim-txn)))
+(define (txn:id t) (vector-ref t 1))
+(define (txn:kind t) (vector-ref t 2))
+(define (txn:addr t) (vector-ref t 3))
+(define (txn:size t) (vector-ref t 4))
+(define (txn:src t) (vector-ref t 5))
+(define (txn:dst t) (vector-ref t 6))
+(define (txn:issue-tick t) (vector-ref t 7))
+(define (txn:qos t) (vector-ref t 8))
+(define (txn:payload t) (vector-ref t 9))
+(define (txn:meta t) (vector-ref t 10))
+
+;; ── Typed port (10-slot vector) ──
+;; 0: 'sim-port  1: name  2: role (master|slave|peer)  3: kind (req|resp|snoop|dma|cmd)
+;; 4: addr-width  5: data-width  6: protocol-version
+;; 7: on-recv handler (lambda (tick txn) ...)
+;; 8: attached link (#f until connected)
+;; 9: side (0 for port-a, 1 for port-b on link)
+(define (bus-valid-role? r)
+  (or (eq? r 'master) (eq? r 'slave) (eq? r 'peer)))
+
+(define (bus-valid-kind? k)
+  (or (eq? k 'req) (eq? k 'resp) (eq? k 'snoop) (eq? k 'dma) (eq? k 'cmd)))
+
+(define (bus:make-port name role kind addr-width data-width protocol-version on-recv)
+  (if (not (bus-valid-role? role))
+      (error (string-append "bus:make-port (" name "): invalid role " (symbol->string role)))
+      '())
+  (if (not (bus-valid-kind? kind))
+      (error (string-append "bus:make-port (" name "): invalid kind " (symbol->string kind)))
+      '())
+  (if (<= addr-width 0)
+      (error (string-append "bus:make-port (" name "): addr-width must be > 0"))
+      '())
+  (if (<= data-width 0)
+      (error (string-append "bus:make-port (" name "): data-width must be > 0"))
+      '())
+  (let ((p (make-vector 10 #f)))
+    (vector-set! p 0 'sim-port)
+    (vector-set! p 1 name)
+    (vector-set! p 2 role)
+    (vector-set! p 3 kind)
+    (vector-set! p 4 addr-width)
+    (vector-set! p 5 data-width)
+    (vector-set! p 6 protocol-version)
+    (vector-set! p 7 on-recv)
+    (vector-set! p 8 #f)
+    (vector-set! p 9 0)
+    p))
+
+(define (bus:port? x) (and (vector? x) (= (vector-length x) 10) (eq? (vector-ref x 0) 'sim-port)))
+(define (port:name p) (vector-ref p 1))
+(define (port:role p) (vector-ref p 2))
+(define (port:kind p) (vector-ref p 3))
+(define (port:addr-width p) (vector-ref p 4))
+(define (port:data-width p) (vector-ref p 5))
+(define (port:protocol-version p) (vector-ref p 6))
+(define (port:set-handler! p fn) (vector-set! p 7 fn) p)
+(define (port:link p) (vector-ref p 8))
+
+;; ── Link (13-slot vector) ──
+;; 0: 'sim-link  1: port-a  2: port-b  3: latency  4: bandwidth (bytes/tick)
+;; 5: next-free-a->b  6: next-free-b->a
+;; 7: deliver-to-b handler-id  8: deliver-to-a handler-id
+;; 9: sent-count  10: recv-count  11: total-wire-latency  12: ext-backpressure (#f or bp vector)
+(define (bus-roles-compatible? ra rb)
+  (or (and (eq? ra 'master) (eq? rb 'slave))
+      (and (eq? ra 'slave) (eq? rb 'master))
+      (and (eq? ra 'peer) (eq? rb 'peer))))
+
+(define (bus:connect port-a port-b latency bandwidth)
+  (if (not (and (bus:port? port-a) (bus:port? port-b)))
+      (error "bus:connect: both endpoints must be ports")
+      '())
+  (let ((na (vector-ref port-a 1))
+        (nb (vector-ref port-b 1)))
+    (if (not (bus-roles-compatible? (vector-ref port-a 2) (vector-ref port-b 2)))
+        (error (string-append "bus:connect (" na " <-> " nb "): incompatible port roles "
+                              (symbol->string (vector-ref port-a 2)) " and "
+                              (symbol->string (vector-ref port-b 2))))
+        '())
+    (if (not (eq? (vector-ref port-a 3) (vector-ref port-b 3)))
+        (error (string-append "bus:connect (" na " <-> " nb "): port kind mismatch "
+                              (symbol->string (vector-ref port-a 3)) " vs "
+                              (symbol->string (vector-ref port-b 3))))
+        '())
+    (if (not (= (vector-ref port-a 4) (vector-ref port-b 4)))
+        (error (string-append "bus:connect (" na " <-> " nb "): addr-width mismatch "
+                              (number->string (vector-ref port-a 4)) " vs "
+                              (number->string (vector-ref port-b 4))))
+        '())
+    (if (not (= (vector-ref port-a 5) (vector-ref port-b 5)))
+        (error (string-append "bus:connect (" na " <-> " nb "): data-width mismatch "
+                              (number->string (vector-ref port-a 5)) " vs "
+                              (number->string (vector-ref port-b 5))))
+        '())
+    (if (not (= (vector-ref port-a 6) (vector-ref port-b 6)))
+        (error (string-append "bus:connect (" na " <-> " nb "): protocol-version mismatch "
+                              (number->string (vector-ref port-a 6)) " vs "
+                              (number->string (vector-ref port-b 6))))
+        '())
+    (if (< latency 0)
+        (error (string-append "bus:connect (" na " <-> " nb "): latency must be >= 0"))
+        '())
+    (if (<= bandwidth 0)
+        (error (string-append "bus:connect (" na " <-> " nb "): bandwidth must be > 0"))
+        '())
+    (let ((lnk (make-vector 13 #f)))
+      (vector-set! lnk 0 'sim-link)
+      (vector-set! lnk 1 port-a)
+      (vector-set! lnk 2 port-b)
+      (vector-set! lnk 3 latency)
+      (vector-set! lnk 4 bandwidth)
+      (vector-set! lnk 5 0)
+      (vector-set! lnk 6 0)
+      ;; Pre-register integer handler slots for zero-overhead dispatch
+      (vector-set! lnk 7
+        (sim:register-handler!
+          (lambda (tick txn)
+            (vector-set! lnk 10 (+ (vector-ref lnk 10) 1))
+            (let ((h (vector-ref port-b 7)))
+              (if h (h tick txn) '())))))
+      (vector-set! lnk 8
+        (sim:register-handler!
+          (lambda (tick txn)
+            (vector-set! lnk 10 (+ (vector-ref lnk 10) 1))
+            (let ((h (vector-ref port-a 7)))
+              (if h (h tick txn) '())))))
+      (vector-set! lnk 9 0)
+      (vector-set! lnk 10 0)
+      (vector-set! lnk 11 0)
+      (vector-set! lnk 12 #f)
+      (vector-set! port-a 8 lnk)
+      (vector-set! port-a 9 0)
+      (vector-set! port-b 8 lnk)
+      (vector-set! port-b 9 1)
+      lnk)))
+
+(define (bus:link? x) (and (vector? x) (= (vector-length x) 13) (eq? (vector-ref x 0) 'sim-link)))
+(define (link:latency lnk) (vector-ref lnk 3))
+(define (link:bandwidth lnk) (vector-ref lnk 4))
+(define (link:sent-count lnk) (vector-ref lnk 9))
+(define (link:recv-count lnk) (vector-ref lnk 10))
+
+;; Serialization ticks = ceil(size / bandwidth) when size > 0, else 0
+(define (bus-ser-ticks size bw)
+  (if (<= size 0)
+      0
+      (quotient (+ size (- bw 1)) bw)))
+
+;; Send transaction from port out across its attached link
+(define (bus:send! from-port txn)
+  (let ((lnk (vector-ref from-port 8)))
+    (if (not lnk)
+        (error (string-append "bus:send!: port " (vector-ref from-port 1) " is not connected"))
+        '())
+    (let* ((side (vector-ref from-port 9))
+           (now (sim:now))
+           (lat (vector-ref lnk 3))
+           (bw (vector-ref lnk 4))
+           (nf-slot (if (= side 0) 5 6))
+           (handler-id (if (= side 0) (vector-ref lnk 7) (vector-ref lnk 8)))
+           (start-tick (let ((nf (vector-ref lnk nf-slot)))
+                         (if (> nf now) nf now)))
+           (ser (bus-ser-ticks (vector-ref txn 4) bw))
+           (wire-done (+ start-tick ser))
+           (arrive-tick (+ wire-done lat))
+           (prio (- 0 (vector-ref txn 8))))
+      (vector-set! lnk nf-slot wire-done)
+      (vector-set! lnk 9 (+ (vector-ref lnk 9) 1))
+      (vector-set! lnk 11 (+ (vector-ref lnk 11) (- arrive-tick now)))
+      (sim:schedule-at-prio arrive-tick prio handler-id txn)
+      arrive-tick)))
+
+(define (bus:respond! from-port req-txn payload meta)
+  (let ((resp (bus:make-response req-txn payload meta)))
+    (bus:send! from-port resp)))

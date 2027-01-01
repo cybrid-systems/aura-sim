@@ -1,0 +1,71 @@
+;; tests/test_bus.aura — aura bus 事务、类型化端口与链路延迟/带宽测试
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(test:begin "bus")
+
+(test:case "request-response-and-link-latency"
+  (lambda ()
+    (sim:reset! 1)
+    (bus:reset-ids!)
+    (let ((master-log '())
+          (slave-log '())
+          (p-m #f)
+          (p-s #f))
+      (set! p-m (bus:make-port "core0.dmem" 'master 'req 48 64 1
+                  (lambda (tick txn)
+                    (set! master-log (cons (list tick (txn:id txn) (txn:kind txn) (txn:payload txn)) master-log)))))
+      (set! p-s (bus:make-port "mem0.req" 'slave 'req 48 64 1
+                  (lambda (tick txn)
+                    (set! slave-log (cons (list tick (txn:id txn) (txn:kind txn) (txn:addr txn)) slave-log))
+                    ;; Memory processes in 0 extra cycles and responds back over the same link
+                    (bus:respond! p-s txn (+ (txn:addr txn) 100) 'mem-ok))))
+      ;; latency=5 ticks, bandwidth=64 bytes/tick (64B txn -> 1 tick serialization + 5 ticks latency = 6 ticks one-way)
+      (let ((lnk (bus:connect p-m p-s 5 64)))
+        (let ((req (bus:make-txn 'read 4096 64 "core0.dmem" "mem0.req" 0 #f 'pc=0x1000)))
+          (bus:send! p-m req)
+          (sim:run -1)
+          ;; Request arrives at tick 0 + 1 + 5 = 6; response arrives at tick 6 + 1 + 5 = 12
+          (test:assert-eq '((6 1 read 4096)) (reverse slave-log) "slave receives req at tick 6")
+          (test:assert-eq '((12 1 resp 4196)) (reverse master-log) "master receives resp at tick 12")
+          (test:assert-eq 2 (link:sent-count lnk) "2 txns sent on link")
+          (test:assert-eq 2 (link:recv-count lnk) "2 txns received on link"))))))
+
+(test:case "bandwidth-serialization-queues-back-to-back-txns"
+  (lambda ()
+    (sim:reset! 1)
+    (bus:reset-ids!)
+    (let ((arrivals '()))
+      (let ((p-m (bus:make-port "m" 'master 'dma 48 64 1 #f))
+            (p-s (bus:make-port "s" 'slave 'dma 48 64 1
+                   (lambda (tick txn)
+                     (set! arrivals (cons (list tick (txn:id txn)) arrivals))))))
+        ;; latency=2, bandwidth=16 B/tick; two 64B txns -> 4 ticks serialization each
+        (bus:connect p-m p-s 2 16)
+        (bus:send! p-m (bus:make-txn 'dma-write 0 64 "m" "s" 0 #f #f))
+        (bus:send! p-m (bus:make-txn 'dma-write 64 64 "m" "s" 0 #f #f))
+        (sim:run -1)
+        ;; txn 1: wire [0..4] + lat 2 = 6; txn 2: wire [4..8] + lat 2 = 10
+        (test:assert-eq '((6 1) (10 2)) (reverse arrivals) "bandwidth serializes back-to-back txns")))))
+
+(test:case "port-mismatch-errors-at-config-time"
+  (lambda ()
+    (sim:reset! 1)
+    (let ((m-req (bus:make-port "m-req" 'master 'req 48 64 1 #f))
+          (m-req2 (bus:make-port "m-req2" 'master 'req 48 64 1 #f))
+          (s-snoop (bus:make-port "s-snoop" 'slave 'snoop 48 64 1 #f))
+          (s-narrow (bus:make-port "s-narrow" 'slave 'req 32 64 1 #f))
+          (s-data (bus:make-port "s-data" 'slave 'req 48 32 1 #f))
+          (s-v2 (bus:make-port "s-v2" 'slave 'req 48 64 2 #f))
+          (p1 (bus:make-port "p1" 'peer 'snoop 48 64 1 #f))
+          (p2 (bus:make-port "p2" 'peer 'snoop 48 64 1 #f)))
+      (test:assert-error (lambda () (bus:connect m-req m-req2 1 64)) "master-master rejected")
+      (test:assert-error (lambda () (bus:connect m-req s-snoop 1 64)) "req-snoop kind mismatch rejected")
+      (test:assert-error (lambda () (bus:connect m-req s-narrow 1 64)) "addr-width mismatch rejected")
+      (test:assert-error (lambda () (bus:connect m-req s-data 1 64)) "data-width mismatch rejected")
+      (test:assert-error (lambda () (bus:connect m-req s-v2 1 64)) "protocol-version mismatch rejected")
+      ;; peer-peer with matching kind/widths succeeds
+      (test:assert-true (bus:link? (bus:connect p1 p2 3 64)) "peer-peer snoop connects"))))
+
+(test:finish)
