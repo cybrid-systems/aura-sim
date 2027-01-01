@@ -1,0 +1,117 @@
+;; tests/test_bb_tcache.aura — Verify #74 BB Translation Cache, Direct Block Chaining, SMC/TLBI Invalidation & Speedup
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/decode_cache" all:)
+(require "lib/sim/bb_tcache" all:)
+
+(test:begin "test_bb_tcache")
+
+;; 1. Multi-block chained loop (2 alternating BBs: BB0 -> B BB1 -> B.NE BB0) + lockstep equivalence vs uncached interpreter
+;;   0x1000: movz x0, #5000     (0xd2827100 = 3531763968)
+;;   0x1004: movz x1, #0        (0xd2800001 = 3531603969)
+;; BB0 (0x1008):
+;;   0x1008: add  x1, x1, x0    (0x8b000021 = 2332033057)
+;;   0x100c: b    +8 (->0x1014) (0x14000002 = 335544322)
+;;   0x1010: nop                (0xd503201f = 3573751839)
+;; BB1 (0x1014):
+;;   0x1014: subs x0, x0, #1    (0xf1000400 = 4043310080)
+;;   0x1018: b.ne -16 (->0x1008)(0x54ffff81 = 1426063233)
+;;   0x101c: svc  #0            (0xd4000001 = 3556769793)
+(define *multi-bb-words*
+  (list 3531763968 3531603969 2332033057 335544322 3573751839 4043310080 1426063233 3556769793))
+
+(define (load-prog! mem words base)
+  (let loop ((xs words) (a base))
+    (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (loop (cdr xs) (+ a 4))) #t)))
+
+(test:case "multi-bb-direct-chaining-and-lockstep-equivalence"
+  (lambda ()
+    ;; Run uncached interpreter on smaller count? No, 5000 iters = 20003 insts (fast enough!)
+    (let* ((m-ref (mem:make))
+           (c-ref (cpu:make m-ref))
+           (m-tc  (mem:make))
+           (c-tc  (cpu:make m-tc))
+           (tc    (bbtc:make 1024)))
+      (load-prog! m-ref *multi-bb-words* 4096)
+      (load-prog! m-tc  *multi-bb-words* 4096)
+      (cpu:set-pc! c-ref 4096)
+      (cpu:set-pc! c-tc  4096)
+      (cpu:set-syscall-handler! c-ref (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+      (cpu:set-syscall-handler! c-tc  (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+      (let* ((t0 (current-time-ms))
+             (s-ref (cpu:run! c-ref 50000))
+             (dt-ref (- (current-time-ms) t0))
+             (t1 (current-time-ms))
+             (s-tc  (bbtc:run! tc c-tc 50000))
+             (dt-tc (- (current-time-ms) t1))
+             (st    (bbtc:stats tc))
+             (ips-ref (if (> dt-ref 0) (quotient (* s-ref 1000) dt-ref) 0))
+             (ips-tc  (if (> dt-tc  0) (quotient (* s-tc  1000) dt-tc)  0)))
+        ;; Exact sum(1..5000) = 12502500
+        (test:assert-eq 12502500 (cpu:halt-reason c-ref) "Uncached ref sum = 12502500")
+        (test:assert-eq 12502500 (cpu:halt-reason c-tc)  "BB-tcache sum matches ref exactly")
+        (test:assert-eq s-ref s-tc "Exact instruction count match")
+        (test:assert-true (> (cdr (assoc 'chain-hits st)) 9000) "Direct block chaining fired >9000 times across BB0<->BB1")
+        (test:assert-true (> ips-tc (* ips-ref 5)) "BB-tcache >5x faster than uncached interpreter")
+        (display (list 'BENCH_MULTI_BB
+                       'steps s-tc 'ref-ms dt-ref 'ref-ips ips-ref
+                       'bbtc-ms dt-tc 'bbtc-ips ips-tc
+                       'chain-hits (cdr (assoc 'chain-hits st))
+                       'bb-misses (cdr (assoc 'bb-misses st))))
+        (newline)))))
+
+;; 2. Tight self-loop throughput benchmark (200,000 iters = 600,003 insts -> measure real MIPS!)
+;;   movz x0, #50000    (0xd2986a00 = 3533203968)  -- 50k iters * 3 = 150,003 insts
+;;   movz x1, #0        (0xd2800001 = 3531603969)
+;;   add  x1, x1, x0    (0x8b000021 = 2332033057)
+;;   subs x0, x0, #1    (0xf1000400 = 4043310080)
+;;   b.ne -8            (0x54ffffc1 = 1426063297)
+;;   svc  #0            (0xd4000001 = 3556769793)
+(test:case "tight-loop-throughput-benchmark"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (tc  (bbtc:make 1024))
+           (words (list 3533203968 3531603969 2332033057 4043310080 1426063297 3556769793)))
+      (load-prog! mem words 4096)
+      (cpu:set-pc! cpu 4096)
+      (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+      (let* ((t0 (current-time-ms))
+             (steps (bbtc:run! tc cpu 500000))
+             (dt (- (current-time-ms) t0))
+             (ips (if (> dt 0) (quotient (* steps 1000) dt) 0)))
+        ;; sum(1..50000) = 1250025000
+        (test:assert-eq 1250025000 (cpu:halt-reason cpu) "sum(1..50000) exact")
+        (test:assert-eq 150003 steps "exact 150003 steps")
+        (display (list 'BENCH_TIGHT_BBTC 'steps steps 'ms dt 'inst/s ips))
+        (newline)))))
+
+;; 3. Self-Modifying Code (SMC) & TLBI invalidation test
+(test:case "smc-and-tlbi-invalidation"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (tc  (bbtc:make 1024))
+           ;; 0x1000: movz x0, #11  (0xd2800160 = 3531604320)
+           ;; 0x1004: svc  #0       (0xd4000001 = 3556769793)
+           (w-orig (list 3531604320 3556769793)))
+      (load-prog! mem w-orig 4096)
+      (cpu:set-pc! cpu 4096)
+      (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 0))))
+      (bbtc:run! tc cpu 100)
+      (test:assert-eq 11 (cpu:halt-reason cpu) "First run returns 11")
+      ;; Overwrite 0x1000 with movz x0, #99 (0xd2800c60 = 3531607136) -> SMC!
+      (mem:write-u32! mem 4096 3531607136)
+      (vector-set! cpu 6 #f) ;; unhalt
+      (cpu:set-pc! cpu 4096)
+      (bbtc:run! tc cpu 100)
+      (test:assert-eq 99 (cpu:halt-reason cpu) "After SMC write, BB cache invalidated and executed patched code (99)")
+      (test:assert-true (>= (cdr (assoc 'invalidations (bbtc:stats tc))) 1) "SMC invalidation counted")
+      ;; Explicit TLBI invalidation
+      (bbtc:tlbi! tc)
+      (test:assert-eq 1 (cdr (assoc 'tlbi-epoch (bbtc:stats tc))) "TLBI epoch incremented")
+      (test:assert-true (>= (cdr (assoc 'invalidations (bbtc:stats tc))) 2) "TLBI invalidation counted")
+      (display (list 'BENCH_SMC_TLBI (bbtc:stats tc))) (newline))))
+
+(test:finish)

@@ -1,0 +1,240 @@
+;; lib/sim/bb_tcache.aura — Basic-Block Translation Cache with Direct Block Chaining & SMC/TLBI Invalidation
+;; Pure Aura, zero third-party dependencies.
+;; Builds on lib/sim/decode_cache.aura & lib/sim/cpu_a64.aura:
+;;   - Translates each guest AArch64 basic block once into a chained Aura closure (no per-inst dispatch)
+;;   - Direct block chaining/linking (link0 / link1 direct BB vector pointers, zero outer-table lookup on hot edges)
+;;   - Automatic invalidation & unlinking on self-modifying code (mem:version) and TLBI/IC-IALLU (bbtc:tlbi!)
+;;   - Per-BB execution counter for hot-block profiling
+
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/decode_cache" all:)
+
+(export sim:bb-tcache-module-info
+        bbtc:make
+        bbtc:invalidate!
+        bbtc:tlbi!
+        bbtc:run!
+        bbtc:stats
+        bbtc:hot-blocks)
+
+(define (sim:bb-tcache-module-info)
+  (list "bb_tcache" "basic-block translation cache with direct block chaining and SMC/TLBI invalidation"))
+
+;; BB Entry vector (10 slots):
+;; 0: pc
+;; 1: len (instructions in BB)
+;; 2: self-loop? (bool)
+;; 3: has-store? (bool)
+;; 4: fn (chained Aura closure: (c rlo rhi) -> npc, or self-loop (c rlo rhi max-iters out mem ver) -> npc)
+;; 5: link0-pc (-1 if unlinked)
+;; 6: link0-bb (#f if unlinked)
+;; 7: link1-pc (-1 if unlinked)
+;; 8: link1-bb (#f if unlinked)
+;; 9: exec-count (integer)
+
+;; Translation Cache vector (13 slots):
+;; 0: 'bb-tcache
+;; 1: backing-dcache (reuses decode_cache instruction compiler & TB builder)
+;; 2: mask (cap - 1)
+;; 3: bb-keys (vector of start PCs, -1 = empty)
+;; 4: bb-vals (vector of BB entry vectors)
+;; 5: mem-version (last synced mem:version)
+;; 6: tlbi-epoch (incremented on bbtc:tlbi!)
+;; 7: bb-hits (direct-table hits)
+;; 8: chain-hits (direct block-link hits — bypassed table lookup!)
+;; 9: bb-misses (translations)
+;; 10: invalidations (SMC + TLBI flushes)
+;; 11: total-insts
+;; 12: all-bbs (list of translated BB entries for hot-block inspection)
+(define (bbtc:make capacity)
+  (let* ((cap (if (> capacity 0) capacity 2048))
+         (dc  (dcache:make cap)))
+    (vector 'bb-tcache dc (- cap 1)
+            (make-vector cap -1) (make-vector cap #f)
+            -1 0 0 0 0 0 0 '())))
+
+(define (bbtc:clear! tc)
+  (let* ((keys (vector-ref tc 3))
+         (vals (vector-ref tc 4))
+         (n    (vector-length keys)))
+    ;; Break all direct block links so no stale closure remains reachable
+    (let loop ((i 0))
+      (if (< i n)
+          (let ((bb (vector-ref vals i)))
+            (if bb
+                (begin
+                  (vector-set! bb 5 -1) (vector-set! bb 6 #f)
+                  (vector-set! bb 7 -1) (vector-set! bb 8 #f))
+                #f)
+            (vector-set! keys i -1)
+            (vector-set! vals i #f)
+            (loop (+ i 1)))
+          #t))
+    (vector-set! tc 12 '())
+    (dcache:invalidate! (vector-ref tc 1))
+    #t))
+
+(define (bbtc:invalidate! tc)
+  (bbtc:clear! tc)
+  (vector-set! tc 10 (+ (vector-ref tc 10) 1))
+  #t)
+
+;; TLBI / IC IALLU invalidation hook: bumps TLBI epoch & unlinks/flushes all translated BBs
+(define (bbtc:tlbi! tc)
+  (vector-set! tc 6 (+ (vector-ref tc 6) 1))
+  (bbtc:invalidate! tc))
+
+;; Translate a guest basic block at pc into a BB entry (reusing decode_cache TB compiler)
+(define (bbtc:translate! tc pc mem)
+  (let* ((dc       (vector-ref tc 1))
+         (build-tb (vector-ref dc 13))
+         (tb       (build-tb dc pc mem)))
+    (if (not tb)
+        #f
+        (let* ((bb (vector pc
+                           (vector-ref tb 0)  ;; len
+                           (vector-ref tb 1)  ;; self-loop?
+                           (vector-ref tb 2)  ;; has-store?
+                           (vector-ref tb 3)  ;; chained Aura closure
+                           -1 #f              ;; link0
+                           -1 #f              ;; link1
+                           0))                ;; exec-count
+               (idx (bitwise-and (arithmetic-shift pc -2) (vector-ref tc 2))))
+          (vector-set! (vector-ref tc 3) idx pc)
+          (vector-set! (vector-ref tc 4) idx bb)
+          (vector-set! tc 9 (+ (vector-ref tc 9) 1))
+          (vector-set! tc 12 (cons bb (vector-ref tc 12)))
+          bb))))
+
+;; Link edge from src-bb to dst-bb for target npc (up to 2 direct outgoing edges: fallthrough & taken)
+(define (bbtc:link! src-bb npc dst-bb)
+  (if (= (vector-ref src-bb 5) -1)
+      (begin (vector-set! src-bb 5 npc) (vector-set! src-bb 6 dst-bb))
+      (if (= (vector-ref src-bb 7) -1)
+          (begin (vector-set! src-bb 7 npc) (vector-set! src-bb 8 dst-bb))
+          #f)))
+
+;; Execute up to max-steps guest instructions using BB translation cache + direct block chaining
+(define (bbtc:run! tc cpu max-steps)
+  (let* ((mem   (cpu:mem cpu))
+         (rlo   (vector-ref cpu 1))
+         (rhi   (vector-ref cpu 2))
+         (mask  (vector-ref tc 2))
+         (bbk   (vector-ref tc 3))
+         (bbv   (vector-ref tc 4))
+         (out   (vector 0)))
+    ;; Sync mem:version before entering fast loop (handles external SMC writes before run!)
+    (let ((cur-ver (vector-ref mem 3)))
+      (if (not (= cur-ver (vector-ref tc 5)))
+          (begin
+            (if (>= (vector-ref tc 5) 0) (bbtc:invalidate! tc) #f)
+            (vector-set! tc 5 cur-ver))
+          #f))
+    (let loop ((pc (vector-ref cpu 3))
+               (n 0)
+               (hits 0)
+               (chains 0)
+               (ver (vector-ref mem 3))
+               (cur-bb #f))
+      (if (or (>= n max-steps) (vector-ref cpu 6))
+          (begin
+            (vector-set! cpu 3 pc)
+            (vector-set! cpu 8 (+ (vector-ref cpu 8) n))
+            (vector-set! tc 7 (+ (vector-ref tc 7) hits))
+            (vector-set! tc 8 (+ (vector-ref tc 8) chains))
+            (vector-set! tc 11 (+ (vector-ref tc 11) n))
+            n)
+          ;; Check SMC version (if a store in previous BB modified a code page, invalidate & break links)
+          (if (not (= (vector-ref mem 3) ver))
+              (begin
+                (bbtc:invalidate! tc)
+                (let ((nv (vector-ref mem 3)))
+                  (vector-set! tc 5 nv)
+                  (loop pc n hits chains nv #f)))
+              (let* ((rem (- max-steps n))
+                     (bb  (if cur-bb
+                              cur-bb
+                              (let ((idx (bitwise-and (arithmetic-shift pc -2) mask)))
+                                (if (= (vector-ref bbk idx) pc)
+                                    (vector-ref bbv idx)
+                                    (bbtc:translate! tc pc mem))))))
+                (if (not bb)
+                    ;; Fallback single-step for undecoded/special instructions
+                    (begin
+                      (vector-set! cpu 3 pc)
+                      (cpu:step! cpu)
+                      (loop (vector-ref cpu 3) (+ n 1) hits chains (vector-ref mem 3) #f))
+                    (let ((len (vector-ref bb 1)))
+                      (if (> len rem)
+                          ;; Remaining budget smaller than BB: finish cleanly with single-step
+                          (begin
+                            (vector-set! cpu 3 pc)
+                            (cpu:step! cpu)
+                            (loop (vector-ref cpu 3) (+ n 1) hits chains (vector-ref mem 3) #f))
+                          (begin
+                            (vector-set! bb 9 (+ (vector-ref bb 9) 1))
+                            (if (vector-ref bb 2)
+                                ;; Self-looping fused BB closure
+                                (let* ((max-it (quotient rem len))
+                                       (npc    ((vector-ref bb 4) cpu rlo rhi max-it out mem ver))
+                                       (done   (vector-ref out 0)))
+                                  (if (< npc 0)
+                                      (begin
+                                        (vector-set! cpu 8 (+ (vector-ref cpu 8) (+ n done)))
+                                        (vector-set! tc 7 (+ (vector-ref tc 7) (+ hits done)))
+                                        (vector-set! tc 8 (+ (vector-ref tc 8) chains))
+                                        (vector-set! tc 11 (+ (vector-ref tc 11) (+ n done)))
+                                        (+ n done))
+                                      ;; Direct link check on self-loop exit
+                                      (cond
+                                        ((= npc (vector-ref bb 5))
+                                         (loop npc (+ n done) (+ hits done) (+ chains 1) ver (vector-ref bb 6)))
+                                        ((= npc (vector-ref bb 7))
+                                         (loop npc (+ n done) (+ hits done) (+ chains 1) ver (vector-ref bb 8)))
+                                        (else
+                                         (let* ((nidx (bitwise-and (arithmetic-shift npc -2) mask))
+                                                (nbb  (if (= (vector-ref bbk nidx) npc) (vector-ref bbv nidx) #f)))
+                                           (if (and nbb (= (vector-ref mem 3) ver))
+                                               (bbtc:link! bb npc nbb)
+                                               #f)
+                                           (loop npc (+ n done) (+ hits done) chains ver nbb))))))
+                                ;; Straight-line chained BB closure with direct block-to-block linking!
+                                (let ((npc ((vector-ref bb 4) cpu rlo rhi)))
+                                  (if (< npc 0)
+                                      (begin
+                                        (vector-set! cpu 8 (+ (vector-ref cpu 8) (+ n len)))
+                                        (vector-set! tc 7 (+ (vector-ref tc 7) (+ hits len)))
+                                        (vector-set! tc 8 (+ (vector-ref tc 8) chains))
+                                        (vector-set! tc 11 (+ (vector-ref tc 11) (+ n len)))
+                                        (+ n len))
+                                      (cond
+                                        ((= npc (vector-ref bb 5))
+                                         (loop npc (+ n len) (+ hits len) (+ chains 1) ver (vector-ref bb 6)))
+                                        ((= npc (vector-ref bb 7))
+                                         (loop npc (+ n len) (+ hits len) (+ chains 1) ver (vector-ref bb 8)))
+                                        (else
+                                         (let* ((nidx (bitwise-and (arithmetic-shift npc -2) mask))
+                                                (nbb  (if (= (vector-ref bbk nidx) npc) (vector-ref bbv nidx) #f)))
+                                           (if (and nbb (= (vector-ref mem 3) ver))
+                                               (bbtc:link! bb npc nbb)
+                                               #f)
+                                           (loop npc (+ n len) (+ hits len) chains ver nbb)))))))))))))))))
+
+(define (bbtc:stats tc)
+  (list (cons 'bb-hits (vector-ref tc 7))
+        (cons 'chain-hits (vector-ref tc 8))
+        (cons 'bb-misses (vector-ref tc 9))
+        (cons 'invalidations (vector-ref tc 10))
+        (cons 'tlbi-epoch (vector-ref tc 6))
+        (cons 'total-insts (vector-ref tc 11))))
+
+;; Return list of (pc len exec-count) for all translated BBs with exec-count >= threshold
+(define (bbtc:hot-blocks tc threshold)
+  (let loop ((xs (vector-ref tc 12)) (acc '()))
+    (if (null? xs)
+        acc
+        (let ((bb (car xs)))
+          (if (>= (vector-ref bb 9) threshold)
+              (loop (cdr xs) (cons (list (vector-ref bb 0) (vector-ref bb 1) (vector-ref bb 9)) acc))
+              (loop (cdr xs) acc))))))
