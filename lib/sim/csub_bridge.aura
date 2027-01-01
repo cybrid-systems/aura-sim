@@ -1,0 +1,95 @@
+;; lib/sim/csub_bridge.aura — Build & cache std/csub -> .so via std/cbuild, load via std/ffi,
+;; and provide Unboxed Guest State (384-byte native i64 buffer + lazy NZCV) shared with csub kernels.
+;; Pure Aura, zero third-party dependencies.
+
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
+
+(export sim:csub-bridge-info
+        csub-bridge:load!
+        csub-bridge:so-path
+        csub-bridge:fn-bitfield
+        csub-bridge:fn-decode
+        csub-bridge:fn-tlb
+        csub-bridge:fn-cache
+        csub-bridge:fn-dram
+        csub-bridge:fn-exec-ilp-bb
+        guest:make-unboxed
+        guest:free-unboxed!
+        guest:raw-ptr
+        guest:get-x
+        guest:set-x!
+        guest:inst-count
+        guest:materialize-nzcv)
+
+(define (sim:csub-bridge-info)
+  (list "csub_bridge" "std/csub -> aura --emit-c --no-runtime -> std/cbuild .so cache -> std/ffi + unboxed guest state"))
+
+(define (csub-bridge:load! aura-bin kernel-aura-path cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  ;; Copy aura source into cache-dir and emit no-runtime C17 there so repo stays clean
+  (let* ((tmp-aura (string-append cache-dir "/csub_kernels.aura"))
+         (tmp-c    (string-append cache-dir "/csub_kernels.c"))
+         (tmp-h    (string-append cache-dir "/csub_kernels.h")))
+    (write-file tmp-aura (read-file kernel-aura-path))
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' >/dev/null 2>&1"))))
+      (if (not (= rc 0))
+          (error "csub-bridge: aura --emit-c --no-runtime failed")
+          #t))
+    (let* ((c-src (read-file tmp-c))
+           (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'")))
+           (so    (cbuild-link! (list obj) 'so))
+           (lib   (c-load so)))
+      (if (not (number? lib))
+          (error (string-append "csub-bridge: c-load failed for " so))
+          (vector 'csub-bridge
+                  so
+                  lib
+                  (c-func lib "sim_bitfield_extract_batch" "(Opaque Opaque Int Int Int) -> Int")
+                  (c-func lib "sim_decode_batch"           "(Opaque Opaque Int) -> Int")
+                  (c-func lib "sim_tlb_lookup_batch"       "(Opaque Opaque Opaque Opaque Int) -> Int")
+                  (c-func lib "sim_cache_probe_batch"      "(Opaque Opaque Opaque Opaque Int) -> Int")
+                  (c-func lib "sim_dram_check_batch"       "(Opaque Opaque Opaque Opaque Int) -> Int")
+                  (c-func lib "sim_exec_ilp_bb_unboxed"    "(Opaque Int) -> Int"))))))
+
+(define (csub-bridge:so-path b)       (vector-ref b 1))
+(define (csub-bridge:fn-bitfield b)   (vector-ref b 3))
+(define (csub-bridge:fn-decode b)     (vector-ref b 4))
+(define (csub-bridge:fn-tlb b)        (vector-ref b 5))
+(define (csub-bridge:fn-cache b)      (vector-ref b 6))
+(define (csub-bridge:fn-dram b)       (vector-ref b 7))
+(define (csub-bridge:fn-exec-ilp-bb b)(vector-ref b 8))
+
+;; ── Unboxed Guest State (48 x i64 = 384 bytes) ──
+;; Slots: 0..30=X0..X30, 31=SP, 32=PC, 33=INST_COUNT, 34=HALT, 35=NZCV_OP, 36=LHS, 37=RHS, 38=RES
+(define (guest:make-unboxed)
+  (let* ((ptr  (c-alloc 384))
+         (view (c-view ptr 0 48 'i64)))
+    (let lp ((i 0))
+      (if (< i 48) (begin (c-view-set! view i 0) (lp (+ i 1))) #t))
+    (vector 'unboxed-guest ptr view)))
+
+(define (guest:free-unboxed! g) (c-free (vector-ref g 1)))
+(define (guest:raw-ptr g)       (vector-ref g 1))
+(define (guest:get-x g r)       (c-view-ref (vector-ref g 2) r))
+(define (guest:set-x! g r v)    (c-view-set! (vector-ref g 2) r v))
+(define (guest:inst-count g)    (c-view-ref (vector-ref g 2) 33))
+
+;; Materialize lazy NZCV (returns 4-bit mask: N=8, Z=4, C=2, V=1) only on demand!
+(define (guest:materialize-nzcv g)
+  (let* ((v   (vector-ref g 2))
+         (op  (c-view-ref v 35))
+         (lhs (c-view-ref v 36))
+         (rhs (c-view-ref v 37))
+         (res (c-view-ref v 38)))
+    (if (= op 0)
+        (c-view-ref v 39)
+        (let* ((n (if (< res 0) 8 0))
+               (z (if (= res 0) 4 0))
+               (c (if (and (= op 1) (>= lhs rhs)) 2 0))
+               (mask (+ n z c)))
+          (c-view-set! v 39 mask)
+          (c-view-set! v 35 0)
+          mask))))

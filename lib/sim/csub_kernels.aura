@@ -1,0 +1,152 @@
+;; lib/sim/csub_kernels.aura — Hot static simulation kernels in Aura std/csub (no-runtime C17 subset)
+;; Single source of truth: runs natively in the Aura interpreter AND compiles via
+;;   aura --emit-c --no-runtime lib/sim/csub_kernels.aura
+;; into a zero-runtime C17 shared library (.so) via std/cbuild, loaded with std/ffi.
+;; All kernels are BATCHED across the FFI boundary (never 1 call per instruction).
+
+(require "std/csub" all:)
+
+;; 1. Bitfield extract batch: out[i] = (words[i] >> lo) & mask, returns sum checksum
+(c-sig sim-bitfield-extract-batch ((Ptr (Array Int 1024)) (Ptr (Array Int 1024)) Int Int Int) -> Int)
+(define (sim-bitfield-extract-batch words out n lo mask)
+  (let loop ((i 0) (acc 0))
+    (if (>= i n)
+        acc
+        (let ((v (bitwise-and (shift-right (aref words i) lo) mask)))
+          (aset! out i v)
+          (loop (+ i 1) (+ acc v))))))
+
+;; 2. AArch64 batch decoder: decodes n 32-bit instruction words into packed u64 uops:
+;;    op_kind (bits 0..7): 1=ADD_IMM, 2=SUBS_IMM, 3=ADD_REG, 4=B_COND, 5=MOVZ, 6=SVC, 0=OTHER
+;;    rd (bits 8..15), rn (bits 16..23), rm_or_imm (bits 24..47)
+(c-sig sim-decode-batch ((Ptr (Array Int 1024)) (Ptr (Array Int 1024)) Int) -> Int)
+(define (sim-decode-batch words uops n)
+  (let loop ((i 0) (decoded 0))
+    (if (>= i n)
+        decoded
+        (let* ((w (aref words i))
+               (top8 (bitwise-and (shift-right w 24) 255))
+               (rd   (bitwise-and w 31))
+               (rn   (bitwise-and (shift-right w 5) 31))
+               (op   (cond
+                       ((= top8 145) 1)
+                       ((= top8 241) 2)
+                       ((= top8 139) 3)
+                       ((= top8 84)  4)
+                       ((= top8 210) 5)
+                       ((= top8 212) 6)
+                       (else 0)))
+               (arg  (cond
+                       ((= op 1) (bitwise-and (shift-right w 10) 4095))
+                       ((= op 2) (bitwise-and (shift-right w 10) 4095))
+                       ((= op 3) (bitwise-and (shift-right w 16) 31))
+                       ((= op 4) (bitwise-and (shift-right w 5) 524287))
+                       ((= op 5) (bitwise-and (shift-right w 5) 65535))
+                       ((= op 6) (bitwise-and (shift-right w 5) 65535))
+                       (else 0))))
+          (aset! uops i (bitwise-ior op
+                          (bitwise-ior (shift-left rd 8)
+                            (bitwise-ior (shift-left rn 16)
+                                         (shift-left arg 24)))))
+          (loop (+ i 1) (+ decoded 1))))))
+
+;; 3. SoftMMU direct-mapped TLB batch lookup (tlb_tags[256], tlb_ppns[256])
+;;    vaddrs[i] -> paddrs[i] (-1 on miss); returns total hit count
+(c-sig sim-tlb-lookup-batch ((Ptr (Array Int 256)) (Ptr (Array Int 256)) (Ptr (Array Int 1024)) (Ptr (Array Int 1024)) Int) -> Int)
+(define (sim-tlb-lookup-batch tags ppns vaddrs paddrs n)
+  (let loop ((i 0) (hits 0))
+    (if (>= i n)
+        hits
+        (let* ((va  (aref vaddrs i))
+               (vpn (shift-right va 12))
+               (idx (bitwise-and vpn 255))
+               (off (bitwise-and va 4095)))
+          (if (= (aref tags idx) vpn)
+              (begin
+                (aset! paddrs i (bitwise-ior (shift-left (aref ppns idx) 12) off))
+                (loop (+ i 1) (+ hits 1)))
+              (begin
+                (aset! paddrs i -1)
+                (loop (+ i 1) hits)))))))
+
+;; 4. 4-way set-associative Cache Tag lookup + LRU update batch (64 sets * 4 ways = 256 slots)
+;;    tags[256], lru[256], addrs[n] -> results[n] (1=hit, 0=miss); updates tags & lru on miss; returns hit count
+(c-sig sim-cache-probe-batch ((Ptr (Array Int 256)) (Ptr (Array Int 256)) (Ptr (Array Int 1024)) (Ptr (Array Int 1024)) Int) -> Int)
+(define (sim-cache-probe-batch tags lru addrs results n)
+  (let loop ((i 0) (hits 0) (tick 1))
+    (if (>= i n)
+        hits
+        (let* ((addr (aref addrs i))
+               (line (shift-right addr 6))
+               (set-idx (bitwise-and line 63))
+               (tag  (shift-right line 6))
+               (base (shift-left set-idx 2))
+               (hit-w (let wscan ((w 0))
+                        (if (>= w 4)
+                            -1
+                            (if (= (aref tags (+ base w)) tag) w (wscan (+ w 1)))))))
+          (if (>= hit-w 0)
+              (begin
+                (aset! lru (+ base hit-w) tick)
+                (aset! results i 1)
+                (loop (+ i 1) (+ hits 1) (+ tick 1)))
+              (let ((vic (let vscan ((k 1) (bv 0) (mt (aref lru base)))
+                           (if (>= k 4)
+                               bv
+                               (let ((lt (aref lru (+ base k))))
+                                 (if (< lt mt) (vscan (+ k 1) k lt) (vscan (+ k 1) bv mt)))))))
+                (aset! tags (+ base vic) tag)
+                (aset! lru  (+ base vic) tick)
+                (aset! results i 0)
+                (loop (+ i 1) hits (+ tick 1))))))))
+
+;; 5. DRAM timing check batch (8 banks, open_row[8], tCAS=14, tRCD=14, tRP=14)
+;;    banks[i], rows[i] -> lats[i] (14=row-hit, 28=empty, 42=row-conflict); returns total latency cycles
+(c-sig sim-dram-check-batch ((Ptr (Array Int 8)) (Ptr (Array Int 1024)) (Ptr (Array Int 1024)) (Ptr (Array Int 1024)) Int) -> Int)
+(define (sim-dram-check-batch open-rows banks rows lats n)
+  (let loop ((i 0) (tot 0))
+    (if (>= i n)
+        tot
+        (let* ((b (bitwise-and (aref banks i) 7))
+               (r (aref rows i))
+               (cur (aref open-rows b))
+               (lat (cond
+                      ((= cur r)  14)
+                      ((= cur -1) 28)
+                      (else       42))))
+          (if (not (= cur r)) (aset! open-rows b r) 0)
+          (aset! lats i lat)
+          (loop (+ i 1) (+ tot lat))))))
+
+;; 6. Unboxed Guest State BB executor (48-slot i64 buffer: 0..30=X0..X30, 31=SP, 32=PC, 33=INST, 34=HALT, 35..38=LAZY_NZCV)
+;;    Executes up to max_iters iterations of the 4-way ILP loop in ONE FFI call; returns instructions executed.
+(c-sig sim-exec-ilp-bb-unboxed ((Ptr (Array Int 48)) Int) -> Int)
+(define (sim-exec-ilp-bb-unboxed gstate max-iters)
+  (let loop ((x0 (aref gstate 0))
+             (x1 (aref gstate 1))
+             (x2 (aref gstate 2))
+             (x3 (aref gstate 3))
+             (x4 (aref gstate 4))
+             (iters 0)
+             (insts 0))
+    (if (or (>= iters max-iters) (<= x0 0))
+        (begin
+          (aset! gstate 0 x0)
+          (aset! gstate 1 x1)
+          (aset! gstate 2 x2)
+          (aset! gstate 3 x3)
+          (aset! gstate 4 x4)
+          (aset! gstate 33 (+ (aref gstate 33) insts))
+          (aset! gstate 35 1)
+          (aset! gstate 36 (+ x0 1))
+          (aset! gstate 37 1)
+          (aset! gstate 38 x0)
+          insts)
+        (loop (- x0 1) (+ x1 x0) (+ x2 1) (+ x3 1) (+ x4 1) (+ iters 1) (+ insts 6)))))
+
+(c-export sim-bitfield-extract-batch
+          sim-decode-batch
+          sim-tlb-lookup-batch
+          sim-cache-probe-batch
+          sim-dram-check-batch
+          sim-exec-ilp-bb-unboxed)
