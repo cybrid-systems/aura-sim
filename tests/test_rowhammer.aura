@@ -1,0 +1,53 @@
+;; tests/test_rowhammer.aura — M3 RowHammer Defense Model tests (TRR, RFM, attack generator, overhead)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/rowhammer" all:)
+
+(define (run-hammer-eval mode thresh raaimt n-reqs)
+  (sim:reset! 1101) (bus:reset-ids!)
+  (let* ((tbl (dram:ddr5-4800))
+         (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fcfs))))
+         (rh (rh:make mc (rh:make-config mode thresh raaimt)))
+         (addrs (rh:make-hammer-trace 'double-sided n-reqs 8388608)))
+    (rh:attach! rh)
+    ;; Enqueue double-sided hammering requests spaced 10 cycles apart
+    (let loop ((xs addrs) (t 0))
+      (if (null? xs)
+          #f
+          (begin
+            (let ((a (car xs)))
+              (sim:schedule-at t
+                (sim:register-handler! (lambda (tk p) (mc:enqueue! mc tk #f a 64 #f 0)))
+                #f))
+            (loop (cdr xs) (+ t 10)))))
+    (sim:run 50000)
+    (list mc rh)))
+
+(test:begin "rowhammer")
+
+(test:case "double-sided RowHammer attack triggers TRR and RFM mitigations and quantifies before/after latency overhead"
+  (lambda ()
+    (let* ((r-none (run-hammer-eval 'none 8 16 40))
+           (r-trr  (run-hammer-eval 'trr  8 16 40))
+           (r-rfm  (run-hammer-eval 'rfm  8 16 40))
+           (mc-none (car r-none)) (rh-none (cadr r-none))
+           (mc-trr  (car r-trr))  (rh-trr  (cadr r-trr))
+           (mc-rfm  (car r-rfm))  (rh-rfm  (cadr r-rfm)))
+      (display (list 'RH_NONE 'lat (mc:avg-read-latency mc-none) (rh:stats rh-none))) (newline)
+      (display (list 'RH_TRR  'lat (mc:avg-read-latency mc-trr)  (rh:stats rh-trr)))  (newline)
+      (display (list 'RH_RFM  'lat (mc:avg-read-latency mc-rfm)  (rh:stats rh-rfm)))  (newline)
+      (test:assert-eq (dram-dev:violations (mc:device mc-none)) 0 "none 0 JEDEC violations")
+      (test:assert-eq (dram-dev:violations (mc:device mc-trr)) 0 "TRR 0 JEDEC violations")
+      (test:assert-eq (dram-dev:violations (mc:device mc-rfm)) 0 "RFM 0 JEDEC violations")
+      (test:assert-eq (rh:mitigations rh-none) 0 "baseline has 0 mitigations")
+      (test:assert-true (>= (rh:mitigations rh-trr) 4) "TRR triggered >=4 victim refreshes on 40 double-sided ACTs")
+      (test:assert-true (>= (rh:mitigations rh-rfm) 2) "RFM triggered >=2 RFMpb commands on 40 ACTs (RAAIMT=16)")
+      ;; Defense adds measurable latency overhead under active hammering
+      (test:assert-true (> (mc:avg-read-latency mc-trr) (mc:avg-read-latency mc-none)) "TRR adds measurable latency overhead under attack")
+      (test:assert-true (> (mc:avg-read-latency mc-rfm) (mc:avg-read-latency mc-none)) "RFM adds measurable latency overhead under attack"))))
+
+(test:finish)

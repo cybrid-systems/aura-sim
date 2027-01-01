@@ -1,0 +1,151 @@
+;; lib/sim/rowhammer.aura — RowHammer activation tracking, TRR & JEDEC DDR5 RFM defense models, and attack generator
+;;
+;; Mechanisms:
+;;   1. 'none — baseline (counts activations only, no mitigation)
+;;   2. 'trr  — Target Row Refresh: tracks per-row ACT counts, triggers victim-row (r-1, r+1) mitigation at threshold
+;;   3. 'rfm  — JEDEC DDR5 Refresh Management: per-bank RAA (Rolling Accumulated ACT) counter triggers RFMpb/RFMab at RAAIMT
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+
+(export sim:rowhammer-module-info
+        rh:make-config rh:make rh:attach!
+        rh:make-hammer-trace
+        rh:stats rh:mitigations rh:max-row-acts)
+
+(define (sim:rowhammer-module-info)
+  (list "rowhammer" "RowHammer activation tracker, TRR and JEDEC DDR5 RFM defense models with attack generator"))
+
+;; ── Config: #(rh-cfg mode threshold raaimt) ──
+;; mode: 'none | 'trr | 'rfm
+(define (rh:make-config mode threshold raaimt)
+  (vector 'rh-cfg mode
+          (if (> threshold 0) threshold 32)
+          (if (> raaimt 0) raaimt 32)))
+
+;; ── Defense state (11-slot vector) ──
+;; 0: 'sim-rh  1: mc  2: cfg  3: row-acts (hash: row-key -> count)
+;; 4: bank-raa (hash: bank-key -> count)  5: pending-mitigations (list of #(kind ch rk bg bk row))
+;; 6: total-acts  7: max-acts  8: mitigations-issued  9: victim-refreshes  10: extra-busy-cycles
+(define (rh:make mc cfg)
+  (vector 'sim-rh mc cfg (hash) (hash) '() 0 0 0 0 0))
+
+(define (rh-row-key ch rk bg bk row)
+  (+ (* (+ (* (+ (* (+ (* ch 4) rk) 16) bg) 8) bk) 1048576) row))
+
+(define (rh-bank-key ch rk bg bk)
+  (+ (* (+ (* (+ (* ch 4) rk) 16) bg) 8) bk))
+
+;; Command observer hooked onto dram_device: counts ACTs and enqueues TRR / RFM mitigations
+(define (rh-on-cmd! rh tick cmd ch rk bg bk row)
+  (let* ((cfg (vector-ref rh 2))
+         (mode (vector-ref cfg 1))
+         (thresh (vector-ref cfg 2))
+         (raaimt (vector-ref cfg 3))
+         (racts (vector-ref rh 3))
+         (braa (vector-ref rh 4)))
+    (cond
+      ((eq? cmd 'ACT)
+       (vector-set! rh 6 (+ (vector-ref rh 6) 1))
+       (let* ((rkey (rh-row-key ch rk bg bk row))
+              (cnt (+ (hash-ref racts rkey 0) 1)))
+         (hash-set! racts rkey cnt)
+         (if (> cnt (vector-ref rh 7)) (vector-set! rh 7 cnt) #f)
+         ;; TRR: when row reaches threshold, schedule victim-row mitigation & reset counter
+         (if (and (eq? mode 'trr) (>= cnt thresh))
+             (begin
+               (hash-set! racts rkey 0)
+               (vector-set! rh 5 (append (vector-ref rh 5)
+                                         (list (vector 'trr ch rk bg bk row)))))
+             #f))
+       ;; RFM: increment per-bank Rolling Accumulated ACT counter
+       (if (eq? mode 'rfm)
+           (let* ((bkey (rh-bank-key ch rk bg bk))
+                  (raa (+ (hash-ref braa bkey 0) 1)))
+             (hash-set! braa bkey raa)
+             (if (>= raa raaimt)
+                 (begin
+                   (hash-set! braa bkey (- raa raaimt))
+                   (vector-set! rh 5 (append (vector-ref rh 5)
+                                             (list (vector 'rfm ch rk bg bk row)))))
+                 #f))
+           #f))
+      ((or (eq? cmd 'REFab) (eq? cmd 'REFpb))
+       ;; Normal refresh decrements RAA by RAAIMT (clamped at 0)
+       (if (eq? mode 'rfm)
+           (let* ((bkey (rh-bank-key ch rk bg bk))
+                  (raa (hash-ref braa bkey 0))
+                  (nraa (- raa raaimt)))
+             (hash-set! braa bkey (if (< nraa 0) 0 nraa)))
+           #f))
+      (else #f))))
+
+;; Pre-tick hook for mem_controller: drains pending TRR/RFM mitigations cleanly via dram_device
+(define (rh-pre-tick! rh mc tick)
+  (let ((pend (vector-ref rh 5)))
+    (if (null? pend)
+        #f
+        (let* ((m (car pend))
+               (kind (vector-ref m 0))
+               (ch (vector-ref m 1)) (rk (vector-ref m 2))
+               (bg (vector-ref m 3)) (bk (vector-ref m 4))
+               (dev (mc:device mc))
+               (tv (dram:timing-vec (mc:timing-table mc)))
+               (cmd (if (eq? kind 'rfm) 'RFMpb 'REFpb))
+               (dur (if (eq? kind 'rfm) (vector-ref tv 22) (vector-ref tv 19)))
+               (chk (dram-dev:can-issue? dev tick cmd ch rk bg bk 0)))
+          (if (eq? chk #t)
+              (begin
+                (dram-dev:issue! dev tick cmd ch rk bg bk 0)
+                (vector-set! rh 5 (cdr pend))
+                (vector-set! rh 8 (+ (vector-ref rh 8) 1))
+                (vector-set! rh 9 (+ (vector-ref rh 9) (if (eq? kind 'trr) 2 1)))
+                (vector-set! rh 10 (+ (vector-ref rh 10) dur))
+                #t)
+              (if (eq? (cdr chk) 'bank-not-idle-for-REFpb)
+                  (if (eq? (dram-dev:can-issue? dev tick 'PRE ch rk bg bk 0) #t)
+                      (begin (dram-dev:issue! dev tick 'PRE ch rk bg bk 0) #t)
+                      #f)
+                  #f))))))
+
+(define (rh:attach! rh)
+  (let* ((mc (vector-ref rh 1))
+         (dev (mc:device mc))
+         (prev-hook (vector-ref mc 9)))
+    (dram-dev:set-cmd-hook! dev (lambda (tick cmd ch rk bg bk row) (rh-on-cmd! rh tick cmd ch rk bg bk row)))
+    (mc:set-pre-tick-hook! mc
+      (lambda (m tick)
+        (if (and prev-hook (prev-hook m tick))
+            #t
+            (rh-pre-tick! rh m tick))))
+    rh))
+
+;; ── Attack workload generator (addresses targeting same bank, different rows) ──
+;; pattern: 'single-sided | 'double-sided | 'many-sided
+;; row-stride: byte stride between consecutive rows in the same bank (8388608 for DDR5-4800 RoBaRaCoCh)
+(define (rh:make-hammer-trace pattern count row-stride)
+  (let ((rows (cond
+                ((eq? pattern 'single-sided) (vector 10 20))
+                ((eq? pattern 'double-sided) (vector 9 11))       ;; sandwiches victim row 10!
+                (else (vector 2 4 6 8)))))                        ;; 4-sided many-sided hammer
+    (let ((nr (vector-length rows)))
+      (let loop ((i 0) (acc '()))
+        (if (>= i count)
+            (reverse acc)
+            (let ((r (vector-ref rows (remainder i nr))))
+              (loop (+ i 1) (cons (* r row-stride) acc))))))))
+
+(define (rh:mitigations rh) (vector-ref rh 8))
+(define (rh:max-row-acts rh) (vector-ref rh 7))
+
+(define (rh:stats rh)
+  (list (cons 'mode (vector-ref (vector-ref rh 2) 1))
+        (cons 'total-acts (vector-ref rh 6))
+        (cons 'max-row-acts (vector-ref rh 7))
+        (cons 'mitigations (vector-ref rh 8))
+        (cons 'victim-refreshes (vector-ref rh 9))
+        (cons 'extra-busy-cycles (vector-ref rh 10))))
