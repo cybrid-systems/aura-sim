@@ -1,0 +1,287 @@
+;; lib/sim/se_linux.aura — Linux AArch64 SE-mode syscall proxy with sandbox policy
+;;
+;; Handles svc #0 with syscall number in x8 and arguments in x0..x5 per Linux
+;; asm-generic/unistd.h (AArch64). Enforces sandbox path policy for file access
+;; and keeps clock_gettime / getrandom deterministic for reproducible simulation.
+
+(require "std/bytes" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+
+(export sim:se-linux-module-info
+        se:make-env se:install! se:stdout se:stderr se:exit-code
+        se:add-virtual-file! se:syscall-count)
+
+(define (sim:se-linux-module-info)
+  (list "se_linux" "Linux AArch64 SE-mode syscall proxy"))
+
+;; Errno constants (negated on return)
+(define *enoent* -2)
+(define *ebadf*  -9)
+(define *eacces* -13)
+(define *einval* -22)
+(define *enotty* -25)
+
+;; Environment vector:
+;;   0: 'se-linux-env
+;;   1: sandbox-root (string or #f; if #f, host file opens are denied unless in vfs)
+;;   2: fd-table (hash: fd -> vector #(kind data pos writable?))
+;;      kind: 'stdin | 'stdout | 'stderr | 'file
+;;   3: next-fd (int, starts at 3)
+;;   4: stdout-chunks (list of strings, reversed)
+;;   5: stderr-chunks (list of strings, reversed)
+;;   6: exit-code (#f or int)
+;;   7: vfs (hash: path -> bytes)
+;;   8: syscall-count (int)
+(define (se:make-env sandbox-root)
+  (let ((fds (make-hash)))
+    (hash-set! fds 0 (vector 'stdin  (make-bytes 0) 0 #f))
+    (hash-set! fds 1 (vector 'stdout (make-bytes 0) 0 #t))
+    (hash-set! fds 2 (vector 'stderr (make-bytes 0) 0 #t))
+    (vector 'se-linux-env sandbox-root fds 3 '() '() #f (make-hash) 0)))
+
+(define (se:add-virtual-file! env path content)
+  (let ((bv (if (bytes? content) content (string->bytes content))))
+    (hash-set! (vector-ref env 7) path bv)
+    #t))
+
+(define (se-join-strings rev-list)
+  (let loop ((xs (reverse rev-list)) (acc ""))
+    (if (null? xs) acc (loop (cdr xs) (string-append acc (car xs))))))
+
+(define (se:stdout env) (se-join-strings (vector-ref env 4)))
+(define (se:stderr env) (se-join-strings (vector-ref env 5)))
+(define (se:exit-code env) (vector-ref env 6))
+(define (se:syscall-count env) (vector-ref env 8))
+
+(define (se-ret! cpu val)
+  (if (>= val 0)
+      (cpu:set-x-int! cpu 0 val)
+      ;; Negative errno as 64-bit two's complement
+      (let ((u (bitwise-and val 4294967295)))
+        (cpu:set-x! cpu 0 u 4294967295))))
+
+(define (se-string-prefix? prefix s)
+  (let ((pn (string-length prefix))
+        (sn (string-length s)))
+    (if (> pn sn)
+        #f
+        (let loop ((i 0))
+          (if (>= i pn)
+              #t
+              (if (eq? (string-ref prefix i) (string-ref s i))
+                  (loop (+ i 1))
+                  #f))))))
+
+(define (se-has-dotdot? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0))
+      (if (>= (+ i 1) n)
+          #f
+          (if (and (eq? (string-ref s i) (string-ref "." 0))
+                   (eq? (string-ref s (+ i 1)) (string-ref "." 0)))
+              #t
+              (loop (+ i 1)))))))
+
+(define (se-sandbox-allowed? env path)
+  (let ((root (vector-ref env 1)))
+    (and root
+         (not (se-has-dotdot? path))
+         (se-string-prefix? root path))))
+
+(define (se-alloc-fd! env entry)
+  (let ((fd (vector-ref env 3)))
+    (hash-set! (vector-ref env 2) fd entry)
+    (vector-set! env 3 (+ fd 1))
+    fd))
+
+(define (se-handle-write! env cpu fd buf-addr count)
+  (let* ((mem (cpu:mem cpu))
+         (entry (hash-ref (vector-ref env 2) fd #f)))
+    (if (not entry)
+        *ebadf*
+        (let ((kind (vector-ref entry 0))
+              (bv (mem:read-bytes mem buf-addr count)))
+          (cond
+            ((eq? kind 'stdout)
+             (vector-set! env 4 (cons (bytes->string bv) (vector-ref env 4)))
+             count)
+            ((eq? kind 'stderr)
+             (vector-set! env 5 (cons (bytes->string bv) (vector-ref env 5)))
+             count)
+            ((eq? kind 'file)
+             (if (not (vector-ref entry 3))
+                 *ebadf*
+                 (let* ((old (vector-ref entry 1))
+                        (pos (vector-ref entry 2))
+                        (need (+ pos count))
+                        (cur-len (bytes-length old))
+                        (dst (if (> need cur-len)
+                                 (let ((nb (make-bytes need 0)))
+                                   (if (> cur-len 0) (bytes-copy! nb 0 old) #f)
+                                   (vector-set! entry 1 nb)
+                                   nb)
+                                 old)))
+                   (if (> count 0) (bytes-copy! dst pos bv) #f)
+                   (vector-set! entry 2 need)
+                   count)))
+            (else *ebadf*))))))
+
+(define (se-handle-read! env cpu fd buf-addr count)
+  (let* ((mem (cpu:mem cpu))
+         (entry (hash-ref (vector-ref env 2) fd #f)))
+    (if (not entry)
+        *ebadf*
+        (let* ((bv (vector-ref entry 1))
+               (pos (vector-ref entry 2))
+               (avail (- (bytes-length bv) pos))
+               (n (if (<= avail 0) 0 (if (< count avail) count avail))))
+          (if (> n 0)
+              (begin
+                (mem:write-bytes! mem buf-addr bv pos n)
+                (vector-set! entry 2 (+ pos n)))
+              #f)
+          n))))
+
+(define (se-handle-openat! env cpu path-addr flags)
+  (let* ((mem (cpu:mem cpu))
+         (path (mem:read-cstr mem path-addr 512))
+         (vfs (vector-ref env 7))
+         (vdata (hash-ref vfs path #f))
+         (writable? (not (= (bitwise-and flags 3) 0))))
+    (cond
+      (vdata
+       (se-alloc-fd! env (vector 'file vdata 0 writable?)))
+      ((se-sandbox-allowed? env path)
+       (let ((raw (try (read-file path) (catch (e) #f))))
+         (if raw
+             (se-alloc-fd! env (vector 'file (string->bytes raw) 0 writable?))
+             (if (not (= (bitwise-and flags 64) 0)) ;; O_CREAT
+                 (se-alloc-fd! env (vector 'file (make-bytes 0) 0 #t))
+                 *enoent*))))
+      (else *eacces*))))
+
+(define (se-handle-lseek! env fd offset whence)
+  (let ((entry (hash-ref (vector-ref env 2) fd #f)))
+    (if (not entry)
+        *ebadf*
+        (let* ((len (bytes-length (vector-ref entry 1)))
+               (cur (vector-ref entry 2))
+               (base (cond ((= whence 0) 0) ((= whence 1) cur) ((= whence 2) len) (else -1))))
+          (if (< base 0)
+              *einval*
+              (let ((npos (+ base offset)))
+                (if (< npos 0)
+                    *einval*
+                    (begin (vector-set! entry 2 npos) npos))))))))
+
+(define (se-handle-fstat! env cpu fd stat-addr)
+  (let ((entry (hash-ref (vector-ref env 2) fd #f))
+        (mem (cpu:mem cpu)))
+    (if (not entry)
+        *ebadf*
+        (let ((sz (bytes-length (vector-ref entry 1)))
+              (mode (if (eq? (vector-ref entry 0) 'file) 33188 8592))) ;; S_IFREG|0644 or S_IFCHR|0620
+          (mem:zero-fill! mem stat-addr 128)
+          (mem:write-u32! mem (+ stat-addr 16) mode)   ;; st_mode
+          (mem:write-u64! mem (+ stat-addr 48) sz)     ;; st_size
+          (mem:write-u32! mem (+ stat-addr 56) 4096)   ;; st_blksize
+          0))))
+
+(define (se-dispatch! env cpu imm16)
+  (vector-set! env 8 (+ (vector-ref env 8) 1))
+  (let ((nr (cpu:get-x-lo cpu 8))
+        (a0 (cpu:get-x-int cpu 0))
+        (a1 (cpu:get-x-int cpu 1))
+        (a2 (cpu:get-x-int cpu 2))
+        (a3 (cpu:get-x-int cpu 3))
+        (mem (cpu:mem cpu)))
+    (cond
+      ;; ioctl (29)
+      ((= nr 29) (se-ret! cpu *enotty*))
+      ;; openat (56): dirfd=a0, path=a1, flags=a2
+      ((= nr 56) (se-ret! cpu (se-handle-openat! env cpu a1 a2)))
+      ;; close (57)
+      ((= nr 57)
+       (if (hash-ref (vector-ref env 2) a0 #f)
+           (begin
+             (if (>= a0 3) (hash-remove! (vector-ref env 2) a0) #f)
+             (se-ret! cpu 0))
+           (se-ret! cpu *ebadf*)))
+      ;; lseek (62)
+      ((= nr 62)
+       (let ((off (if (>= (cpu:get-x-hi cpu 1) 2147483648)
+                      (- (cpu:get-x-lo cpu 1) 4294967296)
+                      a1)))
+         (se-ret! cpu (se-handle-lseek! env a0 off a2))))
+      ;; read (63)
+      ((= nr 63) (se-ret! cpu (se-handle-read! env cpu a0 a1 a2)))
+      ;; write (64)
+      ((= nr 64) (se-ret! cpu (se-handle-write! env cpu a0 a1 a2)))
+      ;; writev (66): fd=a0, iov=a1, iovcnt=a2
+      ((= nr 66)
+       (let loop ((i 0) (total 0))
+         (if (>= i a2)
+             (se-ret! cpu total)
+             (let* ((base (mem:read-u64 mem (+ a1 (* i 16))))
+                    (len  (mem:read-u64 mem (+ a1 (* i 16) 8)))
+                    (n (se-handle-write! env cpu a0 base len)))
+               (if (< n 0) (se-ret! cpu n) (loop (+ i 1) (+ total n)))))))
+      ;; fstat (80)
+      ((= nr 80) (se-ret! cpu (se-handle-fstat! env cpu a0 a1)))
+      ;; exit (93) / exit_group (94)
+      ((or (= nr 93) (= nr 94))
+       (let ((code (bitwise-and (cpu:get-x-lo cpu 0) 255)))
+         (vector-set! env 6 code)
+         (cpu:halt! cpu code)))
+      ;; set_tid_address (96) / set_robust_list (99)
+      ((= nr 96) (se-ret! cpu 1000))
+      ((= nr 99) (se-ret! cpu 0))
+      ;; clock_gettime (113): deterministic based on inst-count (1 ns/inst)
+      ((= nr 113)
+       (let* ((ticks (cpu:inst-count cpu))
+              (sec (quotient ticks 1000000000))
+              (nsec (modulo ticks 1000000000)))
+         (mem:write-u64! mem a1 sec)
+         (mem:write-u64! mem (+ a1 8) nsec)
+         (se-ret! cpu 0)))
+      ;; uname (160)
+      ((= nr 160)
+       (mem:zero-fill! mem a0 390)
+       (mem:write-bytes! mem a0 (string->bytes "Linux") 0 5)
+       (mem:write-bytes! mem (+ a0 65) (string->bytes "aura-sim") 0 8)
+       (mem:write-bytes! mem (+ a0 130) (string->bytes "6.8.0") 0 5)
+       (mem:write-bytes! mem (+ a0 260) (string->bytes "aarch64") 0 7)
+       (se-ret! cpu 0))
+      ;; getpid/gettid/getuid/geteuid/getgid/getegid
+      ((or (= nr 172) (= nr 178) (= nr 174) (= nr 175) (= nr 176) (= nr 177))
+       (se-ret! cpu 1000))
+      ;; brk (214)
+      ((= nr 214)
+       (let ((cur (mem:brk mem)))
+         (if (or (= a0 0) (< a0 cur))
+             (se-ret! cpu cur)
+             (se-ret! cpu (mem:set-brk! mem a0)))))
+      ;; munmap (215)
+      ((= nr 215) (mem:bump-version! mem) (se-ret! cpu 0))
+      ;; mmap (222): addr=a0, len=a1
+      ((= nr 222)
+       (let ((addr (mem:mmap-alloc! mem (if (> a1 0) a1 4096))))
+         (se-ret! cpu addr)))
+      ;; mprotect (226)
+      ((= nr 226) (mem:bump-version! mem) (se-ret! cpu 0))
+      ;; prlimit64 (261)
+      ((= nr 261) (se-ret! cpu 0))
+      ;; getrandom (278): deterministic bytes
+      ((= nr 278)
+       (let loop ((i 0))
+         (if (< i a1)
+             (begin (mem:write-u8! mem (+ a0 i) (bitwise-and (+ 41 (* i 37)) 255)) (loop (+ i 1)))
+             (se-ret! cpu a1))))
+      (else
+       (error "se: unimplemented Linux AArch64 syscall" nr)))))
+
+(define (se:install! cpu env)
+  (cpu:set-syscall-handler! cpu (lambda (c imm16) (se-dispatch! env c imm16)))
+  env)
