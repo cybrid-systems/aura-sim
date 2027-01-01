@@ -1,5 +1,416 @@
-;; lib/sim/kernel.aura — deterministic event kernel
-(export sim:kernel-module-info)
+;; lib/sim/kernel.aura — 确定性事件内核：仿真时钟、4 叉堆事件队列、时钟域、每组件 PRNG
+;;
+;; 性能设计（面向 Aura --jit / --ir / AOT）：
+;;   - SoA 平行 vector 4 叉最小堆：入队/出队零每事件堆对象分配
+;;   - 比较键 (tick, priority, seq) 全程 fixnum 比较，使用 hole-shift 减少写屏障次数
+;;   - 整数槽位 handler 表：O(1) vector-ref 分发，热路径无哈希查找
+;;   - 取消快路径：cancel-count == 0 时完全跳过哈希表检查
+;;   - 纯 32 位 fixnum PRNG（xorshift32 + FNV-1a 路径派生），不触发浮点提升
+
+(require "std/bitwise" all:)
+
+(export sim:kernel-module-info
+        sim:make-kernel sim:current-kernel sim:use-kernel! sim:reset!
+        sim:now sim:kernel-now sim:event-count sim:pending-count
+        sim:stopped? sim:stop-reason
+        sim:register-handler!
+        sim:schedule sim:schedule-prio sim:schedule-at sim:schedule-at-prio
+        sim:cancel! sim:step sim:run sim:stop
+        sim:make-clock-domain sim:clock-name sim:clock-period
+        sim:cycles->ticks sim:ticks->cycles
+        sim:make-prng sim:derive-prng sim:prng-next-u32! sim:prng-range! sim:prng-float!)
 
 (define (sim:kernel-module-info)
-  (list "kernel" "deterministic event kernel"))
+  (list "kernel" "deterministic event kernel (SoA 4-ary heap)"))
+
+;; ── Kernel vector layout (17 slots) ──
+;;  0: tag 'sim-kernel
+;;  1: now (tick)
+;;  2: next-seq
+;;  3: heap-size
+;;  4: heap-cap
+;;  5: ticks vector
+;;  6: prios vector
+;;  7: seqs vector
+;;  8: targets vector (integer handler-id or procedure)
+;;  9: payloads vector
+;; 10: handlers vector
+;; 11: handler-count
+;; 12: cancelled hash (seq -> #t)
+;; 13: cancel-count
+;; 14: stop-reason (#f when running)
+;; 15: executed-count
+;; 16: global-seed
+
+(define *sim-init-cap* 256)
+(define *sim-init-handlers* 64)
+
+(define (sim:make-kernel seed)
+  (let ((k (make-vector 17 #f)))
+    (vector-set! k 0 'sim-kernel)
+    (vector-set! k 1 0)
+    (vector-set! k 2 0)
+    (vector-set! k 3 0)
+    (vector-set! k 4 *sim-init-cap*)
+    (vector-set! k 5 (make-vector *sim-init-cap* 0))
+    (vector-set! k 6 (make-vector *sim-init-cap* 0))
+    (vector-set! k 7 (make-vector *sim-init-cap* 0))
+    (vector-set! k 8 (make-vector *sim-init-cap* #f))
+    (vector-set! k 9 (make-vector *sim-init-cap* #f))
+    (vector-set! k 10 (make-vector *sim-init-handlers* #f))
+    (vector-set! k 11 0)
+    (vector-set! k 12 (hash))
+    (vector-set! k 13 0)
+    (vector-set! k 14 #f)
+    (vector-set! k 15 0)
+    (vector-set! k 16 (bitwise-and seed 4294967295))
+    k))
+
+(define *sim-default-kernel* (sim:make-kernel 1))
+
+(define (sim:current-kernel) *sim-default-kernel*)
+
+(define (sim:use-kernel! k)
+  (set! *sim-default-kernel* k)
+  k)
+
+(define (sim:reset! seed)
+  (let ((k (sim:make-kernel seed)))
+    (set! *sim-default-kernel* k)
+    k))
+
+(define (sim:kernel-now k) (vector-ref k 1))
+(define (sim:now) (vector-ref *sim-default-kernel* 1))
+(define (sim:event-count) (vector-ref *sim-default-kernel* 15))
+(define (sim:pending-count) (vector-ref *sim-default-kernel* 3))
+(define (sim:stopped?) (not (eq? (vector-ref *sim-default-kernel* 14) #f)))
+(define (sim:stop-reason) (vector-ref *sim-default-kernel* 14))
+
+;; ── Handler table (O(1) integer slot dispatch) ──
+(define (sim:register-handler! proc)
+  (let* ((k *sim-default-kernel*)
+         (cnt (vector-ref k 11))
+         (hvec (vector-ref k 10))
+         (cap (vector-length hvec)))
+    (if (>= cnt cap)
+        (let ((new-vec (make-vector (* cap 2) #f))
+              (i 0))
+          (while (< i cnt)
+            (vector-set! new-vec i (vector-ref hvec i))
+            (set! i (+ i 1)))
+          (vector-set! k 10 new-vec)
+          (set! hvec new-vec))
+        '())
+    (vector-set! hvec cnt proc)
+    (vector-set! k 11 (+ cnt 1))
+    cnt))
+
+;; ── Vector growth helper ──
+(define (sim-vec-grow old-v old-len new-cap fill)
+  (let ((nv (make-vector new-cap fill))
+        (i 0))
+    (while (< i old-len)
+      (vector-set! nv i (vector-ref old-v i))
+      (set! i (+ i 1)))
+    nv))
+
+(define (sim-heap-grow! k)
+  (let* ((old-cap (vector-ref k 4))
+         (new-cap (* old-cap 2))
+         (sz (vector-ref k 3)))
+    (vector-set! k 5 (sim-vec-grow (vector-ref k 5) sz new-cap 0))
+    (vector-set! k 6 (sim-vec-grow (vector-ref k 6) sz new-cap 0))
+    (vector-set! k 7 (sim-vec-grow (vector-ref k 7) sz new-cap 0))
+    (vector-set! k 8 (sim-vec-grow (vector-ref k 8) sz new-cap #f))
+    (vector-set! k 9 (sim-vec-grow (vector-ref k 9) sz new-cap #f))
+    (vector-set! k 4 new-cap)))
+
+;; ── Strict total order on (tick, prio, seq) ──
+(define (sim-key-less? t1 p1 s1 t2 p2 s2)
+  (if (< t1 t2)
+      #t
+      (if (> t1 t2)
+          #f
+          (if (< p1 p2)
+              #t
+              (if (> p1 p2)
+                  #f
+                  (< s1 s2))))))
+
+;; ── 4-ary heap push (hole-shift, zero allocation) ──
+(define (sim:schedule-at-prio tick prio target payload)
+  (let ((k *sim-default-kernel*))
+    (if (< tick (vector-ref k 1))
+        (error (string-append "sim:schedule-at-prio: cannot schedule in the past (tick="
+                              (number->string tick) " < now="
+                              (number->string (vector-ref k 1)) ")"))
+        '())
+    (let ((sz (vector-ref k 3))
+          (cap (vector-ref k 4)))
+      (if (>= sz cap) (sim-heap-grow! k) '())
+      (let ((seq (vector-ref k 2))
+            (ticks (vector-ref k 5))
+            (prios (vector-ref k 6))
+            (seqs (vector-ref k 7))
+            (targets (vector-ref k 8))
+            (payloads (vector-ref k 9))
+            (idx sz))
+        (vector-set! k 2 (+ seq 1))
+        (vector-set! k 3 (+ sz 1))
+        ;; sift-up with hole shift (inlined tick-first comparison, lazy prio/seq read)
+        (let ((done #f))
+          (while (and (> idx 0) (not done))
+            (let* ((pidx (quotient (- idx 1) 4))
+                   (pt (vector-ref ticks pidx)))
+              (if (or (< tick pt)
+                      (and (= tick pt)
+                           (let ((pp (vector-ref prios pidx)))
+                             (or (< prio pp)
+                                 (and (= prio pp)
+                                      (< seq (vector-ref seqs pidx)))))))
+                  (begin
+                    (vector-set! ticks idx pt)
+                    (vector-set! prios idx (vector-ref prios pidx))
+                    (vector-set! seqs idx (vector-ref seqs pidx))
+                    (vector-set! targets idx (vector-ref targets pidx))
+                    (vector-set! payloads idx (vector-ref payloads pidx))
+                    (set! idx pidx))
+                  (set! done #t)))))
+        (vector-set! ticks idx tick)
+        (vector-set! prios idx prio)
+        (vector-set! seqs idx seq)
+        (vector-set! targets idx target)
+        (vector-set! payloads idx payload)
+        seq))))
+
+(define (sim:schedule-at tick target payload)
+  (sim:schedule-at-prio tick 0 target payload))
+
+(define (sim:schedule-prio delay-ticks prio target payload)
+  (if (< delay-ticks 0)
+      (error "sim:schedule-prio: delay-ticks must be >= 0")
+      (sim:schedule-at-prio (+ (vector-ref *sim-default-kernel* 1) delay-ticks)
+                            prio target payload)))
+
+(define (sim:schedule delay-ticks target payload)
+  (if (< delay-ticks 0)
+      (error "sim:schedule: delay-ticks must be >= 0")
+      (sim:schedule-at-prio (+ (vector-ref *sim-default-kernel* 1) delay-ticks)
+                            0 target payload)))
+
+(define (sim:cancel! seq)
+  (let ((k *sim-default-kernel*))
+    (let ((tbl (vector-ref k 12)))
+      (if (not (hash-ref tbl seq #f))
+          (begin
+            (hash-set! tbl seq #t)
+            (vector-set! k 13 (+ (vector-ref k 13) 1)))
+          '())
+      #t)))
+
+(define (sim:stop reason)
+  (vector-set! *sim-default-kernel* 14 (if reason reason 'stopped))
+  #t)
+
+;; ── 4-ary heap pop-and-dispatch (hole-shift sift-down) ──
+(define (sim-heap-pop-and-sift! k)
+  (let* ((sz (- (vector-ref k 3) 1))
+         (ticks (vector-ref k 5))
+         (prios (vector-ref k 6))
+         (seqs (vector-ref k 7))
+         (targets (vector-ref k 8))
+         (payloads (vector-ref k 9)))
+    (vector-set! k 3 sz)
+    (if (> sz 0)
+        (let ((lt (vector-ref ticks sz))
+              (lp (vector-ref prios sz))
+              (ls (vector-ref seqs sz))
+              (ltgt (vector-ref targets sz))
+              (lpay (vector-ref payloads sz))
+              (idx 0)
+              (done #f))
+          ;; Clear trailing refs for GC friendliness
+          (vector-set! targets sz #f)
+          (vector-set! payloads sz #f)
+          (while (not done)
+            (let ((c1 (+ (* idx 4) 1)))
+              (if (>= c1 sz)
+                  (set! done #t)
+                  (let ((best c1)
+                        (bt (vector-ref ticks c1))
+                        (bp (vector-ref prios c1))
+                        (bs (vector-ref seqs c1))
+                        (c (+ c1 1))
+                        (cend (+ c1 4)))
+                    (if (> cend sz) (set! cend sz) '())
+                    (while (< c cend)
+                      (let ((ct (vector-ref ticks c)))
+                        (if (< ct bt)
+                            (begin
+                              (set! best c)
+                              (set! bt ct)
+                              (set! bp (vector-ref prios c))
+                              (set! bs (vector-ref seqs c)))
+                            (if (= ct bt)
+                                (let ((cp (vector-ref prios c)))
+                                  (if (< cp bp)
+                                      (begin
+                                        (set! best c)
+                                        (set! bp cp)
+                                        (set! bs (vector-ref seqs c)))
+                                      (if (= cp bp)
+                                          (let ((cs (vector-ref seqs c)))
+                                            (if (< cs bs)
+                                                (begin
+                                                  (set! best c)
+                                                  (set! bs cs))
+                                                '()))
+                                          '())))
+                                '())))
+                      (set! c (+ c 1)))
+                    (if (or (< bt lt)
+                            (and (= bt lt)
+                                 (or (< bp lp)
+                                     (and (= bp lp) (< bs ls)))))
+                        (begin
+                          (vector-set! ticks idx bt)
+                          (vector-set! prios idx bp)
+                          (vector-set! seqs idx bs)
+                          (vector-set! targets idx (vector-ref targets best))
+                          (vector-set! payloads idx (vector-ref payloads best))
+                          (set! idx best))
+                        (set! done #t))))))
+          (vector-set! ticks idx lt)
+          (vector-set! prios idx lp)
+          (vector-set! seqs idx ls)
+          (vector-set! targets idx ltgt)
+          (vector-set! payloads idx lpay))
+        (begin
+          (vector-set! targets 0 #f)
+          (vector-set! payloads 0 #f)))))
+
+(define (sim:step)
+  (let ((k *sim-default-kernel*))
+    (if (not (eq? (vector-ref k 14) #f))
+        #f
+        (let ((dispatched #f)
+              (done #f))
+          (while (and (not done) (> (vector-ref k 3) 0))
+            (let* ((ticks (vector-ref k 5))
+                   (seqs (vector-ref k 7))
+                   (targets (vector-ref k 8))
+                   (payloads (vector-ref k 9))
+                   (ev-tick (vector-ref ticks 0))
+                   (ev-seq (vector-ref seqs 0))
+                   (ev-target (vector-ref targets 0))
+                   (ev-payload (vector-ref payloads 0)))
+              (sim-heap-pop-and-sift! k)
+              (if (and (> (vector-ref k 13) 0)
+                       (hash-ref (vector-ref k 12) ev-seq #f))
+                  (begin
+                    (hash-remove! (vector-ref k 12) ev-seq)
+                    (vector-set! k 13 (- (vector-ref k 13) 1)))
+                  (begin
+                    (vector-set! k 1 ev-tick)
+                    (vector-set! k 15 (+ (vector-ref k 15) 1))
+                    (if (number? ev-target)
+                        ((vector-ref (vector-ref k 10) ev-target) ev-tick ev-payload)
+                        (ev-target ev-tick ev-payload))
+                    (set! dispatched #t)
+                    (set! done #t)))))
+          dispatched))))
+
+;; Run until tick > until-tick (pass -1 to run until queue empty or sim:stop)
+(define (sim:run until-tick)
+  (let ((k *sim-default-kernel*)
+        (has-limit (>= until-tick 0))
+        (keep-going #t))
+    (while (and keep-going
+                (eq? (vector-ref k 14) #f)
+                (> (vector-ref k 3) 0))
+      (let* ((ticks (vector-ref k 5))
+             (ev-tick (vector-ref ticks 0)))
+        (if (and has-limit (> ev-tick until-tick))
+            (begin
+              (vector-set! k 1 until-tick)
+              (set! keep-going #f))
+            (let* ((seqs (vector-ref k 7))
+                   (targets (vector-ref k 8))
+                   (payloads (vector-ref k 9))
+                   (ev-seq (vector-ref seqs 0))
+                   (ev-target (vector-ref targets 0))
+                   (ev-payload (vector-ref payloads 0)))
+              (sim-heap-pop-and-sift! k)
+              (if (and (> (vector-ref k 13) 0)
+                       (hash-ref (vector-ref k 12) ev-seq #f))
+                  (begin
+                    (hash-remove! (vector-ref k 12) ev-seq)
+                    (vector-set! k 13 (- (vector-ref k 13) 1)))
+                  (begin
+                    (vector-set! k 1 ev-tick)
+                    (vector-set! k 15 (+ (vector-ref k 15) 1))
+                    (if (number? ev-target)
+                        ((vector-ref (vector-ref k 10) ev-target) ev-tick ev-payload)
+                        (ev-target ev-tick ev-payload))))))))
+    (vector-ref k 1)))
+
+;; ── Clock domains ──
+;; #(sim-clock name period-ticks)
+(define (sim:make-clock-domain name period-ticks)
+  (if (<= period-ticks 0)
+      (error "sim:make-clock-domain: period-ticks must be > 0")
+      (let ((c (make-vector 3 #f)))
+        (vector-set! c 0 'sim-clock)
+        (vector-set! c 1 name)
+        (vector-set! c 2 period-ticks)
+        c)))
+
+(define (sim:clock-name c) (vector-ref c 1))
+(define (sim:clock-period c) (vector-ref c 2))
+(define (sim:cycles->ticks c cycles) (* cycles (vector-ref c 2)))
+(define (sim:ticks->cycles c ticks) (quotient ticks (vector-ref c 2)))
+
+;; ── Deterministic per-component PRNG substreams (32-bit xorshift, pure fixnum) ──
+;; #(sim-prng state)
+(define *u32-mask* 4294967295)
+
+(define (sim-fnv1a-mix h s)
+  (let ((acc (bitwise-and h *u32-mask*))
+        (n (string-length s))
+        (i 0))
+    (while (< i n)
+      (set! acc (bitwise-xor acc (char->integer (string-ref s i))))
+      ;; FNV prime 16777619 fits comfortably in 62-bit fixnum after mul with u32
+      (set! acc (bitwise-and (* acc 16777619) *u32-mask*))
+      (set! i (+ i 1)))
+    acc))
+
+(define (sim:make-prng seed)
+  (let ((s (bitwise-and seed *u32-mask*))
+        (v (make-vector 2 #f)))
+    (if (= s 0) (set! s 2463534242) '())
+    (vector-set! v 0 'sim-prng)
+    (vector-set! v 1 s)
+    v))
+
+(define (sim:derive-prng global-seed component-path)
+  (let* ((base (bitwise-xor 2166136261 (bitwise-and global-seed *u32-mask*)))
+         (mixed (sim-fnv1a-mix (bitwise-and (* base 16777619) *u32-mask*) component-path)))
+    (sim:make-prng mixed)))
+
+(define (sim:prng-next-u32! rng)
+  (let ((x (vector-ref rng 1)))
+    (set! x (bitwise-and (bitwise-xor x (arithmetic-shift x 13)) *u32-mask*))
+    (set! x (bitwise-xor x (arithmetic-shift x -17)))
+    (set! x (bitwise-and (bitwise-xor x (arithmetic-shift x 5)) *u32-mask*))
+    (if (= x 0) (set! x 2463534242) '())
+    (vector-set! rng 1 x)
+    x))
+
+(define (sim:prng-range! rng bound)
+  (if (<= bound 0)
+      (error "sim:prng-range!: bound must be > 0")
+      (modulo (sim:prng-next-u32! rng) bound)))
+
+(define (sim:prng-float! rng)
+  (/ (sim:prng-next-u32! rng) 4294967296.0))
