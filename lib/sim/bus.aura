@@ -1,0 +1,5 @@
+;; lib/sim/bus.aura — aura bus transaction interconnect
+(export sim:bus-module-info)
+
+(define (sim:bus-module-info)
+  (list "bus" "aura bus transaction interconnect"))

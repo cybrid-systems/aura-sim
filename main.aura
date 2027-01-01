@@ -1,3 +1,11 @@
-;; aura-sim 入口。目前只是骨架，内核与组件按 docs/roadmap.md 逐步实现。
-(display "aura-sim: skeleton, see docs/design.md")
+;; aura-sim 入口
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/dram" all:)
+(require "lib/sim/pim" all:)
+(require "lib/sim/dse" all:)
+
+(display "aura-sim: next-gen CPU full-system simulator (ARM64 first)")
 (newline)

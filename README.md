@@ -8,7 +8,14 @@
 git clone https://github.com/cybrid-systems/aura-sim.git && cd aura-sim && aura run
 ```
 
+运行全部测试：
+
+```sh
+aura test
+```
+
 ## 文档
 
 - [整体设计](docs/design.md)
 - [路线图](docs/roadmap.md)
+- [模块划分](lib/sim/README.md)

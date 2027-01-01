@@ -1,0 +1,95 @@
+;; lib/sim/test.aura — 最小测试辅助（纯 Aura，零第三方依赖）
+;; 与 `aura test` 配合使用：失败时通过 error 返回非零退出码。
+
+(export test:begin test:case test:assert-true test:assert-eq test:assert-ne
+        test:assert-error test:finish test:passed test:failed test:val->string)
+
+(define *sim-test-suite* "")
+(define *sim-test-passed* 0)
+(define *sim-test-failed* 0)
+(define *sim-test-errors* '())
+
+(define (test:val->string v)
+  (cond
+    ((string? v) v)
+    ((number? v) (number->string v))
+    ((symbol? v) (symbol->string v))
+    ((boolean? v) (if v "#t" "#f"))
+    ((null? v) "()")
+    (else (json-encode v))))
+
+(define (test:begin name)
+  (set! *sim-test-suite* name)
+  (set! *sim-test-passed* 0)
+  (set! *sim-test-failed* 0)
+  (set! *sim-test-errors* '())
+  #t)
+
+(define (test:passed) *sim-test-passed*)
+(define (test:failed) *sim-test-failed*)
+
+(define (test:assert-true cond msg)
+  (if cond
+      #t
+      (error (string-append "assertion failed: " msg))))
+
+(define (test:assert-eq expected actual msg)
+  (if (equal? expected actual)
+      #t
+      (error (string-append "assertion failed (" msg "): expected "
+                            (test:val->string expected) ", got " (test:val->string actual)))))
+
+(define (test:assert-ne unexpected actual msg)
+  (if (not (equal? unexpected actual))
+      #t
+      (error (string-append "assertion failed (" msg "): expected value != "
+                            (test:val->string unexpected)))))
+
+(define (test:assert-error thunk msg)
+  (let ((caught #f))
+    (try
+      (thunk)
+      (catch e
+        (set! caught #t)))
+    (if caught
+        #t
+        (error (string-append "assertion failed (" msg "): expected error but succeeded")))))
+
+(define (test:case name thunk)
+  (let ((ok #t)
+        (err-msg ""))
+    (try
+      (thunk)
+      (catch e
+        (set! ok #f)
+        (set! err-msg (if (string? e) e (test:val->string e)))))
+    (if ok
+        (begin
+          (set! *sim-test-passed* (+ *sim-test-passed* 1))
+          #t)
+        (begin
+          (set! *sim-test-failed* (+ *sim-test-failed* 1))
+          (set! *sim-test-errors*
+                (cons (string-append *sim-test-suite* ":" name " FAILED: " err-msg)
+                      *sim-test-errors*))
+          (display *sim-test-suite*)
+          (display ":")
+          (display name)
+          (display " FAILED: ")
+          (display err-msg)
+          (newline)
+          #f))))
+
+(define (test:finish)
+  (display "[")
+  (display *sim-test-suite*)
+  (display "] ")
+  (display *sim-test-passed*)
+  (display " passed, ")
+  (display *sim-test-failed*)
+  (display " failed")
+  (newline)
+  (if (> *sim-test-failed* 0)
+      (error (string-append *sim-test-suite* ": "
+                            (number->string *sim-test-failed*) " test(s) failed"))
+      #t))

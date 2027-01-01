@@ -1,0 +1,5 @@
+;; lib/sim/kernel.aura — deterministic event kernel
+(export sim:kernel-module-info)
+
+(define (sim:kernel-module-info)
+  (list "kernel" "deterministic event kernel"))

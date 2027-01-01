@@ -1,0 +1,5 @@
+;; lib/sim/component.aura — component model and lifecycle
+(export sim:component-module-info)
+
+(define (sim:component-module-info)
+  (list "component" "component model and lifecycle"))

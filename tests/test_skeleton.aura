@@ -1,0 +1,27 @@
+;; tests/test_skeleton.aura — 仓库骨架与模块加载冒烟测试
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/dram" all:)
+(require "lib/sim/pim" all:)
+(require "lib/sim/dse" all:)
+
+(test:begin "skeleton")
+
+(test:case "modules-loaded"
+  (lambda ()
+    (test:assert-eq "kernel" (car (sim:kernel-module-info)) "kernel module")
+    (test:assert-eq "bus" (car (sim:bus-module-info)) "bus module")
+    (test:assert-eq "component" (car (sim:component-module-info)) "component module")
+    (test:assert-eq "isa" (car (sim:isa-module-info)) "isa module")
+    (test:assert-eq "dram" (car (sim:dram-module-info)) "dram module")
+    (test:assert-eq "pim" (car (sim:pim-module-info)) "pim module")
+    (test:assert-eq "dse" (car (sim:dse-module-info)) "dse module")))
+
+(test:case "assert-error-works"
+  (lambda ()
+    (test:assert-error (lambda () (error "boom")) "catches error")))
+
+(test:finish)

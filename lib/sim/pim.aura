@@ -1,0 +1,5 @@
+;; lib/sim/pim.aura — PIM units and command interface
+(export sim:pim-module-info)
+
+(define (sim:pim-module-info)
+  (list "pim" "PIM units and command interface"))

@@ -1,0 +1,5 @@
+;; lib/sim/dram.aura — cycle-accurate DRAM subsystem
+(export sim:dram-module-info)
+
+(define (sim:dram-module-info)
+  (list "dram" "cycle-accurate DRAM subsystem"))

@@ -1,0 +1,5 @@
+;; lib/sim/dse.aura — evolutionary design space exploration
+(export sim:dse-module-info)
+
+(define (sim:dse-module-info)
+  (list "dse" "evolutionary design space exploration"))

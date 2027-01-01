@@ -1,0 +1,5 @@
+;; lib/sim/isa.aura — ISA interface (ARM64 first, RV64GC later)
+(export sim:isa-module-info)
+
+(define (sim:isa-module-info)
+  (list "isa" "ISA interface (ARM64 first, RV64GC later)"))
