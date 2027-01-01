@@ -1,0 +1,94 @@
+;; lib/sim/spec_macro.aura — Config Specialization via Aura Macros & Quasiquote (#81)
+;; Generates per-config specialized OOO runner and unrolled set-associative Cache probe functions
+;; at macro-expansion / compile time, folding width, rob-cap, sets, ways, and line-bytes as literals.
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/ooo_core" all:)
+
+(export sim:spec-macro-module-info
+        spec:compile-ooo-runner
+        spec:compile-cache-probe)
+
+(define (sim:spec-macro-module-info)
+  (list "spec_macro" "Macro/quasiquote config specialization for OOO runner and unrolled cache probe"))
+
+;; Compile-time quasiquote template builder (using explicit string-append + number->string for exact literal folding)
+(define (spec:compile-ooo-runner width rob-cap)
+  (let ((w-s (number->string width))
+        (r-s (number->string rob-cap)))
+    (eval
+      (string-append
+        "(lambda (c max-cycles)"
+        "  (let* ((cpu (vector-ref c 1))"
+        "         (start-cyc (vector-ref c 16))"
+        "         (skipped 0))"
+        "    (let loop ((elapsed 0))"
+        "      (if (or (>= elapsed max-cycles)"
+        "              (and (cpu:halted? cpu) (null? (vector-ref c 5))))"
+        "          (list (cons 'cycles (- (vector-ref c 16) start-cyc))"
+        "                (cons 'committed (vector-ref c 17))"
+        "                (cons 'ipc (ooo:ipc c))"
+        "                (cons 'spec-width " w-s ")"
+        "                (cons 'spec-rob-cap " r-s ")"
+        "                (cons 'skipped skipped))"
+        "          (let ((lsq (vector-ref c 12))"
+        "                (rob (vector-ref c 5)))"
+        "            (if (not (null? lsq))"
+        "                (begin (ooo:tick! c) (sim:run (+ (sim:now) 1)) (loop (- (vector-ref c 16) start-cyc)))"
+        "                (begin"
+        "                  (let ((now (vector-ref c 16)))"
+        "                    (if (and (not (null? rob))"
+        "                             (not (vector-ref (car rob) 11))"
+        "                             (or (cpu:halted? cpu) (>= (length rob) " r-s ")))"
+        "                        (let scan ((xs rob) (all-iss? #t) (min-rt 999999999))"
+        "                          (if (null? xs)"
+        "                              (if (and all-iss? (< min-rt 999999999) (> min-rt (+ now 1)))"
+        "                                  (let ((jump (- min-rt (+ now 1))))"
+        "                                    (vector-set! c 16 (+ now jump))"
+        "                                    (set! skipped (+ skipped jump)))"
+        "                                  #f)"
+        "                              (let ((re (car xs)))"
+        "                                (if (not (vector-ref re 9))"
+        "                                    (scan '() #f min-rt)"
+        "                                    (let ((rt (vector-ref re 10)))"
+        "                                      (scan (cdr xs) #t (if (and (>= rt 0) (< rt min-rt)) rt min-rt)))))))"
+        "                        #f))"
+        "                  (ooo:tick! c)"
+        "                  (loop (- (vector-ref c 16) start-cyc)))))))))"))))
+
+(define (spec:compile-cache-probe sets ways line-bytes)
+  (let ((s-s (number->string sets))
+        (w-s (number->string ways))
+        (l-s (number->string line-bytes)))
+    (eval
+      (string-append
+        "(lambda (tags lru addrs n)"
+        "  (let loop ((i 0) (hits 0) (tick 1))"
+        "    (if (>= i n)"
+        "        hits"
+        "        (let* ((addr (vector-ref addrs i))"
+        "               (line (quotient addr " l-s "))"
+        "               (set-idx (remainder line " s-s "))"
+        "               (tag  (quotient line " s-s "))"
+        "               (base (* set-idx " w-s "))"
+        "               (hit-w"
+        "                 (cond"
+        "                   ((= (vector-ref tags base) tag) 0)"
+        "                   ((and (> " w-s " 1) (= (vector-ref tags (+ base 1)) tag)) 1)"
+        "                   ((and (> " w-s " 2) (= (vector-ref tags (+ base 2)) tag)) 2)"
+        "                   ((and (> " w-s " 3) (= (vector-ref tags (+ base 3)) tag)) 3)"
+        "                   (else -1))))"
+        "          (if (>= hit-w 0)"
+        "              (begin"
+        "                (vector-set! lru (+ base hit-w) tick)"
+        "                (loop (+ i 1) (+ hits 1) (+ tick 1)))"
+        "              (let ((vic (let vscan ((k 1) (bv 0) (mt (vector-ref lru base)))"
+        "                           (if (>= k " w-s ")"
+        "                               bv"
+        "                               (let ((lt (vector-ref lru (+ base k))))"
+        "                                 (if (< lt mt) (vscan (+ k 1) k lt) (vscan (+ k 1) bv mt)))))))"
+        "                (vector-set! tags (+ base vic) tag)"
+        "                (vector-set! lru  (+ base vic) tick)"
+        "                (loop (+ i 1) hits (+ tick 1))))))))"))))
