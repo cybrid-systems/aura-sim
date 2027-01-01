@@ -1029,7 +1029,7 @@
                (tbv (vector-ref dc 12))
                (build-tb (vector-ref dc 13))
                (tb-out (vector 0)))
-          (let loop ((pc (vector-ref c 3)) (n 0) (hits 0) (ver (vector-ref dc 5)))
+          (let loop ((pc (vector-ref c 3)) (n 0) (hits 0) (ver (vector-ref dc 5)) (ctb #f))
             (if (or (>= n max-steps) (vector-ref c 6))
                 (begin
                   (vector-set! c 3 pc)
@@ -1038,10 +1038,12 @@
                   n)
                 (let ((rem (- max-steps n)))
                   (if (= (vector-ref mem 3) ver)
-                      (let ((idx (bitwise-and (arithmetic-shift pc -2) mask)))
-                        (if (= (vector-ref tbk idx) pc)
-                            (let* ((tb (vector-ref tbv idx))
-                                   (tlen (vector-ref tb 0)))
+                      (let ((tb (if ctb
+                                    ctb
+                                    (let ((idx (bitwise-and (arithmetic-shift pc -2) mask)))
+                                      (if (= (vector-ref tbk idx) pc) (vector-ref tbv idx) #f)))))
+                        (if tb
+                            (let ((tlen (vector-ref tb 0)))
                               (if (<= tlen rem)
                                   (if (vector-ref tb 1)
                                       ;; Self-looping TB!
@@ -1053,17 +1055,43 @@
                                               (vector-set! c 8 (+ (vector-ref c 8) (+ n done)))
                                               (vector-set! dc 6 (+ (vector-ref dc 6) (+ hits done)))
                                               (+ n done))
-                                            (loop npc (+ n done) (+ hits done) ver)))
-                                      ;; Straight-line TB!
+                                            (if (= npc (vector-ref tb 4))
+                                                (loop npc (+ n done) (+ hits done) ver (vector-ref tb 5))
+                                                (if (= npc (vector-ref tb 6))
+                                                    (loop npc (+ n done) (+ hits done) ver (vector-ref tb 7))
+                                                    (let* ((nidx (bitwise-and (arithmetic-shift npc -2) mask))
+                                                           (ntb (if (= (vector-ref tbk nidx) npc) (vector-ref tbv nidx) #f)))
+                                                      (if (and ntb (= (vector-ref mem 3) ver))
+                                                          (if (= (vector-ref tb 4) -1)
+                                                              (begin (vector-set! tb 4 npc) (vector-set! tb 5 ntb))
+                                                              (if (= (vector-ref tb 6) -1)
+                                                                  (begin (vector-set! tb 6 npc) (vector-set! tb 7 ntb))
+                                                                  #f))
+                                                          #f)
+                                                      (loop npc (+ n done) (+ hits done) ver ntb))))))
+                                      ;; Straight-line TB with direct TB chaining!
                                       (let ((npc ((vector-ref tb 3) c rlo rhi)))
                                         (if (< npc 0)
                                             (begin
                                               (vector-set! c 8 (+ (vector-ref c 8) (+ n tlen)))
                                               (vector-set! dc 6 (+ (vector-ref dc 6) (+ hits tlen)))
                                               (+ n tlen))
-                                            (loop npc (+ n tlen) (+ hits tlen) ver))))
+                                            (if (= npc (vector-ref tb 4))
+                                                (loop npc (+ n tlen) (+ hits tlen) ver (vector-ref tb 5))
+                                                (if (= npc (vector-ref tb 6))
+                                                    (loop npc (+ n tlen) (+ hits tlen) ver (vector-ref tb 7))
+                                                    (let* ((nidx (bitwise-and (arithmetic-shift npc -2) mask))
+                                                           (ntb (if (= (vector-ref tbk nidx) npc) (vector-ref tbv nidx) #f)))
+                                                      (if (and ntb (= (vector-ref mem 3) ver))
+                                                          (if (= (vector-ref tb 4) -1)
+                                                              (begin (vector-set! tb 4 npc) (vector-set! tb 5 ntb))
+                                                              (if (= (vector-ref tb 6) -1)
+                                                                  (begin (vector-set! tb 6 npc) (vector-set! tb 7 ntb))
+                                                                  #f))
+                                                          #f)
+                                                      (loop npc (+ n tlen) (+ hits tlen) ver ntb)))))))
                                   ;; Tail steps (< tlen remaining): exact single-instruction step
-                                  (let ((cfn (if (= (vector-ref keys idx) pc) (vector-ref cvals idx) (fill-fn dc pc mem))))
+                                  (let* ((idx (bitwise-and (arithmetic-shift pc -2) mask)) (cfn (if (= (vector-ref keys idx) pc) (vector-ref cvals idx) (fill-fn dc pc mem))))
                                     (if cfn
                                         (let ((npc (cfn c rlo rhi)))
                                           (if (< npc 0)
@@ -1071,7 +1099,7 @@
                                                 (vector-set! c 8 (+ (vector-ref c 8) (+ n 1)))
                                                 (vector-set! dc 6 (+ (vector-ref dc 6) (+ hits 1)))
                                                 (+ n 1))
-                                              (loop npc (+ n 1) (+ hits 1) (vector-ref dc 5))))
+                                              (loop npc (+ n 1) (+ hits 1) (vector-ref dc 5) #f)))
                                         (begin
                                           (vector-set! c 3 pc)
                                           (vector-set! c 8 (+ (vector-ref c 8) n))
@@ -1093,15 +1121,15 @@
                                                     (vector-set! c 8 (+ (vector-ref c 8) (+ n done)))
                                                     (vector-set! dc 6 (+ (vector-ref dc 6) (+ hits (- done tlen))))
                                                     (+ n done))
-                                                  (loop npc (+ n done) (+ hits (- done tlen)) nver)))
+                                                  (loop npc (+ n done) (+ hits (- done tlen)) nver #f)))
                                             (let ((npc ((vector-ref tb 3) c rlo rhi)))
                                               (if (< npc 0)
                                                   (begin
                                                     (vector-set! c 8 (+ (vector-ref c 8) (+ n tlen)))
                                                     (vector-set! dc 6 (+ (vector-ref dc 6) hits))
                                                     (+ n tlen))
-                                                  (loop npc (+ n tlen) hits nver))))
-                                        (loop pc n hits nver)))
+                                                  (loop npc (+ n tlen) hits nver #f))))
+                                        (loop pc n hits nver #f)))
                                   ;; Undefined/unimplemented instruction at pc
                                   (begin
                                     (vector-set! c 3 pc)
@@ -1112,7 +1140,7 @@
                       ;; Memory version changed (SMC / IC IVAU / mmap): rebuild TB at pc
                       (let ((tb (build-tb dc pc mem)))
                         (if tb
-                            (loop pc n hits (vector-ref dc 5))
+                            (loop pc n hits (vector-ref dc 5) #f)
                             (begin
                               (vector-set! c 3 pc)
                               (vector-set! c 8 (+ (vector-ref c 8) n))

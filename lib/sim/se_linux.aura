@@ -264,13 +264,13 @@
              (se-ret! cpu cur)
              (se-ret! cpu (mem:set-brk! mem a0)))))
       ;; munmap (215)
-      ((= nr 215) (mem:bump-version! mem) (se-ret! cpu 0))
+      ((= nr 215) (if (mem:has-code-page-in-range? mem a0 a1) (mem:bump-version! mem) #f) (se-ret! cpu 0))
       ;; mmap (222): addr=a0, len=a1
       ((= nr 222)
        (let ((addr (mem:mmap-alloc! mem (if (> a1 0) a1 4096))))
          (se-ret! cpu addr)))
       ;; mprotect (226)
-      ((= nr 226) (mem:bump-version! mem) (se-ret! cpu 0))
+      ((= nr 226) (if (mem:has-code-page-in-range? mem a0 a1) (mem:bump-version! mem) #f) (se-ret! cpu 0))
       ;; readlinkat (78): support /proc/self/exe
       ((= nr 78)
        (let ((p (mem:read-cstr mem a1 256)))

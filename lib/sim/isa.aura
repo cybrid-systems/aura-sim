@@ -131,7 +131,7 @@
                         (bitwise-ior acc-match (arithmetic-shift v lo))
                         acc-ops)))
                 (isa-compile-fields (cdr fields) (- lo 1) acc-mask acc-match
-                  (cons (list (car f) hi w) acc-ops)))))))
+                  (cons (vector (car f) (- lo) (isa-bit-width-mask w)) acc-ops)))))))
 
 (define (isa-clause-rest clauses key default)
   (if (null? clauses)
@@ -332,7 +332,7 @@
       acc
       (let ((f (car fields)))
         (isa-extract-operands word (cdr fields)
-          (cons (cons (car f) (isa-extract word (car (cdr f)) (car (cdr (cdr f))))) acc)))))
+          (cons (cons (vector-ref f 0) (bitwise-and (arithmetic-shift word (vector-ref f 1)) (vector-ref f 2))) acc)))))
 
 (define (isa-match-loop word descs)
   (if (null? descs)
