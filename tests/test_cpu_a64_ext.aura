@@ -1,0 +1,88 @@
+;; tests/test_cpu_a64_ext.aura — A64 multiply/divide, atomics, IEEE 754 FP/SIMD & EL0 sysreg tests
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/cpu_a64_ext" all:)
+
+(define (load-words! mem base words)
+  (let loop ((xs words) (addr base))
+    (if (null? xs) addr
+        (begin (mem:write-u32! mem addr (car xs)) (loop (cdr xs) (+ addr 4))))))
+
+(test:begin "cpu_a64_ext")
+
+(test:case "u64:mul-div-boundaries"
+  (lambda ()
+    ;; Div by zero returns 0 (ARMv8-A)
+    (test:assert-eq 0 (u64:udiv32 12345 0) "udiv32 by 0 == 0")
+    (test:assert-eq 0 (u64:sdiv32 12345 0) "sdiv32 by 0 == 0")
+    (test:assert-eq 2147483648 (u64:sdiv32 2147483648 4294967295) "INT32_MIN / -1 == INT32_MIN")
+    ;; 64-bit udiv & sdiv
+    (let ((q (u64:udiv64 0 1 2 0))) ;; 2^32 / 2 = 2^31
+      (test:assert-eq 2147483648 (vector-ref q 0) "2^32 / 2 lo")
+      (test:assert-eq 0 (vector-ref q 1) "2^32 / 2 hi"))
+    ;; 64-bit umulh & smulh
+    (let ((uh (u64:umulh 4294967295 4294967295 4294967295 4294967295))
+          (sh (u64:smulh 4294967295 4294967295 4294967295 4294967295)))
+      (test:assert-eq 4294967294 (vector-ref uh 0) "umulh(-1,-1) lo == 0xfffffffe")
+      (test:assert-eq 4294967295 (vector-ref uh 1) "umulh(-1,-1) hi == 0xffffffff")
+      (test:assert-eq 0 (vector-ref sh 0) "smulh(-1,-1) lo == 0")
+      (test:assert-eq 0 (vector-ref sh 1) "smulh(-1,-1) hi == 0"))))
+
+(test:case "cpu:muldiv-atomics-ieee754-simd-sysreg"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (base 2162976)
+           (words (list
+             3531607169 3531603970 2596407331 2596408356 3531604005 3544252581
+             2457862150 2596670631 2613476553 2605087946 3531604075 3531604204
+             3531604141 2601268590 3506504703 3531604303 4177527791 3361701872
+             3531604625 3356655601 3356721135 3531604628 3531604949 3367272437
+             3531604374 4164289527 4181722104 3531604217 2657223456 509612033
+             509679618 2657484890 2658664539 2657551331 509810788 2657484956
+             509765765 2657484989 1308888422 1308888455 1319601352 236207360
+             3573758911 3573758879 3573759967 3575369816 3577466945 3577471042
+             2432762879 3531606952 3556769793)))
+      (load-words! mem base words)
+      (cpu:set-pc! cpu base)
+      (cpu:set-sp! cpu 140737487306752)
+      (cpu:set-syscall-handler! cpu
+        (lambda (c imm16)
+          (cpu:halt! c (cpu:get-x-lo c 0))))
+      (cpu:run! cpu 500)
+      (test:assert-true (cpu:halted? cpu) "ext program halted")
+      ;; Mul/Div
+      (test:assert-eq 0 (cpu:get-x-lo cpu 3) "udiv by 0 == 0")
+      (test:assert-eq 0 (cpu:get-x-lo cpu 4) "sdiv by 0 == 0")
+      (test:assert-eq 0 (cpu:get-x-lo cpu 7) "INT64_MIN / -1 lo")
+      (test:assert-eq 2147483648 (cpu:get-x-hi cpu 7) "INT64_MIN / -1 hi")
+      (test:assert-eq 4294967294 (cpu:get-x-lo cpu 9) "umulh lo")
+      (test:assert-eq 4294967295 (cpu:get-x-hi cpu 9) "umulh hi")
+      (test:assert-eq 0 (cpu:get-x-lo cpu 10) "smulh lo")
+      (test:assert-eq 26 (cpu:get-x-lo cpu 14) "madd 3*7+5 == 26")
+      ;; Exclusives & LSE Atomics
+      (test:assert-eq 10 (cpu:get-x-lo cpu 16) "ldxr read 10")
+      (test:assert-eq 0 (cpu:get-x-lo cpu 18) "first stxr succeeded (status=0)")
+      (test:assert-eq 1 (cpu:get-x-lo cpu 19) "second stxr failed (status=1)")
+      (test:assert-eq 20 (cpu:get-x-lo cpu 20) "cas returned old 20")
+      (test:assert-eq 30 (cpu:get-x-lo cpu 23) "ldadd returned old 30")
+      (test:assert-eq 42 (cpu:get-x-lo cpu 24) "memory now 42")
+      ;; Bit-exact IEEE 754 f64 (7.0 / 2.0 = 3.5 -> 0x400c0000_00000000)
+      (test:assert-eq 0 (cpu:get-x-lo cpu 26) "3.5 f64 lo")
+      (test:assert-eq 1074528256 (cpu:get-x-hi cpu 26) "3.5 f64 hi == 0x400c0000")
+      (test:assert-eq 3 (cpu:get-x-lo cpu 27) "fcvtzs(3.5) == 3")
+      ;; 0.0 / 0.0 -> canonical qNaN (0x7ff80000_00000000) + FPSR.IOC bit 0 set
+      (test:assert-eq 0 (cpu:get-x-lo cpu 28) "qNaN lo == 0")
+      (test:assert-eq 2146959360 (cpu:get-x-hi cpu 28) "qNaN hi == 0x7ff80000")
+      (test:assert-eq 1 (bitwise-and (cpu:fpsr cpu) 1) "FPSR.IOC set on 0/0")
+      ;; fmaxnm(qNaN, 3.5) == 3.5
+      (test:assert-eq 1074528256 (cpu:get-x-hi cpu 29) "fmaxnm(qNaN, 3.5) == 3.5")
+      ;; SIMD: dup + add + umov -> 3 + 7 = 10
+      (test:assert-eq 10 (cpu:halt-reason cpu) "SIMD dup+add+umov == 10")
+      ;; EL0 MRS TPIDR_EL0 & CNTVCT_EL0
+      (test:assert-eq 42 (cpu:get-x-lo cpu 1) "MRS TPIDR_EL0 == 42")
+      (test:assert-true (> (cpu:get-x-lo cpu 2) 40) "MRS CNTVCT_EL0 > 40"))))
+
+(test:finish)
