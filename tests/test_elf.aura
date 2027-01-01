@@ -1,0 +1,140 @@
+;; tests/test_elf.aura — AArch64 ELF64 loader, address space, stack/auxv & bus port tests
+(require "std/bytes" all:)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/elf" all:)
+
+;; Build a minimal valid static AArch64 ELF64 binary in memory (with 1 PT_LOAD + .symtab + .strtab)
+(define (make-minimal-a64-elf)
+  (let* ((total 512)
+         (bv (make-bytes total 0)))
+    ;; ELF header (64 bytes)
+    (bytes-set! bv 0 127) (bytes-set! bv 1 69) (bytes-set! bv 2 76) (bytes-set! bv 3 70)
+    (bytes-set! bv 4 2)    ;; ELFCLASS64
+    (bytes-set! bv 5 1)    ;; ELFDATA2LSB
+    (bytes-set! bv 6 1)    ;; EV_CURRENT
+    (bytes-set! bv 16 2 'u16le)   ;; ET_EXEC
+    (bytes-set! bv 18 183 'u16le) ;; EM_AARCH64
+    (bytes-set! bv 20 1 'u32le)   ;; e_version
+    (bytes-set! bv 24 4194560 'u32le) ;; e_entry = 0x400100
+    (bytes-set! bv 32 64 'u32le)  ;; e_phoff = 64
+    (bytes-set! bv 40 256 'u32le) ;; e_shoff = 256
+    (bytes-set! bv 52 64 'u16le)  ;; e_ehsize
+    (bytes-set! bv 54 56 'u16le)  ;; e_phentsize
+    (bytes-set! bv 56 1 'u16le)   ;; e_phnum = 1
+    (bytes-set! bv 58 64 'u16le)  ;; e_shentsize
+    (bytes-set! bv 60 3 'u16le)   ;; e_shnum = 3 (NULL, .symtab, .strtab)
+    ;; Program header 0 at offset 64: PT_LOAD at vaddr 0x400000, offset 0, filesz 160, memsz 256
+    (bytes-set! bv 64 1 'u32le)   ;; PT_LOAD
+    (bytes-set! bv 68 5 'u32le)   ;; PF_R | PF_X
+    (bytes-set! bv 72 0 'u32le)   ;; p_offset = 0
+    (bytes-set! bv 80 4194304 'u32le) ;; p_vaddr = 0x400000
+    (bytes-set! bv 88 4194304 'u32le) ;; p_paddr
+    (bytes-set! bv 96 160 'u32le) ;; p_filesz = 160
+    (bytes-set! bv 104 256 'u32le) ;; p_memsz = 256 (96 bytes BSS)
+    (bytes-set! bv 112 4096 'u32le) ;; p_align
+    ;; Put 3 A64 instructions at file offset 128 (vaddr 0x400080):
+    ;; movz x0, #42 (0xd2800540), movz x8, #93 (0xd2800ba8), svc #0 (0xd4000001)
+    (bytes-set! bv 128 3531605312 'u32le)
+    (bytes-set! bv 132 3531606952 'u32le)
+    (bytes-set! bv 136 3556769793 'u32le)
+    ;; Section headers at 256 (3 * 64 = 192 bytes -> ends at 448):
+    ;; SH 1 (.symtab) at 256+64 = 320: offset 448, size 48 (2 entries * 24), sh_link = 2
+    (bytes-set! bv 324 2 'u32le)   ;; SHT_SYMTAB
+    (bytes-set! bv 344 448 'u32le) ;; sh_offset
+    (bytes-set! bv 352 48 'u32le)  ;; sh_size
+    (bytes-set! bv 360 2 'u32le)   ;; sh_link = 2 (.strtab)
+    (bytes-set! bv 376 24 'u32le)  ;; sh_entsize
+    ;; SH 2 (.strtab) at 256+128 = 384: offset 496, size 16
+    (bytes-set! bv 388 3 'u32le)   ;; SHT_STRTAB
+    (bytes-set! bv 408 496 'u32le) ;; sh_offset
+    (bytes-set! bv 416 16 'u32le)  ;; sh_size
+    ;; Symtab entry 1 at 448+24 = 472: st_name=1 ("_start"), st_shndx=1, st_value=0x400080
+    (bytes-set! bv 472 1 'u32le)
+    (bytes-set! bv 478 1 'u16le)
+    (bytes-set! bv 480 4194432 'u32le)
+    ;; Strtab at 496: "\0_start\0"
+    (bytes-copy! bv 497 (string->bytes "_start"))
+    bv))
+
+(test:begin "elf")
+
+(test:case "elf:load-minimal-a64-and-stack-auxv"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (bv (make-minimal-a64-elf))
+           (img (elf:load-bytes bv mem (list "prog" "--flag") (list "HOME=/tmp"))))
+      (test:assert-eq 4194560 (elf:entry img) "entry address 0x400100")
+      (test:assert-eq 0 (modulo (elf:sp img) 16) "sp is 16-byte aligned")
+      (test:assert-eq 4198400 (elf:brk img) "brk page-aligned above PT_LOAD")
+      ;; Check loaded instructions at 0x400080
+      (test:assert-eq 3531605312 (mem:read-u32 mem 4194432) "movz x0, #42 loaded")
+      (test:assert-eq 3556769793 (mem:read-u32 mem 4194440) "svc #0 loaded")
+      ;; Check BSS zeroed
+      (test:assert-eq 0 (mem:read-u32 mem 4194464) "bss zeroed")
+      ;; Check symbol lookup
+      (test:assert-eq 4194432 (elf:lookup-symbol img "_start") "lookup _start")
+      (test:assert-eq "_start" (elf:lookup-addr img 4194432) "reverse lookup _start")
+      ;; Check stack layout: argc=2, argv[0]="prog", argv[1]="--flag", NULL, envp[0]="HOME=/tmp", NULL, auxv...
+      (let* ((sp (elf:sp img))
+             (argc (mem:read-u64 mem sp))
+             (a0 (mem:read-u64 mem (+ sp 8)))
+             (a1 (mem:read-u64 mem (+ sp 16)))
+             (a-null (mem:read-u64 mem (+ sp 24)))
+             (e0 (mem:read-u64 mem (+ sp 32)))
+             (e-null (mem:read-u64 mem (+ sp 40)))
+             (aux0-t (mem:read-u64 mem (+ sp 48))))
+        (test:assert-eq 2 argc "argc == 2")
+        (test:assert-eq "prog" (mem:read-cstr mem a0 64) "argv[0]")
+        (test:assert-eq "--flag" (mem:read-cstr mem a1 64) "argv[1]")
+        (test:assert-eq 0 a-null "argv terminator")
+        (test:assert-eq "HOME=/tmp" (mem:read-cstr mem e0 64) "envp[0]")
+        (test:assert-eq 0 e-null "envp terminator")
+        (test:assert-eq 3 aux0-t "AT_PHDR present")))))
+
+(test:case "elf:reject-invalid-formats"
+  (lambda ()
+    (let ((mem (mem:make)))
+      ;; Too short
+      (test:assert-error (lambda () (elf:load-bytes (make-bytes 16 0) mem '() '())) "reject truncated")
+      ;; Bad magic
+      (let ((bad (make-minimal-a64-elf)))
+        (bytes-set! bad 0 0)
+        (test:assert-error (lambda () (elf:load-bytes bad mem '() '())) "reject bad magic"))
+      ;; ELF32 instead of ELF64
+      (let ((bad (make-minimal-a64-elf)))
+        (bytes-set! bad 4 1)
+        (test:assert-error (lambda () (elf:load-bytes bad mem '() '())) "reject ELF32"))
+      ;; Big-endian
+      (let ((bad (make-minimal-a64-elf)))
+        (bytes-set! bad 5 2)
+        (test:assert-error (lambda () (elf:load-bytes bad mem '() '())) "reject big-endian"))
+      ;; x86_64 machine (62) instead of EM_AARCH64 (183)
+      (let ((bad (make-minimal-a64-elf)))
+        (bytes-set! bad 18 62 'u16le)
+        (test:assert-error (lambda () (elf:load-bytes bad mem '() '())) "reject non-AArch64")))))
+
+(test:case "memory:unaligned-cross-page-and-bus-port"
+  (lambda ()
+    (sim:reset! 1)
+    (let* ((mem (mem:make))
+           (cpu-p (bus:make-port "cpu-mem" 'master 'req 48 64 1 #f))
+           (mem-p (bus:make-port "ram" 'slave 'req 48 64 1 #f))
+           (got (make-vector 1 #f)))
+      ;; Unaligned 32-bit write/read across 4 KiB page boundary (addr 4094)
+      (mem:write-u32! mem 4094 305419896) ;; 0x12345678
+      (test:assert-eq 305419896 (mem:read-u32 mem 4094) "cross-page u32")
+      ;; Bus port read/write transaction
+      (bus:connect cpu-p mem-p 2 64)
+      (mem:attach-bus-port! mem mem-p)
+      (port:set-handler! cpu-p (lambda (resp) (vector-set! got 0 (txn:payload resp))))
+      (bus:send! cpu-p (bus:make-txn 'write 8192 4 "cpu" "ram" 0 3735928559 '()))
+      (sim:run-until 10)
+      (test:assert-eq 3735928559 (mem:read-u32 mem 8192) "bus write landed in memory")
+      (bus:send! cpu-p (bus:make-txn 'read 8192 4 "cpu" "ram" 0 #f '()))
+      (sim:run-until 20)
+      (test:assert-eq 3735928559 (bytes-ref (vector-ref got 0) 0 'u32le) "bus read returned bytes"))))
+
+(test:finish)

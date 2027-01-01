@@ -1,0 +1,222 @@
+;; lib/sim/memory.aura — Sparse 4 KiB paged virtual address space with aura bus port integration
+(require "std/bytes" all:)
+(require "lib/sim/bus" all:)
+
+(export sim:memory-module-info
+        mem:make mem:page-count mem:version mem:bump-version!
+        mem:read-u8 mem:write-u8!
+        mem:read-u16 mem:write-u16!
+        mem:read-u32 mem:write-u32!
+        mem:read-u64-lo mem:read-u64-hi mem:write-u64-lohi!
+        mem:read-u64 mem:write-u64!
+        mem:read-bytes mem:write-bytes! mem:zero-fill! mem:read-cstr
+        mem:brk mem:set-brk! mem:mmap-alloc!
+        mem:attach-bus-port!)
+
+(define (sim:memory-module-info)
+  (list "memory" "Sparse 4 KiB paged virtual address space"))
+
+(define *page-size* 4096)
+(define *page-mask* 4095)
+
+;; Memory object vector:
+;;   0: 'sim-memory
+;;   1: pages hash (page-num -> bytes(4096))
+;;   2: page-count (int)
+;;   3: version (int, bumped on code/mapping changes for decode cache invalidation)
+;;   4: brk (int)
+;;   5: mmap-next (int)
+;;   6: last-page-num (int, 1-entry hot page cache)
+;;   7: last-page-bytes (bytes or #f)
+(define (mem:make)
+  (vector 'sim-memory (make-hash) 0 1 0 17592186044416 -1 #f))
+
+(define (mem:page-count m) (vector-ref m 2))
+(define (mem:version m) (vector-ref m 3))
+(define (mem:bump-version! m)
+  (vector-set! m 3 (+ (vector-ref m 3) 1))
+  (vector-ref m 3))
+(define (mem:brk m) (vector-ref m 4))
+(define (mem:set-brk! m addr)
+  (vector-set! m 4 addr)
+  addr)
+(define (mem:mmap-alloc! m len)
+  (let* ((aligned (* (quotient (+ len 4095) 4096) 4096))
+         (cur (vector-ref m 5))
+         (next (+ cur aligned)))
+    (vector-set! m 5 next)
+    (mem:bump-version! m)
+    cur))
+
+(define (mem-get-page-ro m pnum)
+  (if (= pnum (vector-ref m 6))
+      (vector-ref m 7)
+      (let ((p (hash-ref (vector-ref m 1) pnum #f)))
+        (if p
+            (begin
+              (vector-set! m 6 pnum)
+              (vector-set! m 7 p)
+              p)
+            #f))))
+
+(define (mem-get-page-rw m pnum)
+  (if (= pnum (vector-ref m 6))
+      (vector-ref m 7)
+      (let* ((tbl (vector-ref m 1))
+             (p (hash-ref tbl pnum #f)))
+        (if p
+            (begin
+              (vector-set! m 6 pnum)
+              (vector-set! m 7 p)
+              p)
+            (let ((np (make-bytes *page-size* 0)))
+              (hash-set! tbl pnum np)
+              (vector-set! m 2 (+ (vector-ref m 2) 1))
+              (vector-set! m 6 pnum)
+              (vector-set! m 7 np)
+              np)))))
+
+(define (mem:read-u8 m addr)
+  (let* ((pnum (arithmetic-shift addr -12))
+         (off (bitwise-and addr *page-mask*))
+         (p (mem-get-page-ro m pnum)))
+    (if p (bytes-ref p off) 0)))
+
+(define (mem:write-u8! m addr val)
+  (let* ((pnum (arithmetic-shift addr -12))
+         (off (bitwise-and addr *page-mask*))
+         (p (mem-get-page-rw m pnum)))
+    (bytes-set! p off (bitwise-and val 255))))
+
+(define (mem:read-u16 m addr)
+  (let ((off (bitwise-and addr *page-mask*)))
+    (if (<= off 4094)
+        (let ((p (mem-get-page-ro m (arithmetic-shift addr -12))))
+          (if p (bytes-ref p off 'u16le) 0))
+        (bitwise-ior (mem:read-u8 m addr)
+                     (arithmetic-shift (mem:read-u8 m (+ addr 1)) 8)))))
+
+(define (mem:write-u16! m addr val)
+  (let ((off (bitwise-and addr *page-mask*))
+        (v (bitwise-and val 65535)))
+    (if (<= off 4094)
+        (let ((p (mem-get-page-rw m (arithmetic-shift addr -12))))
+          (bytes-set! p off v 'u16le))
+        (begin
+          (mem:write-u8! m addr (bitwise-and v 255))
+          (mem:write-u8! m (+ addr 1) (bitwise-and (arithmetic-shift v -8) 255))))))
+
+(define (mem:read-u32 m addr)
+  (let ((off (bitwise-and addr *page-mask*)))
+    (if (<= off 4092)
+        (let ((p (mem-get-page-ro m (arithmetic-shift addr -12))))
+          (if p (bytes-ref p off 'u32le) 0))
+        (bitwise-ior
+          (bitwise-ior (mem:read-u8 m addr)
+                       (arithmetic-shift (mem:read-u8 m (+ addr 1)) 8))
+          (bitwise-ior (arithmetic-shift (mem:read-u8 m (+ addr 2)) 16)
+                       (arithmetic-shift (mem:read-u8 m (+ addr 3)) 24))))))
+
+(define (mem:write-u32! m addr val)
+  (let ((off (bitwise-and addr *page-mask*))
+        (v (bitwise-and val 4294967295)))
+    (if (<= off 4092)
+        (let ((p (mem-get-page-rw m (arithmetic-shift addr -12))))
+          (bytes-set! p off v 'u32le))
+        (begin
+          (mem:write-u8! m addr (bitwise-and v 255))
+          (mem:write-u8! m (+ addr 1) (bitwise-and (arithmetic-shift v -8) 255))
+          (mem:write-u8! m (+ addr 2) (bitwise-and (arithmetic-shift v -16) 255))
+          (mem:write-u8! m (+ addr 3) (bitwise-and (arithmetic-shift v -24) 255))))))
+
+(define (mem:read-u64-lo m addr) (mem:read-u32 m addr))
+(define (mem:read-u64-hi m addr) (mem:read-u32 m (+ addr 4)))
+
+(define (mem:write-u64-lohi! m addr lo hi)
+  (mem:write-u32! m addr lo)
+  (mem:write-u32! m (+ addr 4) hi))
+
+;; Convenience for addresses/values that fit in a 48..60-bit fixnum.
+(define (mem:read-u64 m addr)
+  (+ (mem:read-u32 m addr) (* (mem:read-u32 m (+ addr 4)) 4294967296)))
+
+(define (mem:write-u64! m addr val)
+  (let* ((lo (bitwise-and val 4294967295))
+         (hi (bitwise-and (arithmetic-shift val -32) 4294967295)))
+    (mem:write-u32! m addr lo)
+    (mem:write-u32! m (+ addr 4) hi)))
+
+(define (mem:write-bytes! m addr bv src-off len)
+  (let loop ((i 0))
+    (if (< i len)
+        (let* ((cur (+ addr i))
+               (pnum (arithmetic-shift cur -12))
+               (poff (bitwise-and cur *page-mask*))
+               (rem (- len i))
+               (avail (- *page-size* poff))
+               (chunk (if (< rem avail) rem avail))
+               (p (mem-get-page-rw m pnum)))
+          (bytes-copy! p poff (bytes-slice bv (+ src-off i) (+ src-off i chunk)))
+          (loop (+ i chunk)))
+        (mem:bump-version! m))))
+
+(define (mem:read-bytes m addr len)
+  (let ((out (make-bytes len 0)))
+    (let loop ((i 0))
+      (if (< i len)
+          (let* ((cur (+ addr i))
+                 (pnum (arithmetic-shift cur -12))
+                 (poff (bitwise-and cur *page-mask*))
+                 (rem (- len i))
+                 (avail (- *page-size* poff))
+                 (chunk (if (< rem avail) rem avail))
+                 (p (mem-get-page-ro m pnum)))
+            (if p
+                (bytes-copy! out i (bytes-slice p poff (+ poff chunk)))
+                #f)
+            (loop (+ i chunk)))
+          out))))
+
+(define (mem:zero-fill! m addr len)
+  (let loop ((i 0))
+    (if (< i len)
+        (begin
+          (mem:write-u8! m (+ addr i) 0)
+          (loop (+ i 1)))
+        #t)))
+
+(define (mem:read-cstr m addr max-len)
+  (let loop ((i 0) (acc '()))
+    (if (>= i max-len)
+        (bytes->string (make-bytes (reverse acc)))
+        (let ((b (mem:read-u8 m (+ addr i))))
+          (if (= b 0)
+              (bytes->string (make-bytes (reverse acc)))
+              (loop (+ i 1) (cons b acc)))))))
+
+;; Modular integration with lib/sim/bus.aura:
+;; Responds to 'read and 'write bus transactions against this address space.
+(define (mem:attach-bus-port! m port)
+  (port:set-handler! port
+    (lambda (txn)
+      (let ((k (txn:kind txn))
+            (addr (txn:addr txn))
+            (sz (txn:size txn)))
+        (cond
+          ((eq? k 'read)
+           (let ((data (mem:read-bytes m addr sz)))
+             (bus:respond! port txn data 'ok)))
+          ((eq? k 'write)
+           (let ((payload (txn:payload txn)))
+             (if (bytes? payload)
+                 (mem:write-bytes! m addr payload 0 (if (< sz (bytes-length payload)) sz (bytes-length payload)))
+                 (cond
+                   ((= sz 1) (mem:write-u8! m addr payload))
+                   ((= sz 2) (mem:write-u16! m addr payload))
+                   ((= sz 4) (mem:write-u32! m addr payload))
+                   ((= sz 8) (mem:write-u64! m addr payload))
+                   (else (error "mem:bus-write: unsupported scalar size" sz))))
+             (bus:respond! port txn #t 'ok)))
+          (else
+           (bus:respond! port txn #f 'unsupported))))))
+  port)
