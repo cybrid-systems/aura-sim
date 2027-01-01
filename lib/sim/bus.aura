@@ -99,10 +99,10 @@
 
 (define (bus:make-port name role kind addr-width data-width protocol-version on-recv)
   (if (not (bus-valid-role? role))
-      (error (string-append "bus:make-port (" name "): invalid role " (symbol->string role)))
+      (error (string-append "bus:make-port (" name "): invalid role") role)
       '())
   (if (not (bus-valid-kind? kind))
-      (error (string-append "bus:make-port (" name "): invalid kind " (symbol->string kind)))
+      (error (string-append "bus:make-port (" name "): invalid kind") kind)
       '())
   (if (<= addr-width 0)
       (error (string-append "bus:make-port (" name "): addr-width must be > 0"))
@@ -150,14 +150,12 @@
   (let ((na (vector-ref port-a 1))
         (nb (vector-ref port-b 1)))
     (if (not (bus-roles-compatible? (vector-ref port-a 2) (vector-ref port-b 2)))
-        (error (string-append "bus:connect (" na " <-> " nb "): incompatible port roles "
-                              (symbol->string (vector-ref port-a 2)) " and "
-                              (symbol->string (vector-ref port-b 2))))
+        (error (string-append "bus:connect (" na " <-> " nb "): incompatible port roles")
+               (vector-ref port-a 2) (vector-ref port-b 2))
         '())
     (if (not (eq? (vector-ref port-a 3) (vector-ref port-b 3)))
-        (error (string-append "bus:connect (" na " <-> " nb "): port kind mismatch "
-                              (symbol->string (vector-ref port-a 3)) " vs "
-                              (symbol->string (vector-ref port-b 3))))
+        (error (string-append "bus:connect (" na " <-> " nb "): port kind mismatch")
+               (vector-ref port-a 3) (vector-ref port-b 3))
         '())
     (if (not (= (vector-ref port-a 4) (vector-ref port-b 4)))
         (error (string-append "bus:connect (" na " <-> " nb "): addr-width mismatch "

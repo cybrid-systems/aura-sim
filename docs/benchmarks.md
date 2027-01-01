@@ -77,3 +77,40 @@ aura --preset ci benchmarks/bench_bus.aura
 aura --preset ci --jit benchmarks/bench_bus.aura
 aura --preset ci --emit-binary benchmarks/bench_bus.aura /tmp/bench_bus && /tmp/bench_bus
 ```
+
+## 5. Re-measurement on Aura `6440e12aa` (fixes for #6357, #6358, #6359)
+
+Measured 2027-01-01 (Asia/Shanghai) inside `/workspace/aura-ci-root`, `aura dev 6440e12aab27`, `--preset ci`. The box was shared with other builds (load average 5–15), so each figure is the best of 3 runs unless noted. "Before" is aura-sim `12093fc` (with the `let*` workaround) on the same runtime; "After" is the current tree with the `let*` workaround reverted and the bus JIT fix below.
+
+### Event kernel (`benchmarks/bench_kernel.aura`)
+
+| Benchmark | Mode | M0 doc (098c7a433) | 12093fc on 6440e12aa | Current on 6440e12aa |
+|---|---|---:|---:|---:|
+| `bench_kernel_wheel` (50k) | interp | 6,162 events/s | 6,264 | 6,360 |
+| `bench_kernel_wheel` (50k) | `--jit` | 1,093–4,406 | **182,481** | **183,823** |
+| `bench_kernel_wheel` (50k) | AOT | 27,397 | 390,625 | 390,625 |
+| `bench_kernel_wheel` (1M) | AOT | 24,787 | 400,320 | 394,632 |
+| `bench_kernel_heap` (50k, 4 prios) | interp | 2,075 | 2,444 | 2,514 |
+| `bench_kernel_heap` (50k, 4 prios) | `--jit` | — | fails (see below) | fails (see below) |
+| `bench_kernel_heap` (50k, 4 prios) | AOT | 8,259 | 131,926 | 133,333 |
+| `bench_kernel_heap` alone (50k) | `--jit` | — | fails: recursion depth / stack overflow | same |
+| Minimal 2-file wheel (50k) | interp / `--jit` / AOT | 18,860 / — / 33,624 | — | 20,096 / 260,416 / 510,204 |
+
+### Transaction bus (`benchmarks/bench_bus.aura`)
+
+| Benchmark | Mode | M0 doc (098c7a433) | 12093fc on 6440e12aa | Current on 6440e12aa |
+|---|---|---:|---:|---:|
+| `bench_bus` (5,030 txns) | interp | 4,000 txns/s | 4,040 | 4,098 |
+| `bench_bus` (5,030 txns) | `--jit` | 5,924 | 5,862 | **67,066** |
+| `bench_bus` (5,030 txns) | AOT | 14,664 | 218,694 | 218,694 |
+| `bench_bus` (50,030 txns) | interp | — | 4,006 | 4,088 |
+| `bench_bus` (50,030 txns) | `--jit` | — | **826** (gets slower with size) | **68,628** (flat) |
+| `bench_bus` (50,030 txns) | AOT | 14,168 | 227,408 | 219,428–228,446 |
+
+### Root causes found on 6440e12aa
+
+1. **`bench_bus` `--jit` ~6k txns/s was an aura-sim problem, fixed here.** `lib/sim/bus.aura` called `symbol->string` in four error messages. The JIT only compiles primitive calls whose result is consumed in a whitelisted way, and `symbol->string` is not on that list, so the trace showed `[jit] scan: refused primitive value format` / `[jit] fallback: refused primitive value call` and the whole bus ran on the IR fallback, which also slowed down as the run grew (50k txns: 826 txns/s). The error messages now pass the symbol as an `error` irritant instead of converting it, so the message still names the bad role/kind. After that the bus JIT-compiles (67 functions) and `--jit` reaches ~67–69k txns/s, flat with size.
+2. **`bench_kernel_heap` `--jit` failure is an Aura runtime problem (not changed in aura-sim).** Two separate upstream defects show up:
+   - In `bench_kernel.aura`, `bench_kernel_wheel` runs first and prints ~180k events/s; the following `bench_kernel_heap` call then fails with `resource exhausted: allocation capacity exhausted`. The same happens for any second call of `run-bench`, even with 100 events. Reduced trigger: a `--jit` program that loads `lib/sim/kernel.aura` (the failure disappears if `sim:prng-range!` is removed from the kernel), defines the benchmark's `seed-chains` and `run-bench` (whose handler is a `lambda` created on each call), and then calls a function that returns a fresh `lambda`. Creating lambdas at top level, or registering a named top-level handler, works repeatedly. Registering a named top-level handler instead of a lambda would hide the bug, so aura-sim keeps the lambda.
+   - Running the heap benchmark alone under `--jit` fails with `internal error: recursion depth exceeded (>2048)` when the stack is unlimited, and with SIGSEGV stack exhaustion on the default 8 MB stack. The heap path runs through the tail-recursive `sim-run-general`, which the interpreter executes in constant stack (1M events succeed), so `--jit` is not eliminating these tail calls. AOT hits the same non-TCO behaviour at 1M heap events (`recursion depth exceeded (>1048576)`), while 50k heap events pass on AOT. This matches the recursion-depth regression reported on aura main 6440e12aa; it will be re-checked once the upstream fix lands. Driving the kernel with `sim:step` in a `while` loop does complete under `--jit` (heap ~60k events/s), but that is a workaround for the runtime bug and was not adopted.
+3. **Correctness on 6440e12aa.** All 8 test files pass in interp, including `test_kernel` after reverting the `let*` workaround for #6357. Under `--jit`, `test_component` stops with `arity mismatch: fn expects 1 argument, got 2` (the deliberately wrong-arity policy that `try` is supposed to reject) and `test_dsl` fails 3 cases with `runtime type mismatch: expected String, got Value`. Under AOT, `test_kernel` fails `cancel-event` and `repeat-10-runs-identical`, `test_component` fails 1 case, `test_dsl` fails 2 cases, and `test_determinism` / `test_stats_trace` do not emit C (`cannot emit C: hashes` / `json-encode` / `json-parse`). The unmodified `12093fc` tree fails exactly the same cases, so these come from the runtime, not from the aura-sim changes.

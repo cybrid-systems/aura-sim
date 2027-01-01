@@ -4,11 +4,10 @@
 (define (seed-chains h rng i n prio-mod)
   (if (>= i n)
       n
-      (let* ((d (+ 1 (sim:prng-range! rng 32)))
-             (pr (if (> prio-mod 1) (modulo i prio-mod) 0)))
-        (if (= pr 0)
-            (begin (sim:schedule d h i) 0)
-            (begin (sim:schedule-prio d pr h i) 0))
+      (begin
+        (if (> prio-mod 1)
+            (begin (sim:schedule-prio (+ 1 (sim:prng-range! rng 32)) (modulo i prio-mod) h i) 0)
+            (begin (sim:schedule (+ 1 (sim:prng-range! rng 32)) h i) 0))
         (seed-chains h rng (+ i 1) n prio-mod))))
 
 (define (run-bench label n-events prio-mod)
