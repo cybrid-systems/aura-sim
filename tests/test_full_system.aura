@@ -1,4 +1,6 @@
-;; tests/test_full_system.aura — End-to-end ARM64 direct boot (EL1 -> MMU/GICv3/VirtIO-BLK -> EL0 -> PSCI SYSTEM_OFF)
+;; tests/test_full_system.aura — [SYNTHETIC] Minimal 169-inst synthetic ARM64 mini-kernel direct boot
+;; NOTE: This is a synthetic unit test for the interpreter-level FS harness.
+;;       For REAL Debian ARM64 Linux 6.12.107 full-system boot to EL0 /init, see tests/test_arm64_fs.aura.
 (require "std/bytes" all:)
 (require "lib/sim/test" all:)
 (require "lib/sim/kernel" all:)

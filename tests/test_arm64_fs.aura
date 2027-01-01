@@ -1,0 +1,54 @@
+;; tests/test_arm64_fs.aura — Real ARM64 Full-System Boot Test (#35)
+;; ZERO hardcoded guest output: verifies real guest MMIO PL011 (0x09000000) writes from:
+;;   1) A raw AArch64 machine-code program writing "OK\n" to 0x09000000 + PSCI SYSTEM_OFF
+;;   2) Real Debian Linux 6.12.107+deb13-arm64 (unmodified Image) + DTB -> Real EL0 /init (PID 1)
+
+(load "lib/sim/arm64_fs.aura")
+
+(define (assert-true! name cond)
+  (if cond #t (error (string-append "FAIL: " name))))
+(define (str-contains? hay needle)
+  (let ((hn (string-length hay)) (nn (string-length needle)))
+    (let lp ((i 0))
+      (cond ((> (+ i nn) hn) #f)
+            ((string=? (substring hay i (+ i nn)) needle) #t)
+            (else (lp (+ i 1)))))))
+
+(define eng (arm64fs:load-engine! "/workspace/ad310-ci/aura/build/aura"
+                                  "/workspace/aura-sim/lib/sim/arm64_fs_cpu.aura"
+                                  "/tmp/aura-sim-arm64fs-cache"))
+
+;; 1. Self-contained raw AArch64 machine-code program writing "OK" + LF strictly via STRB to 0x09000000
+(define r-raw (arm64fs:boot-raw-program! eng
+  (list 3533774849 3531606498 956301346 3531606370 956301346 3531604290 956301346 3531604224 4071653376 3556769794)
+  32))
+(assert-true! "raw AArch64 MMIO PL011 output is OK+LF" (string=? (arm64fs:res-uart r-raw) "OK\n"))
+(assert-true! "raw AArch64 halted cleanly via PSCI SYSTEM_OFF" (= (arm64fs:res-halted r-raw) 1))
+(display "[PASS] raw AArch64 machine code wrote OK via 0x09000000 PL011 MMIO + PSCI SYSTEM_OFF\n")
+
+;; 2. Real Debian ARM64 Linux 6.12.107 -> Real EL0 /init (PID 1)
+(define r-usr (arm64fs:boot-real! eng
+                                        "/workspace/arm64-images/Image"
+                                        "/workspace/arm64-images/virt.dtb"
+                                        "/workspace/arm64-images/initramfs.cpio"
+                                        1150000000))
+(define u-out (arm64fs:res-uart r-usr))
+(assert-true! "real ARM64 Linux CPU0 boot banner from PL011"     (str-contains? u-out "Booting Linux on physical CPU"))
+(assert-true! "real Linux 6.12.107 arm64 kernel banner"          (str-contains? u-out "Linux version 6.12.107+deb13-arm64"))
+(assert-true! "real GICv3 distributor + redistributor probed"    (str-contains? u-out "GICv3: 224 SPIs implemented"))
+(assert-true! "real ARMv8 arch_timer running at 24.00MHz"        (str-contains? u-out "arch_timer: cp15 timer(s) running at 24.00MHz"))
+(assert-true! "real Linux PL011 ttyAMA0 console took over"       (str-contains? u-out "9000000.pl011: ttyAMA0 at MMIO 0x9000000"))
+(assert-true! "real Linux unpacked initramfs"                    (str-contains? u-out "Trying to unpack rootfs image as initramfs"))
+(assert-true! "real Linux launched /init as PID 1"               (str-contains? u-out "Run /init as init process"))
+(assert-true! "real EL0 /init output printed via console"        (str-contains? u-out "AURA-SIM ARM64 USERSPACE /init OK"))
+(assert-true! "real EL0 /init exited cleanly with code 0"        (str-contains? u-out "exitcode=0x00000000"))
+(assert-true! "real EL0 instructions executed > 0"               (> (arm64fs:res-el0-insts r-usr) 0))
+(assert-true! "4-level VMSAv8-64 MMU enabled (SCTLR_EL1.M=1)"    (= (bitwise-and (arm64fs:res-sctlr r-usr) 1) 1))
+(assert-true! "zero unknown/bad instructions"                    (= (arm64fs:res-bad-inst r-usr) 0))
+(display (string-append "[PASS] real Debian ARM64 Linux 6.12.107 -> EL0 /init: "
+                        (number->string (arm64fs:res-insts r-usr)) " insts in "
+                        (number->string (arm64fs:res-ms r-usr)) " ms ("
+                        (number->string (arm64fs:res-mips r-usr)) " MIPS), "
+                        (number->string (arm64fs:res-el0-insts r-usr)) " EL0 insts, "
+                        (number->string (string-length u-out)) " real PL011 MMIO bytes\n"))
+(display "PASS: test_arm64_fs\n")
