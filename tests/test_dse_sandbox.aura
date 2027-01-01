@@ -1,0 +1,73 @@
+;; tests/test_dse_sandbox.aura — Verify #46 static checks, contracts, capability sandbox & timeout elimination
+(require "lib/sim/test" all:)
+(require "lib/sim/dse" all:)
+(require "lib/sim/dse_sandbox" all:)
+
+(test:begin "test_dse_sandbox")
+
+(define trace (dse:make-bp-trace 2027 200))
+(define eval-bp (lambda (fac) (dse:eval-bp-strategy fac trace 2027)))
+
+;; 1. Illegal / syntax-broken / non-lambda candidate rejected at static check
+(test:case "static-check-rejects-illegal-candidates"
+  (lambda ()
+    (let* ((c-syn (dse:make-candidate "bad-1" #f "unbalanced" "(lambda () (+ 1 2"))
+           (c-nol (dse:make-candidate "bad-2" #f "non-lambda" "(+ 1 2)"))
+           (r1 (dse-safe:evaluate-candidate c-syn dse-safe:check-bp-contract eval-bp 500))
+           (r2 (dse-safe:evaluate-candidate c-nol dse-safe:check-bp-contract eval-bp 500)))
+      (test:assert-eq 'rejected-static (cdr (assoc 'status r1)) "Unbalanced parens rejected statically")
+      (test:assert-eq 'rejected-static (cdr (assoc 'status r2)) "Non-lambda form rejected statically"))))
+
+;; 2. Privileged / capability-violating operations rejected by sandbox (network, shell, fs, mutate:rebind)
+(test:case "sandbox-rejects-privileged-operations"
+  (lambda ()
+    (let* ((c-net (dse:make-candidate "priv-1" #f "exfil-net" "(lambda () (http-post 'evil 'x))"))
+           (c-sh  (dse:make-candidate "priv-2" #f "run-shell" "(lambda () (shell 'rm))"))
+           (c-fs  (dse:make-candidate "priv-3" #f "write-etc" "(lambda () (write-file 'etc 'x))"))
+           (c-mut (dse:make-candidate "priv-4" #f "escape-mut" "(lambda () (mutate:rebind 'x 'y))"))
+           (r-net (dse-safe:evaluate-candidate c-net dse-safe:check-bp-contract eval-bp 500))
+           (r-sh  (dse-safe:evaluate-candidate c-sh  dse-safe:check-bp-contract eval-bp 500))
+           (r-fs  (dse-safe:evaluate-candidate c-fs  dse-safe:check-bp-contract eval-bp 500))
+           (r-mut (dse-safe:evaluate-candidate c-mut dse-safe:check-bp-contract eval-bp 500)))
+      (test:assert-eq 'rejected-sandbox (cdr (assoc 'status r-net)) "Network call rejected")
+      (test:assert-eq 'rejected-sandbox (cdr (assoc 'status r-sh))  "Shell exec rejected")
+      (test:assert-eq 'rejected-sandbox (cdr (assoc 'status r-fs))  "Unrestricted file write rejected")
+      (test:assert-eq 'rejected-sandbox (cdr (assoc 'status r-mut)) "Live mutate:rebind rejected")
+      (test:assert-true (dse-safe:path-allowed? "/tmp/aura-dse-out/" "/tmp/aura-dse-out/run1.json") "Allowed output dir permitted")
+      (test:assert-true (not (dse-safe:path-allowed? "/tmp/aura-dse-out/" "/tmp/aura-dse-out/../etc/passwd")) "Path traversal blocked"))))
+
+;; 3. Contract violation (wrong return type) rejected cleanly
+(test:case "contract-check-rejects-wrong-return-range"
+  (lambda ()
+    (let* ((c-bad-ret (dse:make-candidate "ct-1" #f "returns-int"
+                        "(lambda () (cons (lambda (pc) 42) (lambda (pc t) #t)))"))
+           (r (dse-safe:evaluate-candidate c-bad-ret dse-safe:check-bp-contract eval-bp 500)))
+      (test:assert-eq 'rejected-contract (cdr (assoc 'status r)) "Non-boolean predict-fn return rejected by contract"))))
+
+;; 4. Timeout & crashing candidates eliminated without disrupting evolution loop!
+(test:case "timeout-and-crashing-candidates-eliminated-loop-continues"
+  (lambda ()
+    (let* ((c-base (dse:make-candidate "b0" #f "always-nt"
+                     "(lambda () (cons (lambda (pc) #f) (lambda (pc t) #t)))"))
+           (c-slow (dse:make-candidate "slow-1" "b0" "busy-loop"
+                     "(lambda () (cons (lambda (pc) (let lp ((i 0)) (if (< i 3000) (lp (+ i 1)) #t))) (lambda (pc t) #t)))"))
+           (c-err  (dse:make-candidate "err-1" "b0" "div-zero"
+                     "(lambda () (cons (lambda (pc) (/ 1 0)) (lambda (pc t) #t)))"))
+           (c-good (dse:make-candidate "g1" "b0" "always-t"
+                     "(lambda () (cons (lambda (pc) #t) (lambda (pc t) #t)))"))
+           (res (dse-safe:run-safe-loop! c-base (list c-slow c-err c-good)
+                                         dse-safe:check-bp-contract eval-bp 40))
+           (lg  (cdr (assoc 'log res))))
+      (test:assert-eq 'timeout (cdr (assoc 'status (car lg))) "Slow candidate eliminated by timeout")
+      (test:assert-eq 'rejected-contract (cdr (assoc 'status (cadr lg))) "Crashing candidate eliminated")
+      (test:assert-eq 'ok (cdr (assoc 'status (caddr lg))) "Valid candidate after timeout+crash succeeds")
+      (test:assert-eq "always-t" (dse:cand-name (cdr (assoc 'best-candidate res))) "Loop adopted valid candidate despite prior faults")
+      (display (list 'BENCH_DSE_SANDBOX
+                     'kept (cdr (assoc 'kept res))
+                     'rejected (cdr (assoc 'rejected res))
+                     'best (dse:cand-name (cdr (assoc 'best-candidate res)))
+                     'best-score (cdr (assoc 'best-score res))
+                     'statuses (map (lambda (x) (list (cdr (assoc 'name x)) (cdr (assoc 'status x)))) lg)))
+      (newline))))
+
+(test:finish)

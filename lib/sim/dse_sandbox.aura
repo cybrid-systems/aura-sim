@@ -1,0 +1,257 @@
+;; lib/sim/dse_sandbox.aura — Static Checking, Contracts, Capability Sandbox & Timeout Elimination for DSE Candidates
+;; Pure Aura, zero third-party dependencies.
+;; Enforces:
+;;   1. Static source/syntax & forbidden-capability scan (no network, no shell/exec, no unrestricted fs, no self-mutation)
+;;   2. Interface signature & return-value range contracts (branch-pred, prefetcher, mem-sched)
+;;   3. Restricted output-directory write confinement guard
+;;   4. Worldline-isolated evo:trial + cooperative timeout & error elimination that never aborts the evolution loop
+
+(require "std/evo-core" all:)
+(require "lib/sim/dse" all:)
+
+(export sim:dse-sandbox-module-info
+        dse-safe:forbidden-tokens
+        dse-safe:static-check
+        dse-safe:path-allowed?
+        dse-safe:check-bp-contract
+        dse-safe:check-pf-contract
+        dse-safe:check-sched-contract
+        dse-safe:evaluate-candidate
+        dse-safe:run-safe-loop!)
+
+(define (sim:dse-sandbox-module-info)
+  (list "dse_sandbox" "static check, interface contracts, capability sandbox and timeout elimination"))
+
+;; Forbidden capability tokens in candidate strategy code:
+;; no network, no external commands/shell, no arbitrary fs/env/process, no live mutation
+(define dse-safe:forbidden-tokens
+  (list "http-" "http:" "net:" "socket:" "tcp-" "udp-" "webhook" "websocket"
+        "shell" "system" "exec" "process:" "spawn" "popen" "ffi:"
+        "write-file" "delete-file" "remove-file" "open-output-file" "fs:"
+        "mutate:rebind" "set-code" "eval-current" "hot-strategy:" "exit" "quit"))
+
+;; Substring search helper (pure Aura)
+(define (dse-safe:str-contains? hay needle)
+  (let ((hlen (string-length hay))
+        (nlen (string-length needle)))
+    (if (= nlen 0)
+        #t
+        (let loop ((i 0))
+          (cond
+            ((> (+ i nlen) hlen) #f)
+            ((string=? (substring hay i (+ i nlen)) needle) #t)
+            (else (loop (+ i 1))))))))
+
+;; Check balanced parentheses & non-empty lambda form
+(define (dse-safe:parens-balanced? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (depth 0) (in-str #f) (saw-open #f))
+      (if (>= i n)
+          (and saw-open (= depth 0) (not in-str))
+          (let ((ch (string-ref s i)))
+            (cond
+              (in-str
+               (if (char=? ch #\")
+                   (loop (+ i 1) depth #f saw-open)
+                   (loop (+ i 1) depth #t saw-open)))
+              ((char=? ch #\") (loop (+ i 1) depth #t saw-open))
+              ((char=? ch #\() (loop (+ i 1) (+ depth 1) #f #t))
+              ((char=? ch #\))
+               (if (<= depth 0) #f (loop (+ i 1) (- depth 1) #f saw-open)))
+              (else (loop (+ i 1) depth #f saw-open))))))))
+
+;; Output directory confinement guard: path must start with allowed-dir and contain no ".."
+(define (dse-safe:path-allowed? allowed-dir path)
+  (let ((alen (string-length allowed-dir))
+        (plen (string-length path)))
+    (and (>= plen alen)
+         (string=? (substring path 0 alen) allowed-dir)
+         (not (dse-safe:str-contains? path "..")))))
+
+;; Static check on candidate source code string.
+;; Returns (cons #t 'ok) or (cons #f (list 'reason detail)).
+(define (dse-safe:static-check code-str)
+  (cond
+    ((not (string? code-str))
+     (cons #f (list 'invalid-type "candidate code must be a string")))
+    ((> (string-length code-str) 8192)
+     (cons #f (list 'size-limit "candidate code exceeds 8192 bytes")))
+    ((not (dse-safe:parens-balanced? code-str))
+     (cons #f (list 'syntax-error "unbalanced parentheses or empty form")))
+    ((not (dse-safe:str-contains? code-str "(lambda"))
+     (cons #f (list 'interface-error "candidate must be a (lambda ...) factory expression")))
+    (else
+     (let loop ((toks dse-safe:forbidden-tokens))
+       (if (null? toks)
+           (cons #t 'ok)
+           (if (dse-safe:str-contains? code-str (car toks))
+               (cons #f (list 'capability-violation (car toks)))
+               (loop (cdr toks))))))))
+
+;; ── Interface & Return-Value Range Contracts ──
+
+;; Branch predictor contract: factory returns (cons predict-fn update-fn),
+;; predict-fn returns boolean on sample PCs, update-fn accepts (pc taken?).
+(define (dse-safe:check-bp-contract factory)
+  (if (not (procedure? factory))
+      (cons #f "bp factory is not a procedure")
+      (let ((p (try (factory) (catch e #f))))
+        (if (not (and (pair? p) (procedure? (car p)) (procedure? (cdr p))))
+            (cons #f "bp factory must return (cons predict-fn update-fn)")
+            (let ((pred (car p)) (upd (cdr p)))
+              (try
+                (let ((r1 (pred 4096))
+                      (r2 (begin (upd 4096 #t) (pred 4096))))
+                  (if (and (boolean? r1) (boolean? r2))
+                      (cons #t 'ok)
+                      (cons #f "bp predict-fn must return a boolean (#t or #f)")))
+                (catch e (cons #f "bp contract invocation threw exception"))))))))
+
+;; Prefetcher contract: factory returns (lambda (addr) -> list of integer prefetch addresses, len <= 8)
+(define (dse-safe:check-pf-contract factory)
+  (if (not (procedure? factory))
+      (cons #f "pf factory is not a procedure")
+      (let ((pf (try (factory) (catch e #f))))
+        (if (not (procedure? pf))
+            (cons #f "pf factory must return a procedure (lambda (addr) -> list)")
+            (try
+              (let ((outs (pf 4096)))
+                (if (not (list? outs))
+                    (cons #f "pf must return a list of prefetch addresses")
+                    (if (> (length outs) 8)
+                        (cons #f "pf degree exceeds max bound (8)")
+                        (let chk ((xs outs))
+                          (cond
+                            ((null? xs) (cons #t 'ok))
+                            ((and (integer? (car xs)) (>= (car xs) 0)) (chk (cdr xs)))
+                            (else (cons #f "pf address must be non-negative integer")))))))
+              (catch e (cons #f "pf contract invocation threw exception")))))))
+
+;; Memory scheduler contract: factory returns (lambda (queue-vec) -> valid index in [0, len-1])
+(define (dse-safe:check-sched-contract factory)
+  (if (not (procedure? factory))
+      (cons #f "sched factory is not a procedure")
+      (let ((sc (try (factory) (catch e #f))))
+        (if (not (procedure? sc))
+            (cons #f "sched factory must return a procedure (lambda (queue) -> idx)")
+            (try
+              (let* ((sample (vector (vector 0 1 10 0) (vector 1 0 5 1)))
+                     (idx (sc sample)))
+                (if (and (integer? idx) (>= idx 0) (< idx 2))
+                    (cons #t 'ok)
+                    (cons #f "sched index out of bounds [0, queue-len-1]")))
+              (catch e (cons #f "sched contract invocation threw exception")))))))
+
+;; ── Safe Sandboxed Candidate Evaluation ──
+;; Steps:
+;;   1. Static check (syntax + forbidden capabilities)
+;;   2. Worldline-isolated evo:trial compilation + contract check + benchmark evaluation
+;;   3. Cooperative wall-clock timeout & error elimination
+;; Returns alist: (status . 'ok|'rejected-static|'rejected-contract|'rejected-sandbox|'timeout|'error) ...
+(define (dse-safe:evaluate-candidate cand contract-fn eval-factory-fn timeout-ms)
+  (let* ((code (dse:cand-code cand))
+         (st   (dse-safe:static-check code)))
+    (if (not (car st))
+        (let ((reason (car (cdr st)))
+              (detail (cadr (cdr st))))
+          (list (cons 'id (dse:cand-id cand))
+                (cons 'name (dse:cand-name cand))
+                (cons 'status (if (eq? reason 'capability-violation) 'rejected-sandbox 'rejected-static))
+                (cons 'reason reason)
+                (cons 'detail detail)
+                (cons 'ok? #f)
+                (cons 'metrics #f)))
+        ;; Static check passed -> run inside worldline-isolated evo:trial with timeout guard
+        (let* ((t0 (current-time-ms))
+               (ec (evo:candidate code (hash "id" (dse:cand-id cand) "thought" (dse:cand-name cand))))
+               (res-box (vector #f))
+               (err-box (vector #f))
+               (tr (try
+                     (evo:trial ec
+                       (hash "apply" (lambda (s c) #t)
+                             "evaluate"
+                             (lambda (c)
+                               (let* ((fac (eval (evo:candidate-genome c)))
+                                      (ck  (contract-fn fac)))
+                                 (if (not (car ck))
+                                     (begin
+                                       (vector-set! err-box 0 (cons 'rejected-contract (cdr ck)))
+                                       (hash "objectives" (hash "score" 0.0)
+                                             "constraints" (hash "contract" 1)))
+                                     (let* ((m  (eval-factory-fn fac))
+                                            (dt (- (current-time-ms) t0)))
+                                       (if (> dt timeout-ms)
+                                           (begin
+                                             (vector-set! err-box 0 (cons 'timeout dt))
+                                             (hash "objectives" (hash "score" 0.0)
+                                                   "constraints" (hash "timeout" 1)))
+                                           (begin
+                                             (vector-set! res-box 0 m)
+                                             (hash "objectives" (hash "score" (cdr (assoc 'score m)))
+                                                   "constraints" (hash "valid" 0))))))))
+                             "timeout-ms" timeout-ms))
+                     (catch e
+                       (vector-set! err-box 0 (cons 'error "runtime exception in sandbox"))
+                       (hash "status" "error" "live-unchanged" #t))))
+               (dt (- (current-time-ms) t0))
+               (err-info (vector-ref err-box 0))
+               (m (vector-ref res-box 0)))
+          (cond
+            (err-info
+             (list (cons 'id (dse:cand-id cand))
+                   (cons 'name (dse:cand-name cand))
+                   (cons 'status (car err-info))
+                   (cons 'detail (cdr err-info))
+                   (cons 'ok? #f)
+                   (cons 'dur-ms dt)
+                   (cons 'live-unchanged? (hash-ref tr "live-unchanged" #t))
+                   (cons 'metrics #f)))
+            ((and (evo:trial-ok? tr) m)
+             (list (cons 'id (dse:cand-id cand))
+                   (cons 'name (dse:cand-name cand))
+                   (cons 'status 'ok)
+                   (cons 'ok? #t)
+                   (cons 'dur-ms dt)
+                   (cons 'live-unchanged? (hash-ref tr "live-unchanged" #t))
+                   (cons 'metrics m)))
+            ((string=? (hash-ref tr "status" "") "timeout")
+             (list (cons 'id (dse:cand-id cand))
+                   (cons 'name (dse:cand-name cand))
+                   (cons 'status 'timeout)
+                   (cons 'ok? #f)
+                   (cons 'dur-ms dt)
+                   (cons 'live-unchanged? (hash-ref tr "live-unchanged" #t))
+                   (cons 'metrics #f)))
+            (else
+             (list (cons 'id (dse:cand-id cand))
+                   (cons 'name (dse:cand-name cand))
+                   (cons 'status 'error)
+                   (cons 'detail (hash-ref tr "error" "trial failed"))
+                   (cons 'ok? #f)
+                   (cons 'dur-ms dt)
+                   (cons 'live-unchanged? (hash-ref tr "live-unchanged" #t))
+                   (cons 'metrics #f))))))))
+
+;; Safe evolution loop: evaluates mixed valid + malformed + privileged + slow candidates;
+;; rejected/timed-out candidates are cleanly eliminated without disrupting the loop!
+(define (dse-safe:run-safe-loop! baseline candidates contract-fn eval-factory-fn timeout-ms)
+  (let* ((base-r (dse-safe:evaluate-candidate baseline contract-fn eval-factory-fn timeout-ms))
+         (base-m (cdr (assoc 'metrics base-r)))
+         (base-sc (cdr (assoc 'score base-m))))
+    (let loop ((cs candidates) (best-c baseline) (best-sc base-sc)
+               (kept 0) (rejected 0) (log '()))
+      (if (null? cs)
+          (list (cons 'best-candidate best-c)
+                (cons 'best-score best-sc)
+                (cons 'kept kept)
+                (cons 'rejected rejected)
+                (cons 'log (reverse log)))
+          (let* ((cand (car cs))
+                 (r    (dse-safe:evaluate-candidate cand contract-fn eval-factory-fn timeout-ms))
+                 (ok?  (cdr (assoc 'ok? r)))
+                 (sc   (if ok? (cdr (assoc 'score (cdr (assoc 'metrics r)))) -1.0)))
+            (if (and ok? (> sc best-sc))
+                (loop (cdr cs) cand sc (+ kept 1) rejected
+                      (cons (cons (cons 'decision 'KEEP) r) log))
+                (loop (cdr cs) best-c best-sc kept (+ rejected 1)
+                      (cons (cons (cons 'decision 'REJECT) r) log))))))))
