@@ -1,0 +1,4 @@
+typedef unsigned int uint32_t; typedef unsigned char uint8_t;
+static inline long sys_write(int fd, const void *buf, long len){register long x0 asm("x0")=fd,x1 asm("x1")=(long)buf,x2 asm("x2")=len,x8 asm("x8")=64;asm volatile("svc #0":"+r"(x0):"r"(x1),"r"(x2),"r"(x8):"memory");return x0;}
+static inline void sys_exit(int c){register long x0 asm("x0")=c,x8 asm("x8")=94;asm volatile("svc #0"::"r"(x0),"r"(x8));__builtin_unreachable();}
+void _start(void){uint8_t is_comp[2048];uint32_t h=0;for(int r=0;r<60;r++){for(int i=0;i<2048;i++)is_comp[i]=0;for(int p=2;p*p<2048;p++)if(!is_comp[p])for(int m=p*p;m<2048;m+=p)is_comp[m]=1;uint32_t cnt=0,sum=0;for(int i=2;i<2048;i++)if(!is_comp[i]){cnt++;sum+=(uint32_t)i;}h=(h*33u)^(cnt*10007u+sum+(uint32_t)r);}char out[18]="SIEVE_CHK=0x0000\n";const char hex[]="0123456789abcdef";out[12]=hex[(h>>12)&15];out[13]=hex[(h>>8)&15];out[14]=hex[(h>>4)&15];out[15]=hex[h&15];sys_write(1,out,17);sys_exit(0);}
