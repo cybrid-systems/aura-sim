@@ -1,0 +1,100 @@
+;; tests/test_rv64_se.aura — Verify #58 RV64GC (I/M/A/F/D/C) ISA, ELF64 loader & Linux SE ecall proxy
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/isa_rv64" all:)
+
+(test:begin "test_rv64_se")
+
+;; Helpers to assemble RV64 instructions
+(define (shift-left a n) (arithmetic-shift a n))
+(define (shift-right a n) (arithmetic-shift a (- 0 n)))
+(define (enc-i imm rs1 f3 rd op)
+  (bitwise-ior (shift-left (bitwise-and imm 4095) 20)
+    (bitwise-ior (shift-left rs1 15)
+      (bitwise-ior (shift-left f3 12) (bitwise-ior (shift-left rd 7) op)))))
+(define (enc-r f7 rs2 rs1 f3 rd op)
+  (bitwise-ior (shift-left f7 25)
+    (bitwise-ior (shift-left rs2 20)
+      (bitwise-ior (shift-left rs1 15)
+        (bitwise-ior (shift-left f3 12) (bitwise-ior (shift-left rd 7) op))))))
+
+;; 1. RV64I + RV64M + RV64A (LR/SC/AMOADD) + RV64F/D + RV64C (16-bit compressed) + Linux SE ecall
+(test:case "rv64gc-imafdc-and-linux-se-ecall"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (rv64:make mem)))
+      (rv64:install-se! cpu)
+      ;; Write "RV64OK" into guest memory at 0x8000 (32768)
+      (let lp ((cs (string->list "RV64OK")) (a 32768))
+        (if (pair? cs) (begin (mem:write-u8! mem a (char->integer (car cs))) (lp (cdr cs) (+ a 1))) #t))
+      ;; Initialize atomic word at 0x9000 (36864) = 100
+      (mem:write-u64! mem 36864 100)
+      ;; Program at PC = 4096:
+      ;;   addi x1, x0, 7
+      ;;   addi x2, x0, 6
+      ;;   mul  x3, x1, x2          -> x3 = 42 (RV64M)
+      ;;   addi x4, x0, 36864? Use lui+addi via pre-set x4=36864, amoadd.d x5, x3, (x4) -> x5=100, mem[36864]=142 (RV64A)
+      ;;   fcvt.d.l f1, x3; fcvt.d.l f2, x1; fadd.d f3, f1, f2; fcvt.l.d x6, f3 -> x6 = 49 (RV64D)
+      ;;   C.ADDI x6, 1 (16-bit compressed = 0x0305 = 773) -> x6 = 50 (RV64C)
+      ;;   C.NOP        (16-bit compressed = 0x0001 = 1)
+      ;;   ecall sys_write(1, 32768, 6)
+      ;;   ecall sys_exit_group(50)
+      (rv64:set-x! cpu 4 36864)
+      (let ((prog32
+             (list
+               (enc-i 7 0 0 1 19)        ;; addi x1, x0, 7
+               (enc-i 6 0 0 2 19)        ;; addi x2, x0, 6
+               (enc-r 1 2 1 0 3 51)      ;; mul  x3, x1, x2
+               (enc-r 0 3 4 3 5 47)      ;; amoadd.d x5, x3, (x4)
+               (enc-r 105 0 3 0 1 83)    ;; fcvt.d.l f1, x3
+               (enc-r 105 0 1 0 2 83)    ;; fcvt.d.l f2, x1
+               (enc-r 1 2 1 0 3 83)      ;; fadd.d f3, f1, f2
+               (enc-r 97 0 3 0 6 83))))  ;; fcvt.l.d x6, f3
+        (let lp ((ws prog32) (a 4096))
+          (if (pair? ws) (begin (mem:write-u32! mem a (car ws)) (lp (cdr ws) (+ a 4))) #t)))
+      ;; 2 compressed 16-bit instructions at 4096 + 32 = 4128: C.ADDI x6, 1 (0x0305=773), C.NOP (1)
+      (mem:write-u16! mem 4128 773)
+      (mem:write-u16! mem 4130 1)
+      ;; sys_write(1, 32768, 6) + sys_exit_group(x6) at 4132
+      (rv64:set-x! cpu 10 1)
+      (rv64:set-x! cpu 11 32768)
+      (rv64:set-x! cpu 12 6)
+      (rv64:set-x! cpu 17 64)
+      (mem:write-u32! mem 4132 115) ;; ecall (write)
+      (mem:write-u32! mem 4136 (enc-i 0 6 0 10 19))  ;; addi x10, x6, 0 (exit code = 50)
+      (mem:write-u32! mem 4140 (enc-i 94 0 0 17 19)) ;; addi x17, x0, 94 (exit_group)
+      (mem:write-u32! mem 4144 115) ;; ecall (exit_group)
+      (rv64:set-pc! cpu 4096)
+      (rv64:run! cpu 100)
+      (test:assert-true (rv64:halted? cpu) "RV64GC CPU halted via ecall exit_group")
+      (test:assert-eq 42  (rv64:get-x cpu 3) "RV64M MUL x3 = 42")
+      (test:assert-eq 100 (rv64:get-x cpu 5) "RV64A AMOADD returned old = 100")
+      (test:assert-eq 142 (mem:read-u64 mem 36864) "RV64A AMOADD updated mem = 142")
+      (test:assert-eq 50  (rv64:get-x cpu 6) "RV64D FADD.D + RV64C C.ADDI = 50")
+      (test:assert-eq 50  (rv64:exit-code cpu) "Linux SE exit_group code = 50")
+      (test:assert-true (string=? "RV64OK" (rv64:se-stdout cpu)) "Linux SE sys_write captured 'RV64OK'"))))
+
+;; 2. RV64 ELF64 (EM_RISCV=243) loader test
+(test:case "rv64-elf64-loader"
+  (lambda ()
+    (let ((bv (make-bytes 256 0))
+          (mem (mem:make)))
+      (bytes-set! bv 0 127) (bytes-set! bv 1 69) (bytes-set! bv 2 76) (bytes-set! bv 3 70)
+      (bytes-set! bv 4 2)   ;; ELFCLASS64
+      (bytes-set! bv 18 243) ;; EM_RISCV = 243
+      (bytes-set! bv 24 0) (bytes-set! bv 25 16) ;; entry = 0x1000 = 4096
+      (bytes-set! bv 32 64) ;; e_phoff = 64
+      (bytes-set! bv 54 56) ;; e_phentsize = 56
+      (bytes-set! bv 56 1)  ;; e_phnum = 1
+      ;; PT_LOAD at offset 64: p_type=1, p_offset=128, p_vaddr=4096, p_filesz=8, p_memsz=8
+      (bytes-set! bv 64 1)
+      (bytes-set! bv 72 128)
+      (bytes-set! bv 80 0) (bytes-set! bv 81 16)
+      (bytes-set! bv 96 8)
+      (bytes-set! bv 104 8)
+      (bytes-set! bv 128 115) ;; ecall at offset 128
+      (let ((info (rv64:load-elf-bytes bv mem)))
+        (test:assert-eq 4096 (cdr (assq 'entry info)) "ELF entry = 4096")
+        (test:assert-eq 115  (mem:read-u32 mem 4096) "PT_LOAD loaded ecall instruction")))))
+
+(test:finish)
