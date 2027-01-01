@@ -1,0 +1,122 @@
+;; lib/sim/ooo_csub_runner.aura — Cycle-Accurate OOO + Front-End Pipeline Runner (std/csub -> .so)
+;; Runs real static AArch64 ELFs with ROB/IQ/L1D/gshare BP + front-end fetch/decode/rename bubbles.
+
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
+
+(export sim:ooo-csub-info
+        ooocsub:load-engine!
+        ooocsub:bench-elf!
+        ooocsub:res-insts
+        ooocsub:res-cycles
+        ooocsub:res-ipc
+        ooocsub:res-mips
+        ooocsub:res-bp-misses
+        ooocsub:res-l1d-misses
+        ooocsub:res-stdout)
+
+(define (sim:ooo-csub-info)
+  (list "ooo_csub_runner" "Cycle-accurate OOO + front-end pipeline simulator via pure-Aura std/csub -> .so"))
+
+(define (ooocsub:load-engine! aura-bin core-aura-path cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  (let* ((tmp-aura (string-append cache-dir "/ooo_csub_core.aura"))
+         (tmp-c    (string-append cache-dir "/ooo_csub_core.c")))
+    (write-file tmp-aura (read-file core-aura-path))
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' >/dev/null 2>&1"))))
+      (if (not (= rc 0))
+          (error "ooocsub: aura --emit-c --no-runtime failed on ooo_csub_core.aura")
+          #t))
+    (let* ((c-src (read-file tmp-c))
+           (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'")))
+           (so    (cbuild-link! (list obj) 'so))
+           (lib   (c-load so))
+           (libc  (c-load "libc.so.6")))
+      (vector 'ooocsub-engine so lib
+              (c-func lib  "a64_ooo_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int")
+              (c-func libc "fopen"             "(String String) -> Opaque")
+              (c-func libc "fread"             "(Opaque Int Int Opaque) -> Int")
+              (c-func libc "fclose"            "(Opaque) -> Int")
+              (c-func libc "memset"            "(Opaque Int Int) -> Opaque")
+              (c-func lib  "a64_ooo_init"      "(Opaque Int Int Int Int Int Int) -> Int")))))
+
+(define (u16-le uv off) (+ (c-view-ref uv off) (* (c-view-ref uv (+ off 1)) 256)))
+(define (u32-le uv off) (+ (u16-le uv off) (* (u16-le uv (+ off 2)) 65536)))
+(define (u64-le uv off) (+ (u32-le uv off) (* (u32-le uv (+ off 4)) 4294967296)))
+
+(define (load-elf-ram! eng ram elf-path)
+  (let* ((buf (c-alloc 2097152))
+         (fp  ((vector-ref eng 4) elf-path "rb"))
+         (n   ((vector-ref eng 5) buf 1 2097152 fp)))
+    ((vector-ref eng 6) fp)
+    (let* ((uv (c-view buf 0 n 'u8)) (entry (u64-le uv 24)) (phoff (u64-le uv 32))
+           (phent (u16-le uv 54)) (phnum (u16-le uv 56)) (ramv (c-view ram 0 4194304 'i64)))
+      (let ph-lp ((i 0))
+        (if (< i phnum)
+            (let* ((poff (+ phoff (* i phent))) (ptype (u32-le uv poff))
+                   (foff (u64-le uv (+ poff 8))) (vaddr (u64-le uv (+ poff 16))) (filesz (u64-le uv (+ poff 32))))
+              (if (= ptype 1)
+                  (let cp ((k 0))
+                    (if (< k filesz)
+                        (let* ((addr (+ vaddr k)) (widx (quotient addr 4)) (sh (* (remainder addr 4) 8))
+                               (old (c-view-ref ramv widx)) (b (c-view-ref uv (+ foff k)))
+                               (msk (bitwise-and (bitwise-not (arithmetic-shift 255 sh)) 4294967295)))
+                          (c-view-set! ramv widx (bitwise-ior (bitwise-and old msk) (arithmetic-shift b sh)))
+                          (cp (+ k 1)))
+                        #t))
+                  #t)
+              (ph-lp (+ i 1)))
+            #t))
+      (c-free buf) entry)))
+
+;; Benchmark real ELF through cycle-accurate OOO csub engine
+;; cfg: (list fetch-width rob-size taken-bubble mispred-pen l1d-hit-lat l1d-miss-lat)
+(define (ooocsub:bench-elf! eng elf-path max-insts repeats cfg)
+  (let* ((run-batch (vector-ref eng 3))
+         (c-memset  (vector-ref eng 7))
+         (ram       (c-alloc (* 4194304 8)))
+         (outbuf    (c-alloc 65536))
+         (gs        (c-alloc (* 96 8)))
+         (ooo       (c-alloc (* 2048 8))))
+    (c-memset ram 0 (* 4194304 8))
+    (let ((entry (load-elf-ram! eng ram elf-path))
+          (gv    (c-view gs 0 96 'i64))
+          (ov    (c-view ooo 0 2048 'i64)))
+      (let* ((t0 (current-time-ms))
+             (total-insts
+              (let rep ((r 0) (acc 0))
+                (if (>= r repeats)
+                    acc
+                    (begin
+                      (c-memset gs 0 (* 96 8))
+                      (c-memset outbuf 0 65536)
+                      ((vector-ref eng 8) ooo (list-ref cfg 0) (list-ref cfg 1) (list-ref cfg 2) (list-ref cfg 3) (list-ref cfg 4) (list-ref cfg 5))
+                      (c-view-set! gv 31 15728640)
+                      (c-view-set! gv 32 entry)
+                      (let ((d (run-batch ram outbuf gs ooo max-insts)))
+                        (rep (+ r 1) (+ acc d)))))))
+             (t1       (current-time-ms))
+             (ms       (let ((d (- t1 t0))) (if (> d 0) d 1)))
+             (mips     (/ (/ total-insts 1000.0) ms))
+             (insts1   (c-view-ref gv 33))
+             (cycles   (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+             (ipc      (/ (* 1.0 insts1) (* 1.0 cycles)))
+             (bpmiss   (c-view-ref ov 3))
+             (l1miss   (c-view-ref ov 5))
+             (olen     (c-view-ref gv 37))
+             (outv     (c-view outbuf 0 65536 'u8))
+             (sout     (list->string
+                         (let lp ((i 0) (acc '()))
+                           (if (>= i olen) (reverse acc) (lp (+ i 1) (cons (integer->char (c-view-ref outv i)) acc)))))))
+        (c-free ram) (c-free outbuf) (c-free gs) (c-free ooo)
+        (vector 'ooocsub-res insts1 cycles ipc mips bpmiss l1miss sout)))))
+
+(define (ooocsub:res-insts r)      (vector-ref r 1))
+(define (ooocsub:res-cycles r)     (vector-ref r 2))
+(define (ooocsub:res-ipc r)        (vector-ref r 3))
+(define (ooocsub:res-mips r)       (vector-ref r 4))
+(define (ooocsub:res-bp-misses r)  (vector-ref r 5))
+(define (ooocsub:res-l1d-misses r) (vector-ref r 6))
+(define (ooocsub:res-stdout r)     (vector-ref r 7))
