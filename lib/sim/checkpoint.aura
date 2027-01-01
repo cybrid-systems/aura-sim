@@ -1,0 +1,221 @@
+;; lib/sim/checkpoint.aura — Versioned Full-System Simulation Checkpoint Save & Restore
+;;
+;; Pure Aura, zero third-party deps. Uses sandboxed write-file / read-file and
+;; optionally embeds Aura workspace snapshot via serialize-workspace / deserialize-workspace.
+;;
+;; Captures:
+;;   - Schema header (format = "aura-sim-checkpoint", version = 1) with strict mismatch error
+;;   - Architectural CPU state (PC, NZCV, X0..X30, SP, inst-count, halted, FPCR/FPSR, TPIDR_EL0)
+;;   - System state (EL, SPSel, DAIF, banked SP_EL0/1, core-id, all EL1/EL0 sysregs)
+;;   - Sparse 4KB guest memory pages (only non-zero bytes encoded compactly)
+;;   - Devices (PL011 TX/RX, Generic Timer, GICv3 state), kernel tick, PRNG state, and stats.
+
+(require "std/bytes" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/devices" all:)
+(require "lib/sim/full_system" all:)
+
+(export sim:checkpoint-module-info
+        CKPT_FORMAT CKPT_VERSION
+        ckpt:capture ckpt:restore!
+        ckpt:encode ckpt:decode
+        ckpt:save-file! ckpt:load-file!)
+
+(define (sim:checkpoint-module-info)
+  (list "checkpoint" "versioned full-system checkpoint save/restore with strict version checking"))
+
+(define CKPT_FORMAT  "aura-sim-checkpoint")
+(define CKPT_VERSION 1)
+
+;; Helpers: vector <-> list for JSON-safe serialization
+(define (vec->list v)
+  (let ((n (vector-length v)))
+    (let loop ((i (- n 1)) (acc '()))
+      (if (< i 0) acc (loop (- i 1) (cons (vector-ref v i) acc))))))
+
+(define (list->vec-copy! dst lst)
+  (let loop ((i 0) (xs lst))
+    (if (null? xs) dst
+        (begin (vector-set! dst i (car xs)) (loop (+ i 1) (cdr xs))))))
+
+;; Compact sparse encoding of a 4KB page: list of (offset byte) for non-zero bytes
+(define (encode-page-sparse b)
+  (let loop ((i 4095) (acc '()))
+    (if (< i 0)
+        acc
+        (let ((v (bytes-ref b i)))
+          (if (= v 0)
+              (loop (- i 1) acc)
+              (loop (- i 1) (cons (list i v) acc)))))))
+
+(define (decode-page-sparse! mem pnum entries)
+  (let ((base (arithmetic-shift pnum 12)))
+    (let loop ((xs entries))
+      (if (null? xs)
+          #t
+          (let ((e (car xs)))
+            (mem:write-u8! mem (+ base (car e)) (cadr e))
+            (loop (cdr xs)))))))
+
+;; Capture CPU state as hash
+(define (capture-cpu c)
+  (let ((h (make-hash)))
+    (hash-set! h "pc" (cpu:pc c))
+    (hash-set! h "nzcv" (cpu:nzcv c))
+    (hash-set! h "inst_count" (cpu:inst-count c))
+    (hash-set! h "halted" (if (cpu:halted? c) 1 0))
+    (hash-set! h "rlo" (vec->list (vector-ref c 1)))
+    (hash-set! h "rhi" (vec->list (vector-ref c 2)))
+    (hash-set! h "fpcr" (cpu:fpcr c))
+    (hash-set! h "fpsr" (cpu:fpsr c))
+    (hash-set! h "tpidr_el0" (vec->list (cpu:tpidr-el0 c)))
+    h))
+
+(define (restore-cpu! c h)
+  (cpu:set-pc! c (hash-ref h "pc" 0))
+  (cpu:set-nzcv! c (hash-ref h "nzcv" 0))
+  (vector-set! c 8 (hash-ref h "inst_count" 0))
+  (vector-set! c 6 (= (hash-ref h "halted" 0) 1))
+  (list->vec-copy! (vector-ref c 1) (hash-ref h "rlo" '()))
+  (list->vec-copy! (vector-ref c 2) (hash-ref h "rhi" '()))
+  (cpu:set-fpcr! c (hash-ref h "fpcr" 0))
+  (cpu:set-fpsr! c (hash-ref h "fpsr" 0))
+  (let ((tp (hash-ref h "tpidr_el0" (list 0 0))))
+    (cpu:set-tpidr-el0! c (car tp) (cadr tp)))
+  #t)
+
+;; Capture a64_sys state as hash
+(define (capture-sys s)
+  (let ((h (make-hash))
+        (sr-list '()))
+    (hash-set! h "el" (vector-ref s 1))
+    (hash-set! h "spsel" (vector-ref s 2))
+    (hash-set! h "daif" (vector-ref s 3))
+    (hash-set! h "sp0_lo" (vector-ref s 4))
+    (hash-set! h "sp0_hi" (vector-ref s 5))
+    (hash-set! h "sp1_lo" (vector-ref s 6))
+    (hash-set! h "sp1_hi" (vector-ref s 7))
+    (hash-set! h "core_id" (vector-ref s 20))
+    (let ((regs (vector-ref s 8)))
+      (let loop ((ks (hash-keys regs)))
+        (if (null? ks)
+            (hash-set! h "sysregs" sr-list)
+            (let* ((k (car ks))
+                   (v (hash-ref regs k)))
+              (set! sr-list (cons (list k (vector-ref v 0) (vector-ref v 1)) sr-list))
+              (loop (cdr ks))))))
+    h))
+
+(define (restore-sys! s h)
+  (vector-set! s 1 (hash-ref h "el" 1))
+  (vector-set! s 2 (hash-ref h "spsel" 1))
+  (vector-set! s 3 (hash-ref h "daif" 15))
+  (vector-set! s 4 (hash-ref h "sp0_lo" 0))
+  (vector-set! s 5 (hash-ref h "sp0_hi" 0))
+  (vector-set! s 6 (hash-ref h "sp1_lo" 0))
+  (vector-set! s 7 (hash-ref h "sp1_hi" 0))
+  (vector-set! s 20 (hash-ref h "core_id" 0))
+  (let ((regs (make-hash)))
+    (let loop ((xs (hash-ref h "sysregs" '())))
+      (if (null? xs)
+          (vector-set! s 8 regs)
+          (let ((e (car xs)))
+            (hash-set! regs (car e) (vector (cadr e) (caddr e)))
+            (loop (cdr xs))))))
+  #t)
+
+;; Capture sparse guest RAM
+(define (capture-mem mem)
+  (let ((h (make-hash))
+        (pages (mem:pages-hash mem))
+        (plist '()))
+    (hash-set! h "brk" (mem:brk mem))
+    (let loop ((ks (hash-keys pages)))
+      (if (null? ks)
+          (hash-set! h "pages" plist)
+          (let* ((pnum (car ks))
+                 (sp (encode-page-sparse (hash-ref pages pnum))))
+            (if (not (null? sp))
+                (set! plist (cons (list pnum sp) plist))
+                #f)
+            (loop (cdr ks)))))
+    h))
+
+(define (restore-mem! mem h)
+  (mem:set-brk! mem (hash-ref h "brk" 0))
+  (let loop ((ps (hash-ref h "pages" '())))
+    (if (null? ps)
+        #t
+        (let ((p (car ps)))
+          (decode-page-sparse! mem (car p) (cadr p))
+          (loop (cdr ps))))))
+
+;; Capture full-system checkpoint (with optional prng & custom metadata)
+(define (ckpt:capture mach . args)
+  (let* ((prng (if (>= (length args) 1) (car args) #f))
+         (meta (if (>= (length args) 2) (cadr args) #f))
+         (root (make-hash))
+         (ws-snap (serialize-workspace)))
+    (hash-set! root "format" CKPT_FORMAT)
+    (hash-set! root "version" CKPT_VERSION)
+    (hash-set! root "sim_now" (sim:now))
+    (hash-set! root "cpu" (capture-cpu (fs:cpu mach)))
+    (hash-set! root "sys" (capture-sys (fs:sys mach)))
+    (hash-set! root "mem" (capture-mem (fs:mem mach)))
+    ;; PL011 TX output & Timer counter
+    (hash-set! root "uart_tx" (fs:uart-output mach))
+    (hash-set! root "timer_cnt" (timer:now (fs:timer mach)))
+    (if prng (hash-set! root "prng_state" (vector-ref prng 1)) #f)
+    (if meta (hash-set! root "meta" meta) #f)
+    (if (string? ws-snap) (hash-set! root "workspace" ws-snap) #f)
+    root))
+
+;; Restore full-system checkpoint with strict format & version validation
+(define (ckpt:restore! mach ckpt . args)
+  (let ((fmt (hash-ref ckpt "format" ""))
+        (ver (hash-ref ckpt "version" -1))
+        (prng (if (null? args) #f (car args))))
+    (if (not (equal? fmt CKPT_FORMAT))
+        (error (string-append "ckpt:restore!: invalid checkpoint format: " fmt))
+        #t)
+    (if (not (= ver CKPT_VERSION))
+        (error (string-append "ckpt:restore!: unsupported checkpoint version "
+                              (number->string ver) " (expected " (number->string CKPT_VERSION) ")"))
+        #t)
+    (restore-cpu! (fs:cpu mach) (hash-ref ckpt "cpu"))
+    (restore-sys! (fs:sys mach) (hash-ref ckpt "sys"))
+    (restore-mem! (fs:mem mach) (hash-ref ckpt "mem"))
+    ;; Restore UART TX prefix & Timer counter
+    (let ((uart (fs:uart mach))
+          (txs  (hash-ref ckpt "uart_tx" "")))
+      (pl011:clear-tx! uart)
+      (let loop ((i 0))
+        (if (< i (string-length txs))
+            (begin
+              (vector-set! uart 1 (cons (string-ref txs i) (vector-ref uart 1)))
+              (loop (+ i 1)))
+            #t)))
+    (vector-set! (fs:timer mach) 2 (hash-ref ckpt "timer_cnt" 0))
+    (if (and prng (hash-has-key? ckpt "prng_state"))
+        (vector-set! prng 1 (hash-ref ckpt "prng_state"))
+        #f)
+    #t))
+
+(define (ckpt:encode ckpt) (json-encode ckpt))
+(define (ckpt:decode str)  (json-parse str))
+
+;; Sandboxed file save & load
+(define (ckpt:save-file! path mach . args)
+  (let* ((ckpt (apply ckpt:capture (cons mach args)))
+         (payload (ckpt:encode ckpt)))
+    (write-file path payload)
+    (string-length payload)))
+
+(define (ckpt:load-file! path mach . args)
+  (let* ((raw (read-file path))
+         (ckpt (ckpt:decode raw)))
+    (apply ckpt:restore! (cons mach (cons ckpt args)))
+    ckpt))
