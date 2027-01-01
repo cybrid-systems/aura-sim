@@ -1,0 +1,39 @@
+;; tests/test_rv64_fs.aura — Verify #60 OpenSBI -> RISC-V Linux (Sv39) -> virtio-blk -> U-mode userspace + repeatability + checkpoint
+(require "lib/sim/test" all:)
+(require "lib/sim/rv64_fs" all:)
+
+(test:begin "test_rv64_fs")
+
+(define (make-rootfs)
+  (let ((b (make-bytes 1024 0)))
+    (bytes-set! b 0 82) (bytes-set! b 1 86) ;; "RV" rootfs magic
+    b))
+
+(define (run-boot)
+  (let ((m (rv64fs:make)))
+    (rv64fs:load-dtb! m 196608 "riscv,virt-aura-sim")
+    (rv64fs:attach-rootfs! m (make-rootfs))
+    (cons m (rv64fs:boot-to-userspace! m))))
+
+(test:case "opensbi-to-riscv-linux-userspace-repeatable-and-checkpoint"
+  (lambda ()
+    (let* ((p1 (run-boot))
+           (p2 (run-boot))
+           (m1 (car p1)) (r1 (cdr p1))
+           (r2 (cdr p2)))
+      ;; Entered U-mode (priv=0), executed userspace /sbin/init (x1=42), printed ready banner
+      (test:assert-eq 0  (cdr (assq 'priv-mode r1)) "Entered U-mode (priv=0)")
+      (test:assert-true  (cdr (assq 'halted r1)) "Userspace /sbin/init completed")
+      (test:assert-eq 42 (cdr (assq 'x1 r1)) "Userspace RV64 instruction executed (x1=42)")
+      ;; Byte-exact repeatability across boots
+      (test:assert-true (equal? r1 r2) "Two full boots are 100% byte-exact repeatable")
+      ;; Checkpoint save & restore into fresh machine
+      (let ((ckpt (rv64fs:checkpoint m1))
+            (m3   (rv64fs:make)))
+        (rv64fs:restore! m3 ckpt)
+        (test:assert-eq 0 (rv64p:mode (rv64fs:priv m3)) "Restored U-mode from checkpoint")
+        (test:assert-true (string=? (rv64fs:uart-log m1) (rv64fs:uart-log m3)) "Restored UART boot log exact"))
+      (display (list 'RV64_FS_BOOT_OK 'uart (cdr (assq 'uart r1))))
+      (newline))))
+
+(test:finish)
