@@ -1,0 +1,152 @@
+;; lib/sim/cache_hierarchy.aura — Multi-level cache hierarchy (L1I/L1D -> L2 -> LLC -> Memory) over aura bus
+;;
+;; Features:
+;;   - Private L1I/L1D, private or shared L2, shared LLC connected via lib/sim/bus
+;;   - N-to-1 bus mux/router for shared lower-level caches (routes responses back to originating upper port)
+;;   - Inclusion policy: 'inclusive (LLC eviction back-invalidates L2/L1D/L1I) or 'non-inclusive
+;;   - Declarative config builder (hier:from-spec) compatible with config DSL
+;;   - Per-level hit/miss/writeback/back-invalidation/latency stats
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/cache" all:)
+
+(export sim:hier-module-info
+        hier:make-mux
+        hier:default-spec hier:from-spec hier:build
+        hier:l1i hier:l1d hier:l2 hier:llc hier:inclusion
+        hier:l1i-port hier:l1d-port
+        hier:back-invalidations hier:stats)
+
+(define (sim:hier-module-info)
+  (list "cache_hierarchy" "multi-level L1I/L1D/L2/LLC cache hierarchy with inclusion policies over aura bus"))
+
+;; ── N-to-1 bus mux: fans N upper master down-ports into 1 shared lower slave up-port ──
+;; Tracks (txn-id -> up-slave-port) in a hash so responses route back to the exact requester.
+(define (hier:make-mux name up-ports lower-up-port link-lat bw)
+  (let* ((inflight (hash))
+         (down-master (bus:make-port (string-append name ".down") 'master 'req 64 64 1 #f))
+         (slaves '()))
+    (port:set-handler! down-master
+      (lambda (tick txn)
+        (let ((id (txn:id txn)))
+          (if (hash-has-key? inflight id)
+              (let* ((entry (hash-ref inflight id))
+                     (sp (car entry))
+                     (orig-req (cdr entry)))
+                (hash-remove! inflight id)
+                (bus:respond! sp orig-req (txn:payload txn) (txn:meta orig-req)))
+              #f))))
+    (bus:connect down-master lower-up-port link-lat bw)
+    (let loop ((ups up-ports) (i 0))
+      (if (null? ups)
+          down-master
+          (let* ((up-m (car ups))
+                 (sp (bus:make-port (string-append name ".in" (number->string i)) 'slave 'req 64 64 1 #f)))
+            (port:set-handler! sp
+              (lambda (tick txn)
+                (let ((fwd (bus:make-txn (txn:kind txn) (txn:addr txn) (txn:size txn)
+                                         (txn:src txn) (txn:dst txn) (txn:qos txn)
+                                         (txn:payload txn) (txn:meta txn))))
+                  (if (not (eq? (txn:meta txn) 'writeback))
+                      (hash-set! inflight (txn:id fwd) (cons sp txn))
+                      #f)
+                  (bus:send! down-master fwd))))
+            (bus:connect up-m sp link-lat bw)
+            (loop (cdr ups) (+ i 1)))))))
+
+;; ── Declarative hierarchy spec (alist DSL) ──
+(define (hier:default-spec)
+  (list (cons 'line-size 64)
+        (cons 'inclusion 'inclusive)
+        (cons 'link-lat 1)
+        (cons 'bandwidth 64)
+        (cons 'mem-lat 40)
+        (cons 'l1i (list (cons 'size 4096)  (cons 'assoc 2) (cons 'hit-lat 1)  (cons 'mshr 4)))
+        (cons 'l1d (list (cons 'size 4096)  (cons 'assoc 4) (cons 'hit-lat 2)  (cons 'mshr 8)))
+        (cons 'l2  (list (cons 'size 16384) (cons 'assoc 4) (cons 'hit-lat 6)  (cons 'mshr 16)))
+        (cons 'llc (list (cons 'size 65536) (cons 'assoc 8) (cons 'hit-lat 14) (cons 'mshr 32)))))
+
+(define (spec-get al key default)
+  (let ((p (assoc key al)))
+    (if p (cdr p) default)))
+
+(define (make-level-cfg name sub line-size)
+  (let ((sz (spec-get sub 'size 4096))
+        (assoc (spec-get sub 'assoc 4))
+        (hlat (spec-get sub 'hit-lat 2))
+        (wpol (spec-get sub 'write-policy 'write-back))
+        (mshr (spec-get sub 'mshr 8))
+        (repl-k (spec-get sub 'repl 'lru))
+        (pf-k (spec-get sub 'prefetch 'none)))
+    (cache:make-config name sz assoc line-size hlat wpol mshr
+      (if (eq? repl-k 'srrip) (cache:make-srrip) (cache:make-lru))
+      (cond
+        ((eq? pf-k 'next-line) (cache:make-next-line-prefetcher 1))
+        ((eq? pf-k 'stride) (cache:make-stride-prefetcher 16 1))
+        (else (cache:make-no-prefetch))))))
+
+;; ── Build hierarchy from spec: returns #(sim-hier l1i l1d l2 llc inclusion back-inval-box mem-slave) ──
+(define (hier:from-spec spec) (hier:build spec))
+
+(define (hier:build spec)
+  (let* ((ls (spec-get spec 'line-size 64))
+         (incl (spec-get spec 'inclusion 'inclusive))
+         (llat (spec-get spec 'link-lat 1))
+         (bw (spec-get spec 'bandwidth 64))
+         (mlat (spec-get spec 'mem-lat 40))
+         (l1i (cache:make (make-level-cfg "L1I" (spec-get spec 'l1i '()) ls)))
+         (l1d (cache:make (make-level-cfg "L1D" (spec-get spec 'l1d '()) ls)))
+         (l2  (cache:make (make-level-cfg "L2"  (spec-get spec 'l2  '()) ls)))
+         (llc (cache:make (make-level-cfg "LLC" (spec-get spec 'llc '()) ls)))
+         (bi-box (vector 0))
+         (mem-slave (bus:make-port "dram.hier" 'slave 'req 64 64 1 #f)))
+    (port:set-handler! mem-slave
+      (lambda (tick txn)
+        (if (not (eq? (txn:meta txn) 'writeback))
+            (bus:respond! mem-slave txn #t (txn:meta txn))
+            #f)))
+    ;; Wire L1I + L1D -> mux -> L2 -> LLC -> DRAM over aura bus
+    (hier:make-mux "l1-to-l2" (list (cache:down-port l1i) (cache:down-port l1d))
+                   (cache:up-port l2) llat bw)
+    (bus:connect (cache:down-port l2) (cache:up-port llc) llat bw)
+    (bus:connect (cache:down-port llc) mem-slave mlat bw)
+    ;; Enforce inclusion policy via eviction callback on LLC (and L2)
+    (if (eq? incl 'inclusive)
+        (begin
+          (vector-set! llc 12
+            (lambda (evicted-la dirty?)
+              (let ((d2 (cache:invalidate-line! l2 evicted-la))
+                    (dd (cache:invalidate-line! l1d evicted-la))
+                    (di (cache:invalidate-line! l1i evicted-la)))
+                (if (or d2 dd di)
+                    (vector-set! bi-box 0 (+ (vector-ref bi-box 0) 1))
+                    #f))))
+          (vector-set! l2 12
+            (lambda (evicted-la dirty?)
+              (let ((dd (cache:invalidate-line! l1d evicted-la))
+                    (di (cache:invalidate-line! l1i evicted-la)))
+                (if (or dd di)
+                    (vector-set! bi-box 0 (+ (vector-ref bi-box 0) 1))
+                    #f)))))
+        #f)
+    (vector 'sim-hier l1i l1d l2 llc incl bi-box mem-slave)))
+
+(define (hier:l1i h) (vector-ref h 1))
+(define (hier:l1d h) (vector-ref h 2))
+(define (hier:l2 h) (vector-ref h 3))
+(define (hier:llc h) (vector-ref h 4))
+(define (hier:inclusion h) (vector-ref h 5))
+(define (hier:l1i-port h) (cache:up-port (vector-ref h 1)))
+(define (hier:l1d-port h) (cache:up-port (vector-ref h 2)))
+(define (hier:back-invalidations h) (vector-ref (vector-ref h 6) 0))
+
+(define (hier:stats h)
+  (list (cons 'inclusion (hier:inclusion h))
+        (cons 'back-invalidations (hier:back-invalidations h))
+        (cons 'l1i (cache:stats (hier:l1i h)))
+        (cons 'l1d (cache:stats (hier:l1d h)))
+        (cons 'l2  (cache:stats (hier:l2 h)))
+        (cons 'llc (cache:stats (hier:llc h)))))
