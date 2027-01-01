@@ -1,0 +1,77 @@
+;; lib/sim/dse_record.aura — Experiment Records, Candidate Lineage Tracking & Deterministic Replay
+;; Pure Aura, zero third-party dependencies.
+;; Records: candidate source, parent-id, config, seed, Aura & aura-sim versions, stats, KEEP/ROLLBACK decision.
+
+(require "lib/sim/dse" all:)
+(require "lib/sim/dse_sandbox" all:)
+
+(export sim:dse-record-module-info
+        dse-rec:make-store
+        dse-rec:record-trial!
+        dse-rec:get
+        dse-rec:all-records
+        dse-rec:lineage
+        dse-rec:replay
+        dse-rec:verify-replay)
+
+(define (sim:dse-record-module-info)
+  (list "dse_record" "experiment record log, parent lineage chain, and exact deterministic replay"))
+
+(define *dse-aura-version* "0.3.14")
+(define *dse-sim-version*  "0.6.0")
+
+;; Store vector: #(dse-rec-store by-id-hash ordered-list)
+(define (dse-rec:make-store)
+  (vector 'dse-rec-store (make-hash) '()))
+
+;; Record one experiment trial.
+;; Returns the immutable record alist.
+(define (dse-rec:record-trial! store cand config seed stats decision)
+  (let* ((cid (dse:cand-id cand))
+         (rec (list (cons 'id cid)
+                    (cons 'parent-id (dse:cand-parent cand))
+                    (cons 'name (dse:cand-name cand))
+                    (cons 'source-code (dse:cand-code cand))
+                    (cons 'config config)
+                    (cons 'seed seed)
+                    (cons 'aura-version *dse-aura-version*)
+                    (cons 'sim-version *dse-sim-version*)
+                    (cons 'stats stats)
+                    (cons 'decision decision))))
+    (hash-set! (vector-ref store 1) cid rec)
+    (vector-set! store 2 (cons rec (vector-ref store 2)))
+    rec))
+
+(define (dse-rec:get store cid)
+  (hash-ref (vector-ref store 1) cid #f))
+
+(define (dse-rec:all-records store)
+  (reverse (vector-ref store 2)))
+
+;; Walk parent-id chain from cid back to root; returns ordered list root -> ... -> cid
+(define (dse-rec:lineage store cid)
+  (let loop ((cur cid) (acc '()) (guard 0))
+    (if (or (not cur) (> guard 1024))
+        acc
+        (let ((rec (dse-rec:get store cur)))
+          (if (not rec)
+              acc
+              (loop (cdr (assoc 'parent-id rec)) (cons rec acc) (+ guard 1)))))))
+
+;; Replay an experiment record from its stored source-code, config, and seed.
+;; evaluator-builder: (lambda (config seed) -> (lambda (code-str) -> stats-alist))
+(define (dse-rec:replay rec evaluator-builder)
+  (let* ((code (cdr (assoc 'source-code rec)))
+         (cfg  (cdr (assoc 'config rec)))
+         (seed (cdr (assoc 'seed rec)))
+         (ev   (evaluator-builder cfg seed)))
+    (ev code)))
+
+;; Verify exact replay match against recorded stats
+(define (dse-rec:verify-replay rec evaluator-builder)
+  (let* ((expected (cdr (assoc 'stats rec)))
+         (replayed (dse-rec:replay rec evaluator-builder)))
+    (list (cons 'id (cdr (assoc 'id rec)))
+          (cons 'match? (equal? expected replayed))
+          (cons 'expected expected)
+          (cons 'replayed replayed))))

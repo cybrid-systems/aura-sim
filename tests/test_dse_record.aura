@@ -1,0 +1,46 @@
+;; tests/test_dse_record.aura — Verify #49 experiment records, lineage inspection, and exact replay
+(require "lib/sim/test" all:)
+(require "lib/sim/dse" all:)
+(require "lib/sim/dse_record" all:)
+
+(test:begin "test_dse_record")
+
+(define (bp-eval-builder cfg seed)
+  (let* ((n (cdr (assoc 'trace-len cfg)))
+         (trace (dse:make-bp-trace seed n)))
+    (lambda (code-str)
+      (dse:eval-bp-strategy (dse:compile-strategy-code code-str) trace seed))))
+
+(test:case "record-lineage-and-exact-replay"
+  (lambda ()
+    (let* ((store (dse-rec:make-store))
+           (cfg   '((kind . bp) (trace-len . 400)))
+           (seed  2027)
+           (ev    (bp-eval-builder cfg seed))
+           (c0 (dse:make-candidate "bp-0" #f     "always-nt" "(lambda () (cons (lambda (pc) #f) (lambda (pc t) #t)))"))
+           (c1 (dse:make-candidate "bp-1" "bp-0" "always-t"  "(lambda () (cons (lambda (pc) #t) (lambda (pc t) #t)))"))
+           (c2 (dse:make-candidate "bp-2" "bp-1" "bad-inv"   "(lambda () (let ((l (vector #t))) (cons (lambda (pc) (not (vector-ref l 0))) (lambda (pc t) (vector-set! l 0 t)))))"))
+           (c3 (dse:make-candidate "bp-3" "bp-1" "bimodal"   "(lambda () (let ((t (make-vector 64 2))) (cons (lambda (pc) (>= (vector-ref t (modulo (quotient pc 4) 64)) 2)) (lambda (pc tk) (let* ((i (modulo (quotient pc 4) 64)) (v (vector-ref t i))) (vector-set! t i (if tk (if (< v 3) (+ v 1) 3) (if (> v 0) (- v 1) 0))))))))"))
+           (r0 (dse-rec:record-trial! store c0 cfg seed (ev (dse:cand-code c0)) 'BASELINE))
+           (r1 (dse-rec:record-trial! store c1 cfg seed (ev (dse:cand-code c1)) 'KEEP))
+           (r2 (dse-rec:record-trial! store c2 cfg seed (ev (dse:cand-code c2)) 'ROLLBACK))
+           (r3 (dse-rec:record-trial! store c3 cfg seed (ev (dse:cand-code c3)) 'KEEP))
+           (lin (dse-rec:lineage store "bp-3"))
+           (lin-ids (map (lambda (r) (cdr (assoc 'id r))) lin))
+           (vr0 (dse-rec:verify-replay r0 bp-eval-builder))
+           (vr3 (dse-rec:verify-replay r3 bp-eval-builder)))
+      ;; Lineage of bp-3 must be bp-0 -> bp-1 -> bp-3 (skipping rolled-back sibling bp-2!)
+      (test:assert-true (equal? '("bp-0" "bp-1" "bp-3") lin-ids) "Exact lineage chain bp-0 -> bp-1 -> bp-3")
+      (test:assert-eq "0.3.14" (cdr (assoc 'aura-version r3)) "Aura version recorded")
+      (test:assert-eq "0.6.0"  (cdr (assoc 'sim-version r3))  "aura-sim version recorded")
+      (test:assert-true (cdr (assoc 'match? vr0)) "Exact replay match for bp-0")
+      (test:assert-true (cdr (assoc 'match? vr3)) "Exact replay match for bp-3")
+      (display (list 'BENCH_DSE_RECORD
+                     'total-records (length (dse-rec:all-records store))
+                     'lineage-bp3 lin-ids
+                     'replay-bp0-match (cdr (assoc 'match? vr0))
+                     'replay-bp3-match (cdr (assoc 'match? vr3))
+                     'bp3-score (cdr (assoc 'score (cdr (assoc 'stats r3))))))
+      (newline))))
+
+(test:finish)
