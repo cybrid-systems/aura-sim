@@ -1,0 +1,271 @@
+;; lib/sim/dram_timing.aura — Declarative DRAM timing & organization data tables (DDR5, LPDDR5, HBM3)
+;;
+;; Swapping DRAM standards is purely data-driven: every timing and organization parameter
+;; carries an explicit provenance/source citation and is strictly validated at table construction.
+;;
+;; Pure Aura, zero third-party dependencies, O(1) vector-indexed timing lookup on hot paths.
+
+(export sim:dram-timing-module-info
+        dram:timing-table dram:timing-table?
+        dram:table-name dram:table-standard dram:table-source
+        dram:org-get dram:timing-get dram:timing-source
+        dram:timing-vec dram:org-vec
+        dram:tck-ps dram:peak-bw-gbps
+        dram:ddr5-4800 dram:lpddr5-6400 dram:hbm3-6400
+        dram:standard-table)
+
+(define (sim:dram-timing-module-info)
+  (list "dram_timing" "validated DRAM timing and organization data tables for DDR5, LPDDR5, HBM3"))
+
+;; ── Fast fixed-index timing vector slots (23 slots, O(1) vector-ref for cycle-accurate FSM) ──
+;;  0: tCK_ps   1: tCL     2: tCWL    3: tRCD    4: tRP     5: tRAS    6: tRC
+;;  7: tRRD_S   8: tRRD_L  9: tFAW   10: tCCD_S 11: tCCD_L 12: tWTR_S 13: tWTR_L
+;; 14: tWR     15: tRTP   16: tRTW   17: tBL    18: tRFC   19: tRFCpb 20: tREFI
+;; 21: tREFIpb 22: tRFM
+(define *timing-keys*
+  (list 'tCK-ps 'tCL 'tCWL 'tRCD 'tRP 'tRAS 'tRC
+        'tRRD-S 'tRRD-L 'tFAW 'tCCD-S 'tCCD-L 'tWTR-S 'tWTR-L
+        'tWR 'tRTP 'tRTW 'tBL 'tRFC 'tRFCpb 'tREFI 'tREFIpb 'tRFM))
+
+;; ── Organization vector slots (8 slots) ──
+;; 0: channels  1: ranks  2: bank-groups  3: banks-per-bg
+;; 4: rows      5: cols   6: dq-bits      7: burst-length
+(define *org-keys*
+  (list 'channels 'ranks 'bank-groups 'banks-per-bg 'rows 'cols 'dq-bits 'burst-length))
+
+(define (find-entry al key)
+  (let ((p (assoc key al)))
+    (if p (cdr p) #f)))
+
+;; Each entry in org/timings alist is: (key value source-string)
+(define (validate-entry tbl-name section al key min-val)
+  (let ((entry (find-entry al key)))
+    (if (not entry)
+        (error (string-append "dram:timing-table (" tbl-name "): missing required " section " parameter") key)
+        (if (not (and (pair? entry) (pair? (cdr entry))))
+            (error (string-append "dram:timing-table (" tbl-name "): parameter must carry (value source)") key)
+            (let ((val (car entry))
+                  (src (cadr entry)))
+              (if (not (and (number? val) (>= val min-val)))
+                  (error (string-append "dram:timing-table (" tbl-name "): illegal value for parameter") (list key val))
+                  (if (not (and (string? src) (> (string-length src) 0)))
+                      (error (string-append "dram:timing-table (" tbl-name "): missing non-empty source provenance") key)
+                      val)))))))
+
+(define (validate-pow2 tbl-name key val)
+  (if (and (> val 0) (= (bitwise-and val (- val 1)) 0))
+      val
+      (error (string-append "dram:timing-table (" tbl-name "): organization count must be a positive power of 2") (list key val))))
+
+;; ── Construct & strictly validate a timing-table ──
+;; Layout: #(dram-timing-table name standard doc-source org-alist timing-alist org-vec timing-vec)
+(define (dram:timing-table name standard doc-source org-alist timing-alist)
+  (if (not (and (string? name) (> (string-length name) 0)))
+      (error "dram:timing-table: name must be non-empty string")
+      #f)
+  (if (not (and (string? doc-source) (> (string-length doc-source) 0)))
+      (error (string-append "dram:timing-table (" name "): top-level source citation required"))
+      #f)
+  ;; Validate organization parameters
+  (let ((ovec (make-vector 8 0)))
+    (let loop ((ks *org-keys*) (i 0))
+      (if (null? ks)
+          #t
+          (let* ((k (car ks))
+                 (v (validate-entry name "org" org-alist k 1)))
+            (validate-pow2 name k v)
+            (vector-set! ovec i v)
+            (loop (cdr ks) (+ i 1)))))
+    ;; Validate timing parameters
+    (let ((tvec (make-vector 23 0)))
+      (let loop ((ks *timing-keys*) (i 0))
+        (if (null? ks)
+            #t
+            (let* ((k (car ks))
+                   (v (validate-entry name "timing" timing-alist k 1)))
+              (vector-set! tvec i v)
+              (loop (cdr ks) (+ i 1)))))
+      ;; Cross-parameter physical consistency checks (JEDEC invariants)
+      (let ((tRAS (vector-ref tvec 5))
+            (tRP  (vector-ref tvec 4))
+            (tRC  (vector-ref tvec 6))
+            (tRRDS (vector-ref tvec 7))
+            (tRRDL (vector-ref tvec 8))
+            (tFAW  (vector-ref tvec 9))
+            (tCCDS (vector-ref tvec 10))
+            (tCCDL (vector-ref tvec 11))
+            (tRFC  (vector-ref tvec 18))
+            (tRFCpb (vector-ref tvec 19))
+            (tREFI (vector-ref tvec 20)))
+        (if (< tRC (+ tRAS tRP))
+            (error (string-append "dram:timing-table (" name "): tRC must be >= tRAS + tRP") (list tRC tRAS tRP))
+            #f)
+        (if (< tRRDL tRRDS)
+            (error (string-append "dram:timing-table (" name "): tRRD-L must be >= tRRD-S") (list tRRDL tRRDS))
+            #f)
+        (if (< tFAW (* 4 tRRDS))
+            (error (string-append "dram:timing-table (" name "): tFAW must be >= 4 * tRRD-S") (list tFAW tRRDS))
+            #f)
+        (if (< tCCDL tCCDS)
+            (error (string-append "dram:timing-table (" name "): tCCD-L must be >= tCCD-S") (list tCCDL tCCDS))
+            #f)
+        (if (> tRFCpb tRFC)
+            (error (string-append "dram:timing-table (" name "): tRFCpb must be <= tRFC") (list tRFCpb tRFC))
+            #f)
+        (if (<= tREFI tRFC)
+            (error (string-append "dram:timing-table (" name "): tREFI must be > tRFC") (list tREFI tRFC))
+            #f))
+      (vector 'dram-timing-table name standard doc-source org-alist timing-alist ovec tvec))))
+
+(define (dram:timing-table? x)
+  (and (vector? x) (= (vector-length x) 8) (eq? (vector-ref x 0) 'dram-timing-table)))
+
+(define (dram:table-name t) (vector-ref t 1))
+(define (dram:table-standard t) (vector-ref t 2))
+(define (dram:table-source t) (vector-ref t 3))
+(define (dram:org-vec t) (vector-ref t 6))
+(define (dram:timing-vec t) (vector-ref t 7))
+(define (dram:tck-ps t) (vector-ref (vector-ref t 7) 0))
+
+(define (dram:org-get t key)
+  (let ((e (find-entry (vector-ref t 4) key)))
+    (if e (car e) (error "dram:org-get: unknown key" key))))
+
+(define (dram:timing-get t key)
+  (let ((e (find-entry (vector-ref t 5) key)))
+    (if e (car e) (error "dram:timing-get: unknown key" key))))
+
+(define (dram:timing-source t key)
+  (let ((e (or (find-entry (vector-ref t 5) key) (find-entry (vector-ref t 4) key))))
+    (if e (cadr e) (error "dram:timing-source: unknown key" key))))
+
+;; Theoretical peak bandwidth across all channels in GB/s:
+;; DDR transfers 2x per CK -> (2 * dq-bits / 8) bytes/CK * channels / (tCK_ps * 1e-12) / 1e9
+(define (dram:peak-bw-gbps t)
+  (let* ((ov (vector-ref t 6))
+         (ch (vector-ref ov 0))
+         (dq (vector-ref ov 6))
+         (tck-ps (vector-ref (vector-ref t 7) 0)))
+    (/ (* ch dq 250.0) tck-ps)))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; Built-in Published Standard Timing Tables
+;; ══════════════════════════════════════════════════════════════════════
+
+;; 1. DDR5-4800B (16Gb x8, 2 subchannels x 32-bit, 2400 MHz CK, tCK = 416.67 ps)
+;; Source: JEDEC JESD79-5B (DDR5 SDRAM Standard) & Ramulator2 DDR5_4800B config
+(define (dram:ddr5-4800)
+  (let ((src "JEDEC JESD79-5B DDR5-4800B (16Gb x8); Ramulator2 DDR5_4800B"))
+    (dram:timing-table "DDR5-4800B" 'DDR5 src
+      (list (list 'channels     2     src)
+            (list 'ranks        2     src)
+            (list 'bank-groups  8     src)
+            (list 'banks-per-bg 4     src)
+            (list 'rows         65536 src)
+            (list 'cols         1024  src)
+            (list 'dq-bits      32    src)
+            (list 'burst-length 16    src))
+      (list (list 'tCK-ps  416.67 src)
+            (list 'tCL     40     src)
+            (list 'tCWL    38     src)
+            (list 'tRCD    40     src)
+            (list 'tRP     40     src)
+            (list 'tRAS    77     src)
+            (list 'tRC     117    src)
+            (list 'tRRD-S  8      src)
+            (list 'tRRD-L  12     src)
+            (list 'tFAW    32     src)
+            (list 'tCCD-S  8      src)
+            (list 'tCCD-L  12     src)
+            (list 'tWTR-S  6      src)
+            (list 'tWTR-L  24     src)
+            (list 'tWR     72     src)
+            (list 'tRTP    18     src)
+            (list 'tRTW    16     src)
+            (list 'tBL     8      src)
+            (list 'tRFC    708    "JEDEC JESD79-5B Table 168: tRFC1=295ns @ 2400MHz")
+            (list 'tRFCpb  312    "JEDEC JESD79-5B Table 168: tRFCsb=130ns @ 2400MHz")
+            (list 'tREFI   9360   "JEDEC JESD79-5B: tREFI=3.9us @ 2400MHz")
+            (list 'tREFIpb 1170   "JEDEC JESD79-5B: tREFI/8 same-bank refresh interval")
+            (list 'tRFM    708    "JEDEC JESD79-5B: tRFMab = tRFC1 (295ns)")))))
+
+;; 2. LPDDR5-6400 (16Gb, 3200 MHz WCK, tCK_WCK = 312.5 ps, 16-bit x 2 channels, BL16)
+;; Source: JEDEC JESD209-5B (LPDDR5 SDRAM Standard) & Ramulator2 LPDDR5_6400 config
+(define (dram:lpddr5-6400)
+  (let ((src "JEDEC JESD209-5B LPDDR5-6400 (16Gb, WCK=3200MHz); Ramulator2 LPDDR5"))
+    (dram:timing-table "LPDDR5-6400" 'LPDDR5 src
+      (list (list 'channels     2     src)
+            (list 'ranks        1     src)
+            (list 'bank-groups  4     src)
+            (list 'banks-per-bg 4     src)
+            (list 'rows         65536 src)
+            (list 'cols         1024  src)
+            (list 'dq-bits      16    src)
+            (list 'burst-length 16    src))
+      (list (list 'tCK-ps  312.5  src)
+            (list 'tCL     58     src)
+            (list 'tCWL    42     src)
+            (list 'tRCD    58     src)
+            (list 'tRP     58     src)
+            (list 'tRAS    135    src)
+            (list 'tRC     193    src)
+            (list 'tRRD-S  16     src)
+            (list 'tRRD-L  24     src)
+            (list 'tFAW    64     src)
+            (list 'tCCD-S  8      src)
+            (list 'tCCD-L  16     src)
+            (list 'tWTR-S  16     src)
+            (list 'tWTR-L  32     src)
+            (list 'tWR     108    src)
+            (list 'tRTP    24     src)
+            (list 'tRTW    28     src)
+            (list 'tBL     8      src)
+            (list 'tRFC    896    "JEDEC JESD209-5B: tRFCab=280ns @ 3200MHz WCK")
+            (list 'tRFCpb  448    "JEDEC JESD209-5B: tRFCpb=140ns @ 3200MHz WCK")
+            (list 'tREFI   12480  "JEDEC JESD209-5B: tREFI=3.9us @ 3200MHz WCK")
+            (list 'tREFIpb 1560   "JEDEC JESD209-5B: tREFIpb=tREFI/8")
+            (list 'tRFM    448    "JEDEC JESD209-5B: tRFMpb=140ns")))))
+
+;; 3. HBM3-6400 (16 pseudo-channels x 64-bit, 3200 MHz CK, tCK = 312.5 ps, BL8 = 64B burst)
+;; Source: JEDEC JESD238A (HBM3 SDRAM Standard) & Ramulator2 HBM3 config
+(define (dram:hbm3-6400)
+  (let ((src "JEDEC JESD238A HBM3-6400 (16 PC x 64b, 3200MHz); Ramulator2 HBM3"))
+    (dram:timing-table "HBM3-6400" 'HBM3 src
+      (list (list 'channels     16    src)
+            (list 'ranks        1     src)
+            (list 'bank-groups  4     src)
+            (list 'banks-per-bg 4     src)
+            (list 'rows         32768 src)
+            (list 'cols         64    src)
+            (list 'dq-bits      64    src)
+            (list 'burst-length 8     src))
+      (list (list 'tCK-ps  312.5  src)
+            (list 'tCL     36     src)
+            (list 'tCWL    20     src)
+            (list 'tRCD    36     src)
+            (list 'tRP     36     src)
+            (list 'tRAS    88     src)
+            (list 'tRC     124    src)
+            (list 'tRRD-S  8      src)
+            (list 'tRRD-L  12     src)
+            (list 'tFAW    32     src)
+            (list 'tCCD-S  4      src)
+            (list 'tCCD-L  8      src)
+            (list 'tWTR-S  8      src)
+            (list 'tWTR-L  16     src)
+            (list 'tWR     48     src)
+            (list 'tRTP    16     src)
+            (list 'tRTW    20     src)
+            (list 'tBL     4      src)
+            (list 'tRFC    1120   "JEDEC JESD238A: tRFCab=350ns @ 3200MHz")
+            (list 'tRFCpb  512    "JEDEC JESD238A: tRFCsb=160ns @ 3200MHz")
+            (list 'tREFI   12480  "JEDEC JESD238A: tREFI=3.9us @ 3200MHz")
+            (list 'tREFIpb 780    "JEDEC JESD238A: tREFI/16 same-bank interval")
+            (list 'tRFM    512    "JEDEC JESD238A: tRFMsb=160ns")))))
+
+(define (dram:standard-table std)
+  (cond
+    ((or (eq? std 'DDR5) (eq? std 'ddr5) (eq? std 'DDR5-4800)) (dram:ddr5-4800))
+    ((or (eq? std 'LPDDR5) (eq? std 'lpddr5) (eq? std 'LPDDR5-6400)) (dram:lpddr5-6400))
+    ((or (eq? std 'HBM3) (eq? std 'hbm3) (eq? std 'HBM3-6400)) (dram:hbm3-6400))
+    (else (error "dram:standard-table: unknown DRAM standard" std))))

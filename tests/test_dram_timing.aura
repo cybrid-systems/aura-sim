@@ -1,0 +1,50 @@
+;; tests/test_dram_timing.aura — M3 DRAM Timing Table tests (DDR5, LPDDR5, HBM3)
+(require "lib/sim/test" all:)
+(require "lib/sim/dram_timing" all:)
+
+(test:begin "dram_timing")
+
+(test:case "DDR5-4800, LPDDR5-6400, and HBM3-6400 tables validate and expose traceable provenance + peak BW"
+  (lambda ()
+    (let ((ddr5   (dram:ddr5-4800))
+          (lpddr5 (dram:lpddr5-6400))
+          (hbm3   (dram:hbm3-6400)))
+      (test:assert-true (dram:timing-table? ddr5) "ddr5 is timing table")
+      (test:assert-true (dram:timing-table? lpddr5) "lpddr5 is timing table")
+      (test:assert-true (dram:timing-table? hbm3) "hbm3 is timing table")
+      (test:assert-eq (dram:timing-get ddr5 'tCL) 40 "DDR5-4800B tCL=40")
+      (test:assert-eq (dram:org-get ddr5 'bank-groups) 8 "DDR5 8 bank groups")
+      (test:assert-eq (dram:org-get lpddr5 'dq-bits) 16 "LPDDR5 16-bit channel")
+      (test:assert-eq (dram:org-get hbm3 'channels) 16 "HBM3 16 pseudo-channels")
+      (test:assert-true (> (string-length (dram:timing-source ddr5 'tRFC)) 10) "DDR5 tRFC has source citation")
+      (test:assert-true (> (string-length (dram:timing-source lpddr5 'tREFI)) 10) "LPDDR5 tREFI has source citation")
+      (test:assert-true (> (string-length (dram:timing-source hbm3 'tRFCpb)) 10) "HBM3 tRFCpb has source citation")
+      ;; Peak BW sanity: DDR5-4800 (2x32b) ~ 38.4 GB/s; LPDDR5-6400 (2x16b) ~ 25.6 GB/s; HBM3-6400 (16x64b) ~ 819.2 GB/s
+      (test:assert-true (and (> (dram:peak-bw-gbps ddr5) 38.0) (< (dram:peak-bw-gbps ddr5) 39.0)) "DDR5-4800 ~38.4 GB/s")
+      (test:assert-true (and (> (dram:peak-bw-gbps lpddr5) 25.0) (< (dram:peak-bw-gbps lpddr5) 26.0)) "LPDDR5-6400 ~25.6 GB/s")
+      (test:assert-true (and (> (dram:peak-bw-gbps hbm3) 818.0) (< (dram:peak-bw-gbps hbm3) 820.0)) "HBM3-6400 ~819.2 GB/s"))))
+
+(test:case "missing parameter, empty provenance, or violated JEDEC invariant raises error"
+  (lambda ()
+    ;; Missing tREFI
+    (test:assert-error
+      (lambda ()
+        (dram:timing-table "BAD-MISSING" 'DDR5 "test"
+          (list (list 'channels 1 "s") (list 'ranks 1 "s") (list 'bank-groups 4 "s") (list 'banks-per-bg 4 "s")
+                (list 'rows 1024 "s") (list 'cols 64 "s") (list 'dq-bits 32 "s") (list 'burst-length 8 "s"))
+          (list (list 'tCK-ps 500 "s"))))
+      "missing timing parameters rejected")
+    ;; Violated invariant: tRC < tRAS + tRP
+    (let* ((d5 (dram:ddr5-4800))
+           (bad-timings (cons (list 'tRC 50 "bad") (cdr (vector-ref d5 5)))))
+      (test:assert-error
+        (lambda () (dram:timing-table "BAD-TRC" 'DDR5 "test" (vector-ref d5 4) bad-timings))
+        "tRC < tRAS + tRP rejected"))
+    ;; Empty source string rejected
+    (let* ((d5 (dram:ddr5-4800))
+           (no-src (cons (list 'tCL 40 "") (vector-ref d5 5))))
+      (test:assert-error
+        (lambda () (dram:timing-table "BAD-SRC" 'DDR5 "test" (vector-ref d5 4) no-src))
+        "empty provenance string rejected"))))
+
+(test:finish)
