@@ -1,0 +1,71 @@
+;; tests/test_simpoint.aura — Verify #54 SimPoint BBV Collection, k-Means Clustering & Weighted OOO Accuracy
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+(require "lib/sim/ooo_opt" all:)
+(require "lib/sim/simpoint" all:)
+
+(test:begin "test_simpoint")
+
+;; Two-phase AArch64 workload (~1,800 insts):
+;;   Phase A (150 iters * 6 insts = 900 insts): 4-way ILP loop (high IPC ~2.9)
+;;   Phase B (150 iters * 6 insts = 900 insts): dependent chain loop (lower IPC ~1.3)
+;;   Followed by SVC #0 halt.
+(define *two-phase-words*
+  (list
+    ;; Phase A: movz x0, #150; movz x1, #0
+    3531608768 3531603969
+    ;; loop A (pc=4104): add x2,x2,#1; add x3,x3,#1; add x4,x4,#1; add x1,x1,x0; subs x0,x0,#1; b.ne -20
+    2432697410 2432697443 2432697476 2332033057 4043310080 1426063201
+    ;; Phase B: movz x0, #150; movz x5, #1
+    3531608768 3531604005
+    ;; loop B (pc=4136): dependent chain on x5! add x5,x5,#1; add x5,x5,#2; add x5,x5,#3; add x5,x5,#4; subs x0,x0,#1; b.ne -20
+    2432697509 2432698533 2432699557 2432700581 4043310080 1426063201
+    ;; svc #0
+    3556769793))
+
+(define (make-workload)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem)))
+    (let lp ((xs *two-phase-words*) (a 4096))
+      (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (lp (cdr xs) (+ a 4))) #t))
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 5))))
+    (cons mem cpu)))
+
+(test:case "simpoint-bbv-kmeans-and-weighted-ipc-accuracy"
+  (lambda ()
+    ;; 1. Full detailed OOO gold reference over all ~1,805 instructions
+    (sim:reset! 1) (bus:reset-ids!)
+    (let* ((p-full (make-workload))
+           (c-full (ooo:make (cdr p-full) (ooo:default-config)))
+           (bp     (bp:make-predictor (bp:make-bimodal 64) 64 8))
+           (t0     (current-time-ms)))
+      (ooo:set-predictor! c-full bp)
+      (ooo:attach-default-memory! c-full)
+      (let* ((r-full (ooo-opt:run-specialized! c-full 6000))
+             (full-ms (- (current-time-ms) t0))
+             (full-ipc (cdr (assq 'ipc r-full)))
+             ;; 2. SimPoint: interval=150 insts (12 intervals), dim=16, K=2 clusters
+             (p-bbv (make-workload))
+             (sp    (simpoint:select-representatives (cdr p-bbv) 150 16 2 3000))
+             (reps  (cdr (assq 'representatives sp)))
+             (ev    (simpoint:evaluate make-workload reps))
+             (est-ipc (cdr (assq 'estimated-ipc ev)))
+             (sp-ms (cdr (assq 'ms ev)))
+             (err-pct (* 100.0 (/ (abs (- est-ipc full-ipc)) full-ipc))))
+        (test:assert-eq 2 (length reps) "K=2 phase clusters discovered")
+        (test:assert-true (< err-pct 10.0) "SimPoint weighted IPC error < 10% vs full OOO")
+        (test:assert-true (< (cdr (assq 'detailed-insts ev)) 400) "Simulated <= 2x150 detailed insts (~6x reduction)")
+        (display (list 'BENCH_SIMPOINT
+                       'full-ipc full-ipc 'simpoint-ipc est-ipc 'ipc-err-pct err-pct
+                       'full-ms full-ms 'simpoint-ms sp-ms
+                       'intervals (cdr (assq 'num-intervals sp))
+                       'detailed-insts (cdr (assq 'detailed-insts ev))))
+        (newline)))))
+
+(test:finish)
