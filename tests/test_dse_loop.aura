@@ -1,0 +1,96 @@
+;; tests/test_dse_loop.aura — Verify #45 evolutionary loop with evo:trial KEEP/ROLLBACK & mutate:rebind hot-swap
+(require "lib/sim/test" all:)
+(require "lib/sim/dse" all:)
+
+(test:begin "test_dse_loop")
+
+;; ── Candidate Branch Predictor Strategy Code Strings ──
+(define code-always-nt
+  "(lambda () (cons (lambda (pc) #f) (lambda (pc taken) #t)))")
+
+(define code-always-t
+  "(lambda () (cons (lambda (pc) #t) (lambda (pc taken) #t)))")
+
+(define code-inverted-bad
+  "(lambda () (let ((last (vector #t))) (cons (lambda (pc) (not (vector-ref last 0))) (lambda (pc taken) (vector-set! last 0 taken)))))")
+
+(define code-bimodal-2bit
+  "(lambda ()
+     (let ((tbl (make-vector 64 2)))
+       (cons
+         (lambda (pc) (>= (vector-ref tbl (modulo (quotient pc 4) 64)) 2))
+         (lambda (pc taken)
+           (let* ((idx (modulo (quotient pc 4) 64))
+                  (c (vector-ref tbl idx)))
+             (vector-set! tbl idx (if taken (if (< c 3) (+ c 1) 3) (if (> c 0) (- c 1) 0))))))))")
+
+(define code-gshare-2bit
+  "(lambda ()
+     (let ((tbl (make-vector 128 2))
+           (ghr (vector 0)))
+       (cons
+         (lambda (pc)
+           (let ((idx (modulo (+ (quotient pc 4) (* (vector-ref ghr 0) 5)) 128)))
+             (>= (vector-ref tbl idx) 2)))
+         (lambda (pc taken)
+           (let* ((idx (modulo (+ (quotient pc 4) (* (vector-ref ghr 0) 5)) 128))
+                  (c (vector-ref tbl idx)))
+             (vector-set! tbl idx (if taken (if (< c 3) (+ c 1) 3) (if (> c 0) (- c 1) 0)))
+             (vector-set! ghr 0 (modulo (+ (* (vector-ref ghr 0) 2) (if taken 1 0)) 128)))))))")
+
+;; ── Test 1: 4-round branch predictor evolution with evo:trial KEEP/ROLLBACK & mutate:rebind ──
+(test:case "branch-predictor-evolution-keep-rollback-and-rebind"
+  (lambda ()
+    (let* ((seed 2027)
+           (trace (dse:make-bp-trace seed 400))
+           (eval-fn (lambda (code-str)
+                      (dse:eval-bp-strategy (dse:compile-strategy-code code-str) trace seed)))
+           (c0 (dse:make-candidate "bp-0" #f     "always-nt"    code-always-nt))
+           (c1 (dse:make-candidate "bp-1" "bp-0" "always-t"     code-always-t))
+           (c2 (dse:make-candidate "bp-2" "bp-1" "inverted-bad" code-inverted-bad))
+           (c3 (dse:make-candidate "bp-3" "bp-1" "bimodal-2bit" code-bimodal-2bit))
+           (c4 (dse:make-candidate "bp-4" "bp-3" "gshare-2bit"  code-gshare-2bit))
+           (slot (hotswap:make-slot "evo-bp" (dse:compile-strategy-code code-always-nt)
+                                    (lambda (impl) #t) (lambda (impl) (pair? (impl))) #f))
+           (res  (dse:run-evolution-loop! c0 (list c1 c2 c3 c4) eval-fn
+                   (list (cons 'timeout-ms 5000)
+                         (cons 'workspace-fn "evo-active-bp")
+                         (cons 'slot slot))))
+           (hist (cdr (assoc 'history res)))
+           (best (cdr (assoc 'best-candidate res)))
+           (best-m (cdr (assoc 'best-metrics res))))
+      (test:assert-eq 3 (cdr (assoc 'keeps res)) "3 improving candidates kept (always-t, bimodal, gshare)")
+      (test:assert-eq 1 (cdr (assoc 'rollbacks res)) "1 regressing candidate rolled back (inverted-bad)")
+      (test:assert-eq "gshare-2bit" (dse:cand-name best) "Best candidate is gshare-2bit")
+      (test:assert-eq 3 (hotswap:swap-count slot) "3 live hot-swaps applied on KEEP")
+      (test:assert-true (> (cdr (assoc 'accuracy-pct best-m)) 80.0) "Final gshare accuracy > 80%")
+      ;; Verify every evo:trial left live workspace untouched during evaluation
+      (let check ((hs hist))
+        (if (null? hs) #t
+            (begin
+              (test:assert-true (cdr (assoc 'live-unchanged? (car hs))) "evo:trial live-unchanged=#t")
+              (check (cdr hs)))))
+      (display (list 'BENCH_DSE_LOOP
+                     'keeps (cdr (assoc 'keeps res))
+                     'rollbacks (cdr (assoc 'rollbacks res))
+                     'best (dse:cand-name best)
+                     'best-acc (cdr (assoc 'accuracy-pct best-m))
+                     'best-mpki (cdr (assoc 'mpki best-m))
+                     'rounds (map (lambda (h) (list (cdr (assoc 'name h))
+                                                    (cdr (assoc 'decision h))
+                                                    (cdr (assoc 'score h))))
+                                  hist)))
+      (newline))))
+
+;; ── Test 2: Reproducibility — same checkpoint, workload, interval, seed yields identical evaluation ──
+(test:case "candidate-evaluation-reproducibility"
+  (lambda ()
+    (let* ((seed 777)
+           (t1 (dse:make-bp-trace seed 400))
+           (t2 (dse:make-bp-trace seed 400))
+           (m1 (dse:eval-bp-strategy (dse:compile-strategy-code code-gshare-2bit) t1 seed))
+           (m2 (dse:eval-bp-strategy (dse:compile-strategy-code code-gshare-2bit) t2 seed)))
+      (test:assert-true (equal? m1 m2) "Identical metrics across repeated runs from same checkpoint & seed")
+      (display (list 'BENCH_DSE_REPRO 'metrics m1)) (newline))))
+
+(test:finish)

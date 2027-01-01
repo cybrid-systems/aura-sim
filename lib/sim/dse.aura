@@ -1,5 +1,204 @@
-;; lib/sim/dse.aura — evolutionary design space exploration
-(export sim:dse-module-info)
+;; lib/sim/dse.aura — Evolutionary DSE Loop: Candidate Strategy Code, evo:trial KEEP/ROLLBACK & mutate:rebind Hot-Swap
+;; Pure Aura, zero third-party dependencies.
+;; Integrates std/evo-core (evo:trial, evo:candidate), std/hot-strategy (mutate:rebind),
+;; lib/sim/hot_swap.aura, lib/sim/kernel.aura, and lib/sim/stats.aura.
+
+(require "std/evo-core" all:)
+(require "std/hot-strategy" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/stats" all:)
+(require "lib/sim/hot_swap" all:)
+
+(export sim:dse-module-info
+        dse:make-candidate dse:cand-id dse:cand-parent dse:cand-name dse:cand-code
+        dse:compile-strategy-code
+        dse:make-bp-trace dse:eval-bp-strategy
+        dse:trial-evaluate dse:run-evolution-loop!)
 
 (define (sim:dse-module-info)
-  (list "dse" "evolutionary design space exploration"))
+  (list "dse" "evolutionary design space exploration with evo:trial KEEP/ROLLBACK and mutate:rebind hot-swap"))
+
+;; ── Candidate Representation (5-slot vector) ──
+;; #(dse-cand id parent-id name code-str)
+(define (dse:make-candidate id parent-id name code-str)
+  (vector 'dse-cand id parent-id name code-str))
+
+(define (dse:cand-id c)     (vector-ref c 1))
+(define (dse:cand-parent c) (vector-ref c 2))
+(define (dse:cand-name c)   (vector-ref c 3))
+(define (dse:cand-code c)   (vector-ref c 4))
+
+;; Compile a strategy code string into an Aura procedure value via read + eval
+(define (dse:compile-strategy-code code-str)
+  (eval code-str))
+
+;; ── Deterministic Branch-Trace Workload (reproducible from seed & checkpoint) ──
+;; Generates a mixed trace of:
+;;   - Inner loops (taken 7x, not-taken 1x) at PC=0x1000
+;;   - Alternating correlated branches (T, NT, T, NT, ...) at PC=0x1020
+;;   - Biased guard branches (90% taken) at PC=0x1040
+;;   - Correlated two-branch pattern at PC=0x1060/0x1064 (outcome equals previous branch)
+;; Returns vector of (pc . actual-taken?) pairs.
+(define (dse:make-bp-trace seed n-branches)
+  (let ((rng (evo:rng seed 0 0))
+        (trace (make-vector n-branches #f)))
+    (let loop ((i 0) (prev-t #t))
+      (if (>= i n-branches)
+          trace
+          (let* ((kind (modulo i 5))
+                 (iter (quotient i 5))
+                 (entry
+                   (cond
+                     ((= kind 0) ;; loop A: taken 7/8
+                      (cons 4096 (not (= (modulo iter 8) 7))))
+                     ((= kind 1) ;; loop B: taken 7/8
+                      (cons 4112 (not (= (modulo iter 8) 7))))
+                     ((= kind 2) ;; alternating branch: T, NT, T, NT...
+                      (cons 4128 (= (modulo iter 2) 0)))
+                     ((= kind 3) ;; correlated branch: matches alternating branch
+                      (cons 4144 prev-t))
+                     (else       ;; biased guard: 5% taken (95% not-taken)
+                      (cons 4160 (< (evo:rng-int! rng 0 100) 5))))))
+            (vector-set! trace i entry)
+            (loop (+ i 1) (cdr entry)))))))
+
+;; ── Evaluate a Branch Predictor Strategy on a Deterministic Trace Checkpoint ──
+;; strategy-factory: (lambda () -> (cons predict-fn update-fn))
+;;   predict-fn: (lambda (pc) -> bool)
+;;   update-fn:  (lambda (pc taken?) -> any)
+;; Always resets simulation clock to the same checkpoint seed & interval.
+(define (dse:eval-bp-strategy strategy-factory trace seed)
+  (sim:reset! seed)
+  (let* ((pair (strategy-factory))
+         (pred-fn (car pair))
+         (upd-fn  (cdr pair))
+         (n (vector-length trace)))
+    (let loop ((i 0) (correct 0) (mispred 0))
+      (if (>= i n)
+          (let* ((acc (* 100.0 (/ (* 1.0 correct) (* 1.0 n))))
+                 (mpki (* 1000.0 (/ (* 1.0 mispred) (* 1.0 n)))))
+            (list (cons 'branches n)
+                  (cons 'correct correct)
+                  (cons 'mispredictions mispred)
+                  (cons 'accuracy-pct acc)
+                  (cons 'mpki mpki)
+                  (cons 'score acc)))
+          (let* ((br (vector-ref trace i))
+                 (pc (car br))
+                 (actual (cdr br))
+                 (guess (pred-fn pc))
+                 (hit? (eq? (if guess #t #f) actual)))
+            (upd-fn pc actual)
+            (loop (+ i 1)
+                  (+ correct (if hit? 1 0))
+                  (+ mispred (if hit? 0 1))))))))
+
+;; ── Worldline-Isolated Trial via Aura std/evo-core (evo:trial) ──
+;; Evaluates candidate strategy code inside evo:trial child workspace.
+;; Returns alist with status, ok?, live-unchanged?, dur-ms, metrics, error.
+(define (dse:trial-evaluate cand eval-code-fn timeout-ms)
+  (let* ((ec (evo:candidate (dse:cand-code cand)
+                            (hash "id" (dse:cand-id cand)
+                                  "thought" (dse:cand-name cand))))
+         (metrics-box (vector #f))
+         (tr (evo:trial ec
+               (hash "apply" (lambda (s c) #t)
+                     "evaluate"
+                     (lambda (c)
+                       (let* ((m (eval-code-fn (evo:candidate-genome c)))
+                              (sc (cdr (assoc 'score m))))
+                         (vector-set! metrics-box 0 m)
+                         (hash "objectives" (hash "score" sc)
+                               "constraints" (hash "valid" 0))))
+                     "timeout-ms" timeout-ms))))
+    (list (cons 'id (dse:cand-id cand))
+          (cons 'name (dse:cand-name cand))
+          (cons 'status (hash-ref tr "status" "error"))
+          (cons 'ok? (evo:trial-ok? tr))
+          (cons 'live-unchanged? (hash-ref tr "live-unchanged" #f))
+          (cons 'dur-ms (hash-ref tr "dur-ms" 0))
+          (cons 'error (hash-ref tr "error" #f))
+          (cons 'metrics (vector-ref metrics-box 0)))))
+
+;; ── Evolutionary Loop: Baseline -> evo:trial -> KEEP (mutate:rebind hot-swap) / ROLLBACK ──
+;; opts alist: (timeout-ms . 5000) (workspace-fn . "sim-active-bp-strategy") (slot . #f)
+(define (dse:run-evolution-loop! baseline candidates eval-code-fn opts)
+  (let* ((t-pair (assoc 'timeout-ms opts))
+         (timeout-ms (if t-pair (cdr t-pair) 5000))
+         (w-pair (assoc 'workspace-fn opts))
+         (ws-fn  (if w-pair (cdr w-pair) #f))
+         (s-pair (assoc 'slot opts))
+         (slot   (if s-pair (cdr s-pair) #f))
+         (base-tr (dse:trial-evaluate baseline eval-code-fn timeout-ms))
+         (base-m  (cdr (assoc 'metrics base-tr)))
+         (base-sc (cdr (assoc 'score base-m))))
+    ;; Install initial baseline into workspace if requested
+    (if ws-fn
+        (begin
+          (set-code (string-append "(define " ws-fn " " (dse:cand-code baseline) ")"))
+          (eval-current))
+        #t)
+    (let loop ((cs candidates)
+               (best-cand baseline)
+               (best-metrics base-m)
+               (best-score base-sc)
+               (keeps 0)
+               (rollbacks 0)
+               (history (list (list (cons 'round 0)
+                                    (cons 'id (dse:cand-id baseline))
+                                    (cons 'name (dse:cand-name baseline))
+                                    (cons 'decision 'BASELINE)
+                                    (cons 'score base-sc)
+                                    (cons 'live-unchanged? (cdr (assoc 'live-unchanged? base-tr)))
+                                    (cons 'dur-ms (cdr (assoc 'dur-ms base-tr)))
+                                    (cons 'metrics base-m))))
+               (rnd 1))
+      (if (null? cs)
+          (list (cons 'best-candidate best-cand)
+                (cons 'best-score best-score)
+                (cons 'best-metrics best-metrics)
+                (cons 'keeps keeps)
+                (cons 'rollbacks rollbacks)
+                (cons 'history (reverse history)))
+          (let* ((cand (car cs))
+                 (tr   (dse:trial-evaluate cand eval-code-fn timeout-ms))
+                 (ok?  (and (cdr (assoc 'ok? tr)) (cdr (assoc 'metrics tr))))
+                 (m    (cdr (assoc 'metrics tr)))
+                 (sc   (if ok? (cdr (assoc 'score m)) -1000000.0))
+                 (keep? (and ok? (> sc best-score))))
+            (if keep?
+                (begin
+                  ;; Adopt via mutate:rebind (std/hot-strategy) and/or hotswap slot
+                  (if ws-fn
+                      (hotswap:rebind-workspace!
+                        ws-fn
+                        (string-append "(define " ws-fn " " (dse:cand-code cand) ")")
+                        (string-append "evo-keep-" (dse:cand-name cand))
+                        #f)
+                      #t)
+                  (if slot
+                      (hotswap:swap-now! slot (dse:compile-strategy-code (dse:cand-code cand))
+                                         (dse:cand-name cand) 'reset)
+                      #t)
+                  (loop (cdr cs) cand m sc (+ keeps 1) rollbacks
+                        (cons (list (cons 'round rnd)
+                                    (cons 'id (dse:cand-id cand))
+                                    (cons 'name (dse:cand-name cand))
+                                    (cons 'decision 'KEEP)
+                                    (cons 'score sc)
+                                    (cons 'live-unchanged? (cdr (assoc 'live-unchanged? tr)))
+                                    (cons 'dur-ms (cdr (assoc 'dur-ms tr)))
+                                    (cons 'metrics m))
+                              history)
+                        (+ rnd 1)))
+                (loop (cdr cs) best-cand best-metrics best-score keeps (+ rollbacks 1)
+                      (cons (list (cons 'round rnd)
+                                  (cons 'id (dse:cand-id cand))
+                                  (cons 'name (dse:cand-name cand))
+                                  (cons 'decision 'ROLLBACK)
+                                  (cons 'score sc)
+                                  (cons 'live-unchanged? (cdr (assoc 'live-unchanged? tr)))
+                                  (cons 'dur-ms (cdr (assoc 'dur-ms tr)))
+                                  (cons 'metrics m))
+                            history)
+                      (+ rnd 1))))))))
