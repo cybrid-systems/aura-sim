@@ -1,0 +1,7 @@
+name = "aura-sim"
+entry = "main.aura"
+preset = "ci"
+out = "out"
+
+[dependencies]
+aura = "nightly"

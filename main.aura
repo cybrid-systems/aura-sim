@@ -1,0 +1,3 @@
+;; aura-sim 入口。目前只是骨架，内核与组件按 docs/roadmap.md 逐步实现。
+(display "aura-sim: skeleton, see docs/design.md")
+(newline)
