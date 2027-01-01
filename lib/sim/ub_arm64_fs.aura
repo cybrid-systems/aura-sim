@@ -1,0 +1,82 @@
+;; lib/sim/ub_arm64_fs.aura — ARM64 MMIO UB Decoder/URMA Device, GICv3 SPI IRQ & DTB Node
+;; Pure Aura, zero third-party dependencies.
+;; Note: Exercises real MMIO register access, GICv3 IRQ assertion/ack, and URMA cross-node
+;; transactions. Full Linux kernel UB/URMA driver boot awaits real ARM64 Linux boot (#35).
+
+(load "lib/sim/ub_urma.aura")
+
+;; MMIO Register Offsets (base 0x0A000000):
+;;  0x00: REG_CTRL      (bit0=enable, bit1=irq-enable)
+;;  0x04: REG_STATUS    (bit0=irq-pending, bit1=busy)
+;;  0x08: REG_OP        (1=urma-write, 2=urma-read, 3=urma-atomic)
+;;  0x0C: REG_REMOTE_UBA
+;;  0x10: REG_TOKEN_ID
+;;  0x14: REG_TOKEN_VAL
+;;  0x18: REG_ARG1
+;;  0x1C: REG_DOORBELL  (write 1 -> submit SQ & step)
+;;  0x20: REG_RESULT    (last CQE value)
+;;  0x24: REG_IRQ_ACK   (write 1 -> clear GICv3 SPI pending)
+
+;; Device struct: [tag, base-addr, irq-id, regs-vec, local-jetty, peer-jetty, gic-pending, irq-raised-count]
+(define (ubfs:make-device base-addr irq-id local-jetty peer-jetty)
+  (vector 'ub-mmio-dev base-addr irq-id (make-vector 16 0) local-jetty peer-jetty #f 0))
+
+(define (ubfs:irq-pending? dev) (vector-ref dev 6))
+(define (ubfs:irq-count dev)    (vector-ref dev 7))
+
+(define (ubfs:mmio-read dev addr)
+  (let ((off (quotient (- addr (vector-ref dev 1)) 4)))
+    (if (and (>= off 0) (< off 16))
+      (vector-ref (vector-ref dev 3) off)
+      0)))
+
+(define (ubfs:mmio-write! dev addr val)
+  (let* ((off (quotient (- addr (vector-ref dev 1)) 4))
+         (regs (vector-ref dev 3)))
+    (if (and (>= off 0) (< off 16))
+      (begin
+        (vector-set! regs off val)
+        (cond
+          ;; Doorbell at 0x1C (off=7)
+          ((= off 7)
+           (let* ((op-code (vector-ref regs 2))
+                  (op (cond ((= op-code 1) 'urma-write)
+                            ((= op-code 2) 'urma-read)
+                            ((= op-code 3) 'urma-atomic)
+                            (else 'urma-read)))
+                  (r-uba   (vector-ref regs 3))
+                  (tok-id  (vector-ref regs 4))
+                  (tok-val (vector-ref regs 5))
+                  (arg1    (vector-ref regs 6))
+                  (lj      (vector-ref dev 4))
+                  (pj      (vector-ref dev 5)))
+             (urma:post-send! lj 100 op pj 0 r-uba tok-id tok-val arg1 0)
+             (urma:step! lj 40)
+             (let ((cqe (urma:poll-cq! lj)))
+               (if cqe
+                 (begin
+                   (vector-set! regs 8 (vector-ref cqe 2))
+                   ;; Raise GICv3 SPI if IRQ enabled (REG_CTRL bit1)
+                   (if (not (= (bitwise-and (vector-ref regs 0) 2) 0))
+                     (begin
+                       (vector-set! dev 6 #t)
+                       (vector-set! dev 7 (+ (vector-ref dev 7) 1))
+                       (vector-set! regs 1 (bitwise-ior (vector-ref regs 1) 1)))
+                     #t))
+                 #f))))
+          ;; IRQ_ACK at 0x24 (off=9)
+          ((= off 9)
+           (vector-set! dev 6 #f)
+           (vector-set! regs 1 (bitwise-and (vector-ref regs 1) 254)))
+          (else #t)))
+      #f)))
+
+;; Generate standard Devicetree (DTS) fragment for UB/URMA MMIO controller + GICv3 SPI
+(define (ubfs:dtb-fragment base-hex irq-spi)
+  (string-append
+    "ub_urma@" base-hex " {\n"
+    "  compatible = \"cybrid,ub-urma-mmio\";\n"
+    "  reg = <0x0 0x" base-hex " 0x0 0x1000>;\n"
+    "  interrupts = <0 " (number->string irq-spi) " 4>;\n"
+    "  ub-cna = <0>;\n"
+    "};\n"))

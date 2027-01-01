@@ -1,0 +1,70 @@
+;; lib/sim/ub_pool_pim.aura — UB Pooled Memory, Software Coherence & Remote PIM Node
+;; Pure Aura, zero third-party dependencies.
+
+(load "lib/sim/ub_mem.aura")
+
+;; Pooled Memory Controller with simple software-managed directory coherence:
+;; [tag, pool-node, eid, tok-id, tok-val, fabric-rtt-ns,
+;;  dir-owner-vec (per-word owner node id, -1=pool),
+;;  inval-count, wb-count, local-lat-ns, remote-lat-ns, bytes-moved]
+(define (ubpool:make pool-node eid tok-id tok-val n-words fabric-rtt-ns)
+  (vector 'ub-pool pool-node eid tok-id tok-val fabric-rtt-ns
+          (make-vector n-words -1) 0 0 0 0 0))
+
+;; Host node writes to pooled word (triggers directory invalidation if another host cached it)
+(define (ubpool:write! pool host-id word-idx val)
+  (let* ((dir (vector-ref pool 6))
+         (prev (vector-ref dir word-idx)))
+    (if (and (>= prev 0) (not (= prev host-id)))
+      (vector-set! pool 7 (+ (vector-ref pool 7) 1)) ; software invalidate previous sharer/owner
+      #t)
+    (vector-set! dir word-idx host-id)
+    (let ((res (ubmem:exec! (vector-ref pool 1) (vector-ref pool 2)
+                            (vector-ref pool 3) (vector-ref pool 4)
+                            (* word-idx 8) 'mem-wr val 0)))
+      (vector-set! pool 10 (+ (vector-ref pool 10) (vector-ref pool 5) (vector-ref res 2)))
+      (vector-set! pool 11 (+ (vector-ref pool 11) 8))
+      res)))
+
+(define (ubpool:read! pool host-id word-idx)
+  (let* ((dir (vector-ref pool 6))
+         (prev (vector-ref dir word-idx)))
+    (if (and (>= prev 0) (not (= prev host-id)))
+      (vector-set! pool 8 (+ (vector-ref pool 8) 1)) ; software writeback before remote read
+      #t)
+    (vector-set! dir word-idx host-id)
+    (let ((res (ubmem:exec! (vector-ref pool 1) (vector-ref pool 2)
+                            (vector-ref pool 3) (vector-ref pool 4)
+                            (* word-idx 8) 'mem-rd 0 0)))
+      (vector-set! pool 10 (+ (vector-ref pool 10) (vector-ref pool 5) (vector-ref res 2)))
+      (vector-set! pool 11 (+ (vector-ref pool 11) 8))
+      res)))
+
+;; Host-side reduction over pooled memory: pulls every element over UB fabric (high traffic)
+(define (ubpool:host-reduce-sum! pool host-id start-idx count)
+  (let loop ((i 0) (acc 0) (lat 0) (bytes 0))
+    (if (= i count)
+      (list (cons 'sum acc) (cons 'lat-ns lat) (cons 'bytes-moved bytes))
+      (let* ((res (ubpool:read! pool host-id (+ start-idx i)))
+             (v   (vector-ref res 1))
+             (dl  (+ (vector-ref pool 5) (vector-ref res 2))))
+        (loop (+ i 1) (+ acc v) (+ lat dl) (+ bytes 8))))))
+
+;; Remote UB PIM offload: executes reduction directly inside the remote memory node,
+;; returning only the 8-byte scalar result over UB fabric!
+(define (ubpool:pim-reduce-sum! pool start-idx count)
+  (let* ((node (vector-ref pool 1))
+         (mem  (ubmem:node-mem node))
+         (rtt  (vector-ref pool 5)))
+    (let loop ((i 0) (acc 0) (pim-lat 0))
+      (if (= i count)
+        ;; Only 1 command + 1 scalar return (16 bytes) over UB fabric!
+        (list (cons 'sum acc) (cons 'lat-ns (+ rtt pim-lat)) (cons 'bytes-moved 16))
+        (let ((v (vector-ref mem (+ start-idx i))))
+          (loop (+ i 1) (+ acc v) (+ pim-lat 4)))))))
+
+(define (ubpool:stats pool)
+  (list (cons 'invalidations (vector-ref pool 7))
+        (cons 'writebacks    (vector-ref pool 8))
+        (cons 'remote-lat-ns (vector-ref pool 10))
+        (cons 'bytes-moved   (vector-ref pool 11))))

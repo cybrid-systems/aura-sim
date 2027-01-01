@@ -1,0 +1,72 @@
+;; tests/test_ub_sys.aura — M9 UB tests for #69 (ARM64 MMIO/GIC/DTB), #70 (Pool+PIM), #71 (Fiber PDES)
+(load "lib/sim/ub_arm64_fs.aura")
+(load "lib/sim/ub_pool_pim.aura")
+(load "lib/sim/ub_pdes.aura")
+
+(define pass-count 0)
+(define fail-count 0)
+(define (check name cond)
+  (if cond
+    (set! pass-count (+ pass-count 1))
+    (begin (set! fail-count (+ fail-count 1))
+           (display (string-append "FAIL: " name "\n")))))
+
+;; #69: ARM64 MMIO UB/URMA Device + GICv3 SPI IRQ + DTB
+(let* ((n0 (ubmem:make-node 0 "eid-arm0" 128 15 40))
+       (n1 (ubmem:make-node 1 "eid-arm1" 128 15 40))
+       (j0 (urma:make-jetty 0 0 "eid-arm0" 8 8 8 n0 #f))
+       (j1 (urma:make-jetty 1 1 "eid-arm1" 8 8 8 n1 #f))
+       (base 167772160) ; 0x0A000000
+       (dev (ubfs:make-device base 48 j0 j1)))
+  (ubmem:ummu-register! (ubmem:node-ummu n1) "eid-arm1" 5 7777 7 0 1024 0)
+  ;; Enable device + IRQ
+  (ubfs:mmio-write! dev (+ base 0) 3)
+  ;; URMA Write 12345 to remote UBA 16
+  (ubfs:mmio-write! dev (+ base 8) 1)
+  (ubfs:mmio-write! dev (+ base 12) 16)
+  (ubfs:mmio-write! dev (+ base 16) 5)
+  (ubfs:mmio-write! dev (+ base 20) 7777)
+  (ubfs:mmio-write! dev (+ base 24) 12345)
+  (ubfs:mmio-write! dev (+ base 28) 1)
+  (let ((irq1 (ubfs:irq-pending? dev)))
+    (ubfs:mmio-write! dev (+ base 36) 1) ; IRQ_ACK
+    ;; URMA Read back from remote UBA 16
+    (ubfs:mmio-write! dev (+ base 8) 2)
+    (ubfs:mmio-write! dev (+ base 28) 1)
+    (let ((val (ubfs:mmio-read dev (+ base 32)))
+          (dts (ubfs:dtb-fragment "a000000" 48)))
+      (check "69: MMIO URMA Write/Read + GICv3 IRQ" (and irq1 (= val 12345) (= (ubfs:irq-count dev) 2)))
+      (check "69: DTB fragment generated" (> (string-length dts) 50)))))
+
+;; #70: Pooled Memory + Software Coherence + Remote PIM Offload vs Host Pull
+(let* ((pnode (ubmem:make-node 9 "eid-pool" 256 15 40))
+       (pool  (ubpool:make pnode "eid-pool" 11 2222 256 120)))
+  (ubmem:ummu-register! (ubmem:node-ummu pnode) "eid-pool" 11 2222 7 0 2048 0)
+  ;; Populate 32 words from host 0, then overwrite word 0 from host 1 (triggers invalidation)
+  (let init ((i 0))
+    (if (< i 32) (begin (ubpool:write! pool 0 i (+ i 1)) (init (+ i 1))) #t))
+  (ubpool:write! pool 1 0 1) ; host 1 writes word 0 -> invalidates host 0
+  (let* ((host-r (ubpool:host-reduce-sum! pool 0 0 32))
+         (pim-r  (ubpool:pim-reduce-sum!  pool 0 32))
+         (st     (ubpool:stats pool)))
+    (check "70: Host vs PIM exact sum (528)" (and (= (cdr (assoc 'sum host-r)) 528) (= (cdr (assoc 'sum pim-r)) 528)))
+    (check "70: PIM cuts latency & bytes"    (and (< (cdr (assoc 'lat-ns pim-r)) (cdr (assoc 'lat-ns host-r)))
+                                                  (< (cdr (assoc 'bytes-moved pim-r)) (cdr (assoc 'bytes-moved host-r)))))
+    (check "70: Software coherence dir"      (and (= (cdr (assoc 'invalidations st)) 1) (>= (cdr (assoc 'writebacks st)) 1)))))
+
+;; #71: Native Aura Fiber/Channel PDES over 4, 8, and 16 UB nodes (exact vs serial)
+(let* ((r4  (ubpdes:run-and-verify 4  8 5))
+       (r8  (ubpdes:run-and-verify 8  8 5))
+       (r16 (ubpdes:run-and-verify 16 6 5)))
+  (display (string-append "[ub_pdes] 4n=" (number->string (cdr (assoc 'total-events r4)))
+                          "ev (" (number->string (cdr (assoc 'serial-ms r4))) "ms/" (number->string (cdr (assoc 'parallel-ms r4))) "ms)"
+                          " 8n=" (number->string (cdr (assoc 'total-events r8)))
+                          "ev (" (number->string (cdr (assoc 'serial-ms r8))) "ms/" (number->string (cdr (assoc 'parallel-ms r8))) "ms)"
+                          " 16n=" (number->string (cdr (assoc 'total-events r16)))
+                          "ev (" (number->string (cdr (assoc 'serial-ms r16))) "ms/" (number->string (cdr (assoc 'parallel-ms r16))) "ms)\n"))
+  (check "71: 4-node PDES exact vs serial"  (and (cdr (assoc 'exact r4))  (= (cdr (assoc 'total-events r4))  36)))
+  (check "71: 8-node PDES exact vs serial"  (and (cdr (assoc 'exact r8))  (= (cdr (assoc 'total-events r8))  72)))
+  (check "71: 16-node PDES exact vs serial" (and (cdr (assoc 'exact r16)) (= (cdr (assoc 'total-events r16)) 112))))
+
+(display (string-append "[test_ub_sys] " (number->string pass-count) " passed, " (number->string fail-count) " failed\n"))
+(if (> fail-count 0) (error "test_ub_sys failed") #t)

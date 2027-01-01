@@ -1,0 +1,64 @@
+;; lib/sim/ub_pdes.aura — Native Aura Fiber/Channel PDES for Multi-Node UB Fabrics
+;; Builds directly on lib/sim/pdes.aura (fiber:spawn, fiber:join, channel:create/send).
+;; Guarantees bit-exact determinism between serial and parallel PDES runs.
+
+(load "lib/sim/pdes.aura")
+(load "lib/sim/ub_topo.aura")
+
+;; Build a multi-node UB PDES simulation (ring/all-to-all UB packet exchange)
+;; Returns (list sim-serial sim-parallel) with identical initial workload.
+(define (ubpdes:build-sim n-nodes rounds lookahead)
+  (let ((sim (pdes:make-sim n-nodes lookahead)))
+    (let lp ((i 0))
+      (if (< i n-nodes)
+        (begin
+          ;; State per UB node: (list rx-count checksum)
+          (pdes:add-lp! sim i (list 0 0)
+            (lambda (lp-obj sim-obj tick src payload)
+              (let* ((state (pdes:lp-state lp-obj))
+                     (cnt (car state))
+                     (chk (cadr state))
+                     (tag (car payload))
+                     (val (cadr payload))
+                     (rem (caddr payload))
+                     (new-state (list (+ cnt 1) (+ chk (* (+ tick 1) val)))))
+                ;; Forward UB packet to next neighbor in ring if rounds remain
+                (if (> rem 0)
+                  (let ((nxt (remainder (+ (vector-ref lp-obj 1) 1) n-nodes)))
+                    (pdes:send-msg! sim lp-obj nxt (+ tick lookahead)
+                                    (list (+ tag 1) (+ val 3) (- rem 1))))
+                  #t)
+                new-state)))
+          (lp (+ i 1)))
+        #t))
+    ;; Seed initial UB transactions on all nodes
+    (let seed ((i 0))
+      (if (< i n-nodes)
+        (begin
+          (pdes:schedule-initial! sim i 1 (list 0 (+ 10 i) rounds))
+          (seed (+ i 1)))
+        #t))
+    sim))
+
+;; Run both serial and parallel fiber PDES and verify 100% identical state + trace
+(define (ubpdes:run-and-verify n-nodes rounds lookahead)
+  (let* ((s-sim (ubpdes:build-sim n-nodes rounds lookahead))
+         (p-sim (ubpdes:build-sim n-nodes rounds lookahead))
+         (max-t (* (+ rounds 2) lookahead))
+         (t0 (current-time-ms))
+         (_s (pdes:run-serial! s-sim max-t))
+         (t1 (current-time-ms))
+         (_p (pdes:run-parallel! p-sim max-t))
+         (t2 (current-time-ms)))
+    (let chk ((i 0) (exact #t) (tot-ev 0))
+      (if (= i n-nodes)
+        (list (cons 'nodes n-nodes)
+              (cons 'exact exact)
+              (cons 'total-events tot-ev)
+              (cons 'serial-ms (- t1 t0))
+              (cons 'parallel-ms (- t2 t1)))
+        (let* ((slp (vector-ref (vector-ref s-sim 2) i))
+               (plp (vector-ref (vector-ref p-sim 2) i))
+               (ok  (and (equal? (pdes:lp-state slp) (pdes:lp-state plp))
+                         (equal? (pdes:lp-trace slp) (pdes:lp-trace plp)))))
+          (chk (+ i 1) (and exact ok) (+ tot-ev (pdes:lp-events plp))))))))
