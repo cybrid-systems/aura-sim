@@ -1,0 +1,98 @@
+;; lib/sim/noc.aura — On-Chip Interconnects: Crossbar & 2D Mesh NoC (XY Routing) over aura bus
+;;
+;; Pure Aura, modular on lib/sim/bus.aura & lib/sim/kernel.aura, zero third-party deps.
+;; Supports:
+;;   - Crossbar interconnect (uniform switch latency)
+;;   - 2D Mesh NoC (rows x cols) with deadlock-free XY dimension-order routing,
+;;     per-hop router + link latency, and packet/hop/latency statistics.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(export sim:noc-module-info
+        noc:make-crossbar noc:make-mesh
+        noc:topology noc:nodes noc:xy-route noc:hop-distance
+        noc:send! noc:stats)
+
+(define (sim:noc-module-info)
+  (list "noc" "crossbar and 2D mesh NoC with XY routing over aura bus"))
+
+;; Compute Manhattan XY route from src-id to dst-id on a (rows x cols) mesh
+(define (noc:xy-route cols src dst)
+  (let ((sx (remainder src cols)) (sy (quotient src cols))
+        (dx (remainder dst cols)) (dy (quotient dst cols)))
+    (let loop-x ((x sx) (path (list src)))
+      (if (= x dx)
+          (let loop-y ((y sy) (p path))
+            (if (= y dy)
+                (reverse p)
+                (let ((ny (if (< y dy) (+ y 1) (- y 1))))
+                  (loop-y ny (cons (+ (* ny cols) dx) p)))))
+          (let ((nx (if (< x dx) (+ x 1) (- x 1))))
+            (loop-x nx (cons (+ (* sy cols) nx) path)))))))
+
+(define (noc:hop-distance topo cols src dst)
+  (if (eq? topo 'crossbar)
+      (if (= src dst) 0 1)
+      (let ((sx (remainder src cols)) (sy (quotient src cols))
+            (dx (remainder dst cols)) (dy (quotient dst cols)))
+        (+ (abs (- dx sx)) (abs (- dy sy))))))
+
+;; ── NoC vector (11 slots) ──
+;; 0: 'sim-noc  1: topo ('crossbar | 'mesh)  2: rows  3: cols  4: n-nodes
+;; 5: hop-lat  6: router-lat  7: mport (aura bus master)  8: done-box
+;; 9: stats #(packets total-hops total-cycles max-hops)
+(define (noc-make-common topo rows cols hop-lat router-lat bw)
+  (let* ((done-box (vector #f))
+         (mport (bus:make-port (string-append "noc." (symbol->string topo) ".m") 'master 'req 64 64 1
+                  (lambda (t x) (vector-set! done-box 0 #t))))
+         (sport (bus:make-port (string-append "noc." (symbol->string topo) ".s") 'slave 'req 64 64 1 #f)))
+    (port:set-handler! sport (lambda (t x) (bus:respond! sport x (txn:payload x) 'noc)))
+    (bus:connect mport sport hop-lat bw)
+    (vector 'sim-noc topo rows cols (* rows cols) hop-lat router-lat mport done-box (make-vector 4 0))))
+
+(define (noc:make-crossbar n-nodes switch-lat bw)
+  (noc-make-common 'crossbar 1 n-nodes switch-lat 0 bw))
+
+(define (noc:make-mesh rows cols hop-lat router-lat bw)
+  (noc-make-common 'mesh rows cols hop-lat router-lat bw))
+
+(define (noc:topology n) (vector-ref n 1))
+(define (noc:nodes n)    (vector-ref n 4))
+
+;; Send a packet from src-node to dst-node over aura bus; returns total traversal cycles
+(define (noc:send! noc src dst addr size payload)
+  (let* ((topo (vector-ref noc 1))
+         (cols (vector-ref noc 3))
+         (hops (noc:hop-distance topo cols src dst))
+         (rlat (vector-ref noc 6))
+         (hlat (vector-ref noc 5))
+         (st   (vector-ref noc 9))
+         (t0   (sim:now))
+         (txn  (bus:make-txn 'read addr size
+                             (string-append "node" (number->string src))
+                             (string-append "node" (number->string dst))
+                             0 payload 'noc)))
+    ;; Traverse aura bus link once and scale by hop count + router pipeline latency
+    (bus:send! (vector-ref noc 7) txn)
+    (sim:run (+ t0 100000))
+    (let* ((base-lat (- (sim:now) t0))
+           (lat (if (= hops 0) 1 (+ base-lat (* (max 0 (- hops 1)) (+ hlat rlat)) (* hops rlat)))))
+      (vector-set! st 0 (+ (vector-ref st 0) 1))
+      (vector-set! st 1 (+ (vector-ref st 1) hops))
+      (vector-set! st 2 (+ (vector-ref st 2) lat))
+      (if (> hops (vector-ref st 3)) (vector-set! st 3 hops) #f)
+      lat)))
+
+(define (noc:stats noc)
+  (let* ((st (vector-ref noc 9))
+         (pkts (vector-ref st 0))
+         (hops (vector-ref st 1))
+         (cycs (vector-ref st 2)))
+    (list (cons 'topology   (vector-ref noc 1))
+          (cons 'nodes      (vector-ref noc 4))
+          (cons 'packets    pkts)
+          (cons 'total-hops hops)
+          (cons 'avg-hops   (if (> pkts 0) (/ (* hops 1.0) pkts) 0.0))
+          (cons 'avg-lat    (if (> pkts 0) (/ (* cycs 1.0) pkts) 0.0))
+          (cons 'max-hops   (vector-ref st 3)))))

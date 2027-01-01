@@ -1,0 +1,370 @@
+;; lib/sim/coherence.aura — Declarative MESI/MOESI Snoop Coherence + Invariant Checker + Multi-Core PSCI SMP
+;;
+;; Pure Aura, modular on lib/sim/bus.aura & lib/sim/noc.aura, zero third-party deps.
+;; Features:
+;;   - Declarative MESI and MOESI protocol state transition tables
+;;   - Continuous SWMR + data-consistency invariant checker (asserts 0 violations after every op)
+;;   - Connected over Crossbar or 2D Mesh NoC (lib/sim/noc.aura)
+;;   - Multi-core ARM64 SMP bringup via PSCI CPU_ON waking secondary cores + GICv3 SGI IPIs.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/noc" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/devices" all:)
+
+(export sim:coherence-module-info
+        coh:mesi-table coh:moesi-table coh:table-lookup
+        coh:make-system coh:read! coh:write! coh:assert-invariants! coh:stats
+        smp:make-system smp:core smp:core-sys smp:core-online?
+        smp:boot-core0! smp:step-all! smp:run! smp:stats)
+
+(define (sim:coherence-module-info)
+  (list "coherence" "declarative MESI/MOESI cache coherence with invariant assertions and PSCI CPU_ON SMP"))
+
+;; ── Declarative Protocol Transition Tables ──
+;; Entry format: ((state . event) . (next-state bus-action writeback?))
+;; Remote snoop events: 'bus-rd, 'bus-rdx, 'bus-upgr
+(define coh:mesi-table
+  '(;; Local CPU events
+    ((I . pr-rd)   . (E bus-rd   #f)) ;; downgraded to S if shared-copy exists
+    ((S . pr-rd)   . (S none     #f))
+    ((E . pr-rd)   . (E none     #f))
+    ((M . pr-rd)   . (M none     #f))
+    ((I . pr-wr)   . (M bus-rdx  #f))
+    ((S . pr-wr)   . (M bus-upgr #f))
+    ((E . pr-wr)   . (M none     #f))
+    ((M . pr-wr)   . (M none     #f))
+    ;; Remote snoop events
+    ((I . bus-rd)  . (I none     #f))
+    ((S . bus-rd)  . (S none     #f))
+    ((E . bus-rd)  . (S share    #f))
+    ((M . bus-rd)  . (S flush    #t)) ;; MESI writes back to memory on M -> S
+    ((I . bus-rdx) . (I none     #f))
+    ((S . bus-rdx) . (I inv      #f))
+    ((E . bus-rdx) . (I inv      #f))
+    ((M . bus-rdx) . (I flush    #t))
+    ((I . bus-upgr). (I none     #f))
+    ((S . bus-upgr). (I inv      #f))
+    ((E . bus-upgr). (I inv      #f))
+    ((M . bus-upgr). (I flush    #t))))
+
+(define coh:moesi-table
+  '(;; Local CPU events
+    ((I . pr-rd)   . (E bus-rd   #f))
+    ((S . pr-rd)   . (S none     #f))
+    ((E . pr-rd)   . (E none     #f))
+    ((O . pr-rd)   . (O none     #f))
+    ((M . pr-rd)   . (M none     #f))
+    ((I . pr-wr)   . (M bus-rdx  #f))
+    ((S . pr-wr)   . (M bus-upgr #f))
+    ((O . pr-wr)   . (M bus-upgr #f))
+    ((E . pr-wr)   . (M none     #f))
+    ((M . pr-wr)   . (M none     #f))
+    ;; Remote snoop events
+    ((I . bus-rd)  . (I none     #f))
+    ((S . bus-rd)  . (S none     #f))
+    ((E . bus-rd)  . (S share    #f))
+    ((O . bus-rd)  . (O supply   #f)) ;; MOESI Owner supplies data without writeback!
+    ((M . bus-rd)  . (O supply   #f)) ;; MOESI M -> O avoids backing-memory writeback!
+    ((I . bus-rdx) . (I none     #f))
+    ((S . bus-rdx) . (I inv      #f))
+    ((E . bus-rdx) . (I inv      #f))
+    ((O . bus-rdx) . (I supply   #f))
+    ((M . bus-rdx) . (I supply   #f))
+    ((I . bus-upgr). (I none     #f))
+    ((S . bus-upgr). (I inv      #f))
+    ((O . bus-upgr). (I inv      #f))
+    ((E . bus-upgr). (I inv      #f))
+    ((M . bus-upgr). (I supply   #f))))
+
+(define (coh:table-lookup tbl state ev)
+  (let loop ((xs tbl))
+    (if (null? xs)
+        (error "coh:table-lookup: invalid transition")
+        (let ((k (caar xs)))
+          (if (and (eq? (car k) state) (eq? (cdr k) ev))
+              (cdar xs)
+              (loop (cdr xs)))))))
+
+;; ── Coherent Multi-Core Cache System (8 slots) ──
+;; 0: 'coh-sys  1: proto ('mesi | 'moesi)  2: table  3: n-cores
+;; 4: caches (vector of hash: line-addr -> #(state val))
+;; 5: mem-lines (hash: line-addr -> val)
+;; 6: oracle (hash: line-addr -> ground-truth latest val)
+;; 7: noc  8: stats #(reads writes hits misses snoops invalidations writebacks c2c-transfers invariant-checks)
+(define (coh:make-system proto n-cores noc)
+  (let ((cs (make-vector n-cores #f))
+        (tbl (if (eq? proto 'moesi) coh:moesi-table coh:mesi-table)))
+    (let loop ((i 0))
+      (if (< i n-cores)
+          (begin (vector-set! cs i (make-hash)) (loop (+ i 1)))
+          (vector 'coh-sys proto tbl n-cores cs (make-hash) (make-hash) noc (make-vector 9 0))))))
+
+(define (coh-inc! sys idx delta)
+  (let ((st (vector-ref sys 8)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+(define (coh-line-state cache line)
+  (let ((e (hash-ref cache line #f)))
+    (if e (vector-ref e 0) 'I)))
+
+(define (coh-line-val cache line)
+  (let ((e (hash-ref cache line #f)))
+    (if e (vector-ref e 1) 0)))
+
+;; Continuous SWMR + Data-Consistency Invariant Assertion
+(define (coh:assert-invariants! sys line)
+  (coh-inc! sys 8 1)
+  (let* ((nc (vector-ref sys 3))
+         (cs (vector-ref sys 4))
+         (truth (hash-ref (vector-ref sys 6) line 0))
+         (mem-v (hash-ref (vector-ref sys 5) line 0)))
+    (let loop ((i 0) (m-cnt 0) (e-cnt 0) (o-cnt 0) (s-cnt 0))
+      (if (>= i nc)
+          (begin
+            ;; 1. SWMR: at most 1 writer (M/E), and writer excludes all others
+            (if (> (+ m-cnt e-cnt) 1)
+                (error "coherence invariant violated: multiple M/E copies")
+                #t)
+            (if (and (= (+ m-cnt e-cnt) 1) (> (+ o-cnt s-cnt) 0))
+                (error "coherence invariant violated: M/E coexists with O/S")
+                #t)
+            ;; 2. Unique Owner in MOESI
+            (if (> o-cnt 1)
+                (error "coherence invariant violated: multiple O copies")
+                #t)
+            ;; 3. If no dirty copy (M or O), memory must match ground truth
+            (if (and (= m-cnt 0) (= o-cnt 0) (not (= mem-v truth)))
+                (error "coherence invariant violated: stale backing memory with no M/O owner")
+                #t)
+            #t)
+          (let* ((c (vector-ref cs i))
+                 (st (coh-line-state c line)))
+            ;; Every non-I copy must hold exact ground-truth value
+            (if (and (not (eq? st 'I)) (not (= (coh-line-val c line) truth)))
+                (error "coherence invariant violated: stale data in valid cache line")
+                #t)
+            (loop (+ i 1)
+                  (+ m-cnt (if (eq? st 'M) 1 0))
+                  (+ e-cnt (if (eq? st 'E) 1 0))
+                  (+ o-cnt (if (eq? st 'O) 1 0))
+                  (+ s-cnt (if (eq? st 'S) 1 0))))))))
+
+;; Coherent Read by core on cache-line addr
+(define (coh:read! sys core line)
+  (coh-inc! sys 0 1)
+  (let* ((tbl (vector-ref sys 2))
+         (nc  (vector-ref sys 3))
+         (cs  (vector-ref sys 4))
+         (my-c (vector-ref cs core))
+         (cur-st (coh-line-state my-c line))
+         (tr (coh:table-lookup tbl cur-st 'pr-rd))
+         (bus-act (cadr tr))
+         (noc (vector-ref sys 7)))
+    (if (eq? bus-act 'none)
+        (begin
+          (coh-inc! sys 2 1)
+          (coh:assert-invariants! sys line)
+          (coh-line-val my-c line))
+        ;; Miss -> snoop peers over NoC
+        (begin
+          (coh-inc! sys 3 1)
+          (let ((shared? #f)
+                (got-val (hash-ref (vector-ref sys 5) line 0)))
+            (let loop ((p 0))
+              (if (< p nc)
+                  (begin
+                    (if (not (= p core))
+                        (let* ((pc (vector-ref cs p))
+                               (pst (coh-line-state pc line)))
+                          (if (not (eq? pst 'I))
+                              (let* ((str (coh:table-lookup tbl pst 'bus-rd))
+                                     (nst (car str))
+                                     (sact (cadr str))
+                                     (wb? (caddr str))
+                                     (pval (coh-line-val pc line)))
+                                (coh-inc! sys 4 1)
+                                (noc:send! noc core p line 64 'bus-rd)
+                                (set! shared? #t)
+                                (set! got-val pval)
+                                (if wb?
+                                    (begin
+                                      (coh-inc! sys 6 1)
+                                      (hash-set! (vector-ref sys 5) line pval))
+                                    #f)
+                                (if (or (eq? sact 'supply) (eq? sact 'flush) (eq? sact 'share))
+                                    (coh-inc! sys 7 1)
+                                    #f)
+                                (hash-set! pc line (vector nst pval)))
+                              #f))
+                        #f)
+                    (loop (+ p 1)))
+                  #t))
+            (if (not shared?)
+                (noc:send! noc core 0 line 64 'mem-rd)
+                #f)
+            (hash-set! my-c line (vector (if shared? 'S 'E) got-val))
+            (coh:assert-invariants! sys line)
+            got-val)))))
+
+;; Coherent Write by core on cache-line addr with new value
+(define (coh:write! sys core line new-val)
+  (coh-inc! sys 1 1)
+  (let* ((tbl (vector-ref sys 2))
+         (nc  (vector-ref sys 3))
+         (cs  (vector-ref sys 4))
+         (my-c (vector-ref cs core))
+         (cur-st (coh-line-state my-c line))
+         (tr (coh:table-lookup tbl cur-st 'pr-wr))
+         (bus-act (cadr tr))
+         (noc (vector-ref sys 7)))
+    (if (eq? bus-act 'none)
+        (begin
+          (coh-inc! sys 2 1)
+          (hash-set! my-c line (vector 'M new-val))
+          (hash-set! (vector-ref sys 6) line new-val)
+          (coh:assert-invariants! sys line)
+          #t)
+        ;; bus-rdx or bus-upgr -> invalidate peers over NoC
+        (begin
+          (if (eq? cur-st 'I) (coh-inc! sys 3 1) (coh-inc! sys 2 1))
+          (let loop ((p 0))
+            (if (< p nc)
+                (begin
+                  (if (not (= p core))
+                      (let* ((pc (vector-ref cs p))
+                             (pst (coh-line-state pc line)))
+                        (if (not (eq? pst 'I))
+                            (let* ((str (coh:table-lookup tbl pst bus-act))
+                                   (wb? (caddr str))
+                                   (pval (coh-line-val pc line)))
+                              (coh-inc! sys 4 1)
+                              (coh-inc! sys 5 1)
+                              (noc:send! noc core p line 64 bus-act)
+                              (if wb?
+                                  (begin
+                                    (coh-inc! sys 6 1)
+                                    (hash-set! (vector-ref sys 5) line pval))
+                                  #f)
+                              (hash-remove! pc line))
+                            #f))
+                      #f)
+                  (loop (+ p 1)))
+                #t))
+          (hash-set! my-c line (vector 'M new-val))
+          (hash-set! (vector-ref sys 6) line new-val)
+          (coh:assert-invariants! sys line)
+          #t))))
+
+(define (coh:stats sys)
+  (let ((st (vector-ref sys 8)))
+    (list (cons 'protocol         (vector-ref sys 1))
+          (cons 'cores            (vector-ref sys 3))
+          (cons 'reads            (vector-ref st 0))
+          (cons 'writes           (vector-ref st 1))
+          (cons 'hits             (vector-ref st 2))
+          (cons 'misses           (vector-ref st 3))
+          (cons 'snoops           (vector-ref st 4))
+          (cons 'invalidations    (vector-ref st 5))
+          (cons 'writebacks       (vector-ref st 6))
+          (cons 'c2c-transfers    (vector-ref st 7))
+          (cons 'invariant-checks (vector-ref st 8))
+          (cons 'noc              (noc:stats (vector-ref sys 7))))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; Multi-Core ARM64 SMP Bringup via PSCI CPU_ON (Core 0 wakes Cores 1..N-1)
+;; ══════════════════════════════════════════════════════════════════════
+;; SMP: #(smp-sys n-cores mem mmap gic uart cpus syss timers online-vec psci)
+(define (smp:make-system n-cores)
+  (let* ((mem   (mem:make))
+         (mmap  (mmio:make-map))
+         (gic   (gic:make n-cores))
+         (uart  (pl011:make gic IRQ_PL011))
+         (cpus  (make-vector n-cores #f))
+         (syss  (make-vector n-cores #f))
+         (tmrs  (make-vector n-cores #f))
+         (onv   (make-vector n-cores #f))
+         (psci  #f))
+    (dev:register-virt-mmio! mmap gic uart)
+    (mem:set-mmio! mem
+      (lambda (addr sz) (mmio:read! mmap addr sz))
+      (lambda (addr sz val) (mmio:write! mmap addr sz val)))
+    (set! psci
+      (psci:make-handler
+        (lambda (target-mpidr entry-pc ctx-id)
+          (let ((cid (bitwise-and target-mpidr 255)))
+            (if (or (< cid 0) (>= cid n-cores) (vector-ref onv cid))
+                -4 ;; ALREADY_ON / INVALID_PARAMS
+                (let ((tc (vector-ref cpus cid))
+                      (ts (vector-ref syss cid)))
+                  (vector-set! onv cid #t)
+                  (cpu:unhalt! tc)
+                  (sys:set-el! tc ts 1 1)
+                  (sys:set-daif! ts 15)
+                  (cpu:set-x-int! tc 0 ctx-id)
+                  (cpu:set-pc! tc entry-pc)
+                  0))))))
+    (let loop ((i 0))
+      (if (< i n-cores)
+          (let* ((c (cpu:make mem))
+                 (s (sys:attach! c (sys:make i)))
+                 (t (timer:make gic i 62500000)))
+            (dev:wire-sysregs! c s gic t psci)
+            (if (> i 0) (cpu:halt! c 'secondary-powered-off) #t)
+            (vector-set! cpus i c)
+            (vector-set! syss i s)
+            (vector-set! tmrs i t)
+            (vector-set! onv i (= i 0))
+            (loop (+ i 1)))
+          (vector 'smp-sys n-cores mem mmap gic uart cpus syss tmrs onv psci)))))
+
+(define (smp:core s i)        (vector-ref (vector-ref s 6) i))
+(define (smp:core-sys s i)    (vector-ref (vector-ref s 7) i))
+(define (smp:core-online? s i)(vector-ref (vector-ref s 9) i))
+
+(define (smp:boot-core0! s entry-pc dtb-addr)
+  (let ((c0 (smp:core s 0))
+        (s0 (smp:core-sys s 0)))
+    (sys:set-el! c0 s0 1 1)
+    (sys:set-daif! s0 15)
+    (cpu:set-x-int! c0 0 dtb-addr)
+    (cpu:set-pc! c0 entry-pc)
+    #t))
+
+;; Round-robin step all online cores
+(define (smp:step-all! s)
+  (let ((nc (vector-ref s 1))
+        (cpus (vector-ref s 6))
+        (syss (vector-ref s 7))
+        (tmrs (vector-ref s 8))
+        (onv  (vector-ref s 9)))
+    (let loop ((i 0) (any #f))
+      (if (>= i nc)
+          any
+          (let ((c (vector-ref cpus i)))
+            (if (and (vector-ref onv i) (not (cpu:halted? c)))
+                (begin
+                  (timer:tick! (vector-ref tmrs i) 1)
+                  (sys:step! c (vector-ref syss i))
+                  (loop (+ i 1) #t))
+                (loop (+ i 1) any)))))))
+
+(define (smp:run! s max-rounds)
+  (let loop ((r 0))
+    (if (or (>= r max-rounds) (not (smp:step-all! s)))
+        r
+        (loop (+ r 1)))))
+
+(define (smp:stats s)
+  (let* ((nc (vector-ref s 1))
+         (insts (let loop ((i 0) (acc '()))
+                  (if (< i nc)
+                      (loop (+ i 1) (cons (cpu:inst-count (smp:core s i)) acc))
+                      (reverse acc)))))
+    (list (cons 'cores nc)
+          (cons 'core-insts insts)
+          (cons 'uart (pl011:tx-output (vector-ref s 5)))
+          (cons 'psci (psci:stats (vector-ref s 10))))))

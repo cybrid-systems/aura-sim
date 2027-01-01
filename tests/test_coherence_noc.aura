@@ -1,0 +1,129 @@
+;; tests/test_coherence_noc.aura — Stress tests & benchmarks for MESI/MOESI coherence, Crossbar/2D Mesh NoC, and 4-core PSCI SMP boot
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/noc" all:)
+(require "lib/sim/coherence" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/devices" all:)
+
+(test:begin "test_coherence_noc")
+
+;; 1. 4-core concurrent shared-memory stress test: MESI (Crossbar) vs MOESI (2x2 Mesh NoC)
+(test:case "4-core concurrent stress test: MESI (Crossbar) vs MOESI (2x2 Mesh), 0 invariant violations" (lambda ()
+  (let ((run-stress
+          (lambda (proto make-noc)
+            (sim:reset! 1) (bus:reset-ids!)
+            (let ((sys (coh:make-system proto 4 (make-noc)))
+                  (rng (sim:make-prng 20270101))
+                  (addrs (vector 4096 4160 4224 4288 4352 4416 4480 4544)))
+              ;; 400 randomized concurrent R/W operations across 4 cores & 8 shared cache lines
+              (let loop ((i 0))
+                (if (< i 400)
+                    (let* ((r1 (sim:prng-next-u32! rng))
+                           (r2 (sim:prng-next-u32! rng))
+                           (core (bitwise-and (arithmetic-shift r1 -16) 3))
+                           (line (vector-ref addrs (bitwise-and (arithmetic-shift r2 -16) 7)))
+                           (wr?  (= (remainder (arithmetic-shift r1 -8) 3) 0)))
+                      (if wr?
+                          (coh:write! sys core line (+ (* i 17) core 1))
+                          (coh:read! sys core line))
+                      (loop (+ i 1)))
+                    (coh:stats sys)))))))
+    (let* ((st-mesi  (run-stress 'mesi  (lambda () (noc:make-crossbar 4 2 64))))
+           (st-moesi (run-stress 'moesi (lambda () (noc:make-mesh 2 2 2 1 64)))))
+      (test:assert-eq (cdr (assq 'invariant-checks st-mesi))  400 "400/400 MESI invariant checks passed")
+      (test:assert-eq (cdr (assq 'invariant-checks st-moesi)) 400 "400/400 MOESI invariant checks passed")
+      ;; MOESI eliminates dirty-read writebacks (M -> O supplies data without flushing to memory)
+      (display (list 'BENCH_MESI_XBAR  st-mesi))  (newline)
+      (display (list 'BENCH_MOESI_MESH st-moesi)) (newline)
+      (test:assert-true (< (cdr (assq 'writebacks st-moesi)) (cdr (assq 'writebacks st-mesi)))
+                        "MOESI has strictly fewer writebacks than MESI")))))
+
+;; 2. 2D Mesh XY routing determinism check (4x4 mesh)
+(test:case "4x4 2D Mesh XY dimension-order routing path and hop distance" (lambda ()
+  (let ((route (noc:xy-route 4 0 15))
+        (dist  (noc:hop-distance 'mesh 4 0 15)))
+    (test:assert-eq route (list 0 1 2 3 7 11 15) "XY route 0->15 goes east then south")
+    (test:assert-eq dist 6 "Manhattan hop distance 0->15 = 6"))))
+
+;; 3. 4-core ARM64 SMP boot via PSCI CPU_ON (Core 0 wakes Cores 1, 2, 3 -> shared-mem sync -> PSCI SYSTEM_OFF)
+(test:case "4-core ARM64 SMP boot via PSCI CPU_ON with MPIDR_EL1 verification" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((smp (smp:make-system 4))
+         (mem (vector-ref smp 2))
+         (c0-entry 1073741824) ;; 0x40000000
+         (sec-entry 1073745920) ;; 0x40001000
+         (flag-base 1073750016)) ;; 0x40002000 (shared flags: core i writes (i+10) at flag-base + i*4)
+    (define (enc-movz rd imm16 hw)
+      (+ (arithmetic-shift 1 31) (arithmetic-shift 165 23)
+         (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+    (define (enc-movk rd imm16 hw)
+      (+ (arithmetic-shift 1 31) (arithmetic-shift 229 23)
+         (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+    (define (enc-str-w-imm rt rn imm12-words)
+      (+ 3103784960 (arithmetic-shift imm12-words 10) (arithmetic-shift rn 5) rt))
+    (define (enc-add-imm rd rn imm12)
+      (+ (arithmetic-shift 1 31) (arithmetic-shift 17 24)
+         (arithmetic-shift imm12 10) (arithmetic-shift rn 5) rd))
+    (define (enc-hvc imm16) (+ 3556769794 (arithmetic-shift imm16 5)))
+    (define (enc-mrs rt op0 op1 crn crm op2)
+      (+ 3576692736 (arithmetic-shift (- op0 2) 19) (arithmetic-shift op1 16)
+         (arithmetic-shift crn 12) (arithmetic-shift crm 8) (arithmetic-shift op2 5) rt))
+    (define (emit! addr ws)
+      (let loop ((a addr) (xs ws))
+        (if (null? xs) a (begin (mem:write-u32! mem a (car xs)) (loop (+ a 4) (cdr xs))))))
+    ;; Secondary core entry (sec-entry):
+    ;;   x0 = context_id (holds flag_addr = flag-base + core_id*4)
+    ;;   MRS x1, MPIDR_EL1; UBFM x1, x1, #0, #7 (core_id); ADD x1, x1, #10; STR w1, [x0]; PSCI CPU_OFF
+    (emit! sec-entry
+      (list (enc-mrs 1 3 0 0 0 5)        ;; MRS x1, MPIDR_EL1
+            3544194081                   ;; UBFM x1, x1, #0, #7 (0xD3401C21)
+            (enc-add-imm 1 1 10)         ;; x1 = core_id + 10
+            (enc-str-w-imm 1 0 0)        ;; *(u32*)flag_addr = core_id + 10
+            (enc-movz 0 2 0)             ;; 0x84000002 = PSCI_CPU_OFF
+            (enc-movk 0 33792 1)
+            (enc-hvc 0)))
+    ;; Core 0 entry (c0-entry):
+    ;;   Write core 0 flag (10), call PSCI CPU_ON for cores 1, 2, 3, print "SMP4\n" to PL011, PSCI CPU_OFF
+    (let ((wake-core
+            (lambda (cid)
+              (let ((faddr (+ flag-base (* cid 4))))
+                (list (enc-movz 0 3 0)
+                      (enc-movk 0 50176 1) ;; 0xC4000003 = PSCI_CPU_ON
+                      (enc-movz 1 cid 0)
+                      (enc-movz 2 (bitwise-and sec-entry 65535) 0)
+                      (enc-movk 2 (bitwise-and (arithmetic-shift sec-entry -16) 65535) 1)
+                      (enc-movz 3 (bitwise-and faddr 65535) 0)
+                      (enc-movk 3 (bitwise-and (arithmetic-shift faddr -16) 65535) 1)
+                      (enc-hvc 0))))))
+      (emit! c0-entry
+        (append
+          (list (enc-movz 10 (bitwise-and flag-base 65535) 0)
+                (enc-movk 10 (bitwise-and (arithmetic-shift flag-base -16) 65535) 1)
+                (enc-movz 11 10 0)
+                (enc-str-w-imm 11 10 0))
+          (wake-core 1) (wake-core 2) (wake-core 3)
+          ;; Print "SMP4\n" to PL011 (0x09000000)
+          (list (enc-movz 20 2304 1)
+                (enc-movz 9 83 0) (enc-str-w-imm 9 20 0)
+                (enc-movz 9 77 0) (enc-str-w-imm 9 20 0)
+                (enc-movz 9 80 0) (enc-str-w-imm 9 20 0)
+                (enc-movz 9 52 0) (enc-str-w-imm 9 20 0)
+                (enc-movz 9 10 0) (enc-str-w-imm 9 20 0)
+                ;; PSCI CPU_OFF for core 0 so all 4 cores finish cleanly
+                (enc-movz 0 2 0) (enc-movk 0 33792 1) (enc-hvc 0)))))
+    (smp:boot-core0! smp c0-entry 1140850688)
+    (let ((rounds (smp:run! smp 200)))
+      (test:assert-eq (smp:core-online? smp 1) #t "core 1 woken by PSCI CPU_ON")
+      (test:assert-eq (smp:core-online? smp 2) #t "core 2 woken by PSCI CPU_ON")
+      (test:assert-eq (smp:core-online? smp 3) #t "core 3 woken by PSCI CPU_ON")
+      (test:assert-eq (mem:read-u32 mem flag-base) 10 "core 0 wrote flag 10")
+      (test:assert-eq (mem:read-u32 mem (+ flag-base 4)) 11 "core 1 wrote MPIDR(1)+10=11")
+      (test:assert-eq (mem:read-u32 mem (+ flag-base 8)) 12 "core 2 wrote MPIDR(2)+10=12")
+      (test:assert-eq (mem:read-u32 mem (+ flag-base 12)) 13 "core 3 wrote MPIDR(3)+10=13")
+      (display (list 'BENCH_SMP4 'rounds rounds 'stats (smp:stats smp))) (newline)))))
+
+(test:finish)
