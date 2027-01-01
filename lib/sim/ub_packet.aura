@@ -1,0 +1,196 @@
+;; lib/sim/ub_packet.aura — UnifiedBus (UB) Packet Format, Addressing, Transactions & DSL Config
+;; Pure Aura, zero third-party dependencies.
+;; Spec references follow 《灵衢基础规范》(UnifiedBus Base Specification):
+;;   - NTH (Network Transport Header): Ch. 4.2 (scna, dcna, vl, cc, l2_len, cfg)
+;;   - RTPH / UTPH (Reliable / Unreliable Transport Packet Header): Ch. 5.2 (psn, tp_num, ack_req, opcode, bypass)
+;;   - BTAH (Base Transaction Header): Ch. 6.2 (ta_opcode, service_mode, order_type, token_id, uba, len)
+;;   - MAETAH (Memory Access Extended TA Header): Ch. 6.3 (atomic_op, operand, byte_en)
+;;   - TVETAH (Token Value Extended TA Header): Ch. 6.4 (token_value, key_en)
+
+(export sim:ub-packet-info
+        ub:make-addr ub:addr-cna ub:addr-eid ub:addr-uba ub:addr-token-id ub:addr-token-val
+        ub:make-nth ub:nth-scna ub:nth-dcna ub:nth-vl ub:nth-cc ub:nth-len ub:nth-cfg
+        ub:make-tph ub:tph-kind ub:tph-psn ub:tph-tpn ub:tph-ack-req ub:tph-bypass
+        ub:make-btah ub:btah-opcode ub:btah-mode ub:btah-order ub:btah-token-id ub:btah-uba ub:btah-len
+        ub:make-maetah ub:maetah-atomic-op ub:maetah-operand ub:maetah-byte-en
+        ub:make-tvetah ub:tvetah-token-val ub:tvetah-key-en
+        ub:make-packet ub:pkt-id ub:pkt-nth ub:pkt-tph ub:pkt-btah ub:pkt-ext ub:pkt-payload ub:pkt-ts
+        ub:encode-packet ub:decode-packet
+        ub:spec-field-table
+        ub:dsl-system ub:dsl-nodes ub:dsl-links ub:dsl-routes)
+
+(define (sim:ub-packet-info)
+  (list "ub_packet" "UnifiedBus packet headers (NTH/RTPH/UTPH/BTAH/MAETAH/TVETAH), addresses, transactions & 2-node DSL"))
+
+;; Spec section mapping table
+(define (ub:spec-field-table)
+  (list
+    (list 'NTH-scna     "UB Base Spec 4.2.1" "Source Compact Network Address (16-bit)")
+    (list 'NTH-dcna     "UB Base Spec 4.2.1" "Destination Compact Network Address (16-bit)")
+    (list 'NTH-vl       "UB Base Spec 4.2.2" "Virtual Lane (4-bit, 0..15)")
+    (list 'NTH-cc       "UB Base Spec 4.2.3" "Congestion Control / ECN marking (2-bit)")
+    (list 'RTPH-psn     "UB Base Spec 5.2.1" "Packet Sequence Number (24-bit)")
+    (list 'RTPH-tpn     "UB Base Spec 5.2.2" "Transport Channel Number (24-bit)")
+    (list 'UTPH-bypass  "UB Base Spec 5.3.1" "TP Bypass low-overhead flag (1-bit)")
+    (list 'BTAH-opcode  "UB Base Spec 6.2.1" "Transaction opcode (mem-rd/wr/atomic, urma-wr/rd/send/atomic, mgmt)")
+    (list 'BTAH-mode    "UB Base Spec 6.2.2" "Service mode (ROI/ROT/ROL/UNO)")
+    (list 'BTAH-order   "UB Base Spec 6.2.3" "Transaction ordering (NO/RO/SO/FENCE)")
+    (list 'MAETAH-op    "UB Base Spec 6.3.1" "Memory atomic extension (cas/fetch-add/swap)")
+    (list 'TVETAH-val   "UB Base Spec 6.4.1" "TokenValue authorization credential (32-bit)")))
+
+;; Addressing: CNA (16b), EID (128b hex/int), UBA (64b), TokenID (20b), TokenValue (32b)
+(define (ub:make-addr cna eid uba token-id token-val)
+  (vector 'ub-addr (bitwise-and cna 65535) eid uba (bitwise-and token-id 1048575) token-val))
+(define (ub:addr-cna a)       (vector-ref a 1))
+(define (ub:addr-eid a)       (vector-ref a 2))
+(define (ub:addr-uba a)       (vector-ref a 3))
+(define (ub:addr-token-id a)  (vector-ref a 4))
+(define (ub:addr-token-val a) (vector-ref a 5))
+
+;; NTH header
+(define (ub:make-nth scna dcna vl cc len cfg)
+  (vector 'ub-nth (bitwise-and scna 65535) (bitwise-and dcna 65535)
+          (bitwise-and vl 15) (bitwise-and cc 3) len cfg))
+(define (ub:nth-scna h) (vector-ref h 1))
+(define (ub:nth-dcna h) (vector-ref h 2))
+(define (ub:nth-vl h)   (vector-ref h 3))
+(define (ub:nth-cc h)   (vector-ref h 4))
+(define (ub:nth-len h)  (vector-ref h 5))
+(define (ub:nth-cfg h)  (vector-ref h 6))
+
+;; RTPH / UTPH transport header (kind: 'rtph | 'utph)
+(define (ub:make-tph kind psn tpn ack-req bypass)
+  (vector 'ub-tph kind (bitwise-and psn 16777215) (bitwise-and tpn 16777215) ack-req bypass))
+(define (ub:tph-kind h)    (vector-ref h 1))
+(define (ub:tph-psn h)     (vector-ref h 2))
+(define (ub:tph-tpn h)     (vector-ref h 3))
+(define (ub:tph-ack-req h) (vector-ref h 4))
+(define (ub:tph-bypass h)  (vector-ref h 5))
+
+;; BTAH base transaction header
+;; opcode: 'mem-rd | 'mem-wr | 'mem-atomic | 'urma-wr | 'urma-rd | 'urma-send | 'urma-atomic | 'mgmt-cfg | 'ack | 'nack | 'resp
+;; mode:   'roi | 'rot | 'rol | 'uno
+;; order:  'no | 'ro | 'so | 'fence
+(define (ub:make-btah opcode mode order token-id uba len)
+  (vector 'ub-btah opcode mode order (bitwise-and token-id 1048575) uba len))
+(define (ub:btah-opcode h)   (vector-ref h 1))
+(define (ub:btah-mode h)     (vector-ref h 2))
+(define (ub:btah-order h)    (vector-ref h 3))
+(define (ub:btah-token-id h) (vector-ref h 4))
+(define (ub:btah-uba h)      (vector-ref h 5))
+(define (ub:btah-len h)      (vector-ref h 6))
+
+;; MAETAH / TVETAH extension headers
+(define (ub:make-maetah atomic-op operand byte-en) (vector 'ub-maetah atomic-op operand byte-en))
+(define (ub:maetah-atomic-op h) (vector-ref h 1))
+(define (ub:maetah-operand h)   (vector-ref h 2))
+(define (ub:maetah-byte-en h)   (vector-ref h 3))
+
+(define (ub:make-tvetah token-val key-en) (vector 'ub-tvetah token-val key-en))
+(define (ub:tvetah-token-val h) (vector-ref h 1))
+(define (ub:tvetah-key-en h)    (vector-ref h 2))
+
+;; Full UB Packet
+(define (ub:make-packet id nth tph btah ext payload ts)
+  (vector 'ub-pkt id nth tph btah ext payload ts))
+(define (ub:pkt-id p)      (vector-ref p 1))
+(define (ub:pkt-nth p)     (vector-ref p 2))
+(define (ub:pkt-tph p)     (vector-ref p 3))
+(define (ub:pkt-btah p)    (vector-ref p 4))
+(define (ub:pkt-ext p)     (vector-ref p 5))
+(define (ub:pkt-payload p) (vector-ref p 6))
+(define (ub:pkt-ts p)      (vector-ref p 7))
+
+;; Wire-format bit-exact integer-word encoder / decoder (list of 32-bit header words + payload)
+(define (sym->code sym tbl)
+  (let ((p (assq sym tbl))) (if p (cdr p) 0)))
+(define (code->sym code tbl)
+  (let lp ((xs tbl))
+    (cond ((null? xs) 'unknown)
+          ((= (cdar xs) code) (caar xs))
+          (else (lp (cdr xs))))))
+
+(define *ub-opcodes*
+  '((mem-rd . 1) (mem-wr . 2) (mem-atomic . 3) (urma-wr . 4) (urma-rd . 5)
+    (urma-send . 6) (urma-atomic . 7) (mgmt-cfg . 8) (ack . 9) (nack . 10) (resp . 11)))
+(define *ub-modes*   '((roi . 0) (rot . 1) (rol . 2) (uno . 3)))
+(define *ub-orders*  '((no . 0) (ro . 1) (so . 2) (fence . 3)))
+(define *ub-atomics* '((none . 0) (cas . 1) (fetch-add . 2) (swap . 3)))
+
+(define (ub:encode-packet pkt)
+  (let* ((nth  (ub:pkt-nth pkt))
+         (tph  (ub:pkt-tph pkt))
+         (btah (ub:pkt-btah pkt))
+         (ext  (ub:pkt-ext pkt))
+         ;; Word 0: scna[15:0] | dcna[31:16]
+         (w0 (+ (ub:nth-scna nth) (arithmetic-shift (ub:nth-dcna nth) 16)))
+         ;; Word 1: vl[3:0] | cc[5:4] | cfg[7:6] | len[23:8]
+         (w1 (+ (ub:nth-vl nth)
+                (arithmetic-shift (ub:nth-cc nth) 4)
+                (arithmetic-shift (bitwise-and (ub:nth-cfg nth) 3) 6)
+                (arithmetic-shift (bitwise-and (ub:nth-len nth) 65535) 8)))
+         ;; Word 2: psn[23:0] | kind[24](0=rtph,1=utph) | ack[25] | bypass[26]
+         (w2 (+ (ub:tph-psn tph)
+                (arithmetic-shift (if (eq? (ub:tph-kind tph) 'utph) 1 0) 24)
+                (arithmetic-shift (if (ub:tph-ack-req tph) 1 0) 25)
+                (arithmetic-shift (if (ub:tph-bypass tph) 1 0) 26)))
+         ;; Word 3: tpn[23:0]
+         (w3 (ub:tph-tpn tph))
+         ;; Word 4: opcode[7:0] | mode[9:8] | order[11:10] | token_id[31:12]
+         (w4 (+ (sym->code (ub:btah-opcode btah) *ub-opcodes*)
+                (arithmetic-shift (sym->code (ub:btah-mode btah) *ub-modes*) 8)
+                (arithmetic-shift (sym->code (ub:btah-order btah) *ub-orders*) 10)
+                (arithmetic-shift (ub:btah-token-id btah) 12)))
+         ;; Word 5..6: UBA (lo32, hi32) & Word 7: btah.len
+         (uba    (ub:btah-uba btah))
+         (w5     (bitwise-and uba 4294967295))
+         (w6     (bitwise-and (arithmetic-shift uba -32) 4294967295))
+         (w7     (ub:btah-len btah))
+         ;; Extension tag & words: 0=none, 1=maetah, 2=tvetah
+         (ext-words
+          (cond
+            ((and (vector? ext) (eq? (vector-ref ext 0) 'ub-maetah))
+             (list 1 (sym->code (ub:maetah-atomic-op ext) *ub-atomics*) (ub:maetah-operand ext) (ub:maetah-byte-en ext)))
+            ((and (vector? ext) (eq? (vector-ref ext 0) 'ub-tvetah))
+             (list 2 (ub:tvetah-token-val ext) (if (ub:tvetah-key-en ext) 1 0) 0))
+            (else (list 0 0 0 0)))))
+    (list (ub:pkt-id pkt) (ub:pkt-ts pkt) (list w0 w1 w2 w3 w4 w5 w6 w7) ext-words (ub:pkt-payload pkt))))
+
+(define (ub:decode-packet frame)
+  (let* ((id      (car frame))
+         (ts      (cadr frame))
+         (ws      (caddr frame))
+         (ew      (cadddr frame))
+         (payload (car (cddddr frame)))
+         (w0 (list-ref ws 0)) (w1 (list-ref ws 1)) (w2 (list-ref ws 2)) (w3 (list-ref ws 3))
+         (w4 (list-ref ws 4)) (w5 (list-ref ws 5)) (w6 (list-ref ws 6)) (w7 (list-ref ws 7))
+         (nth (ub:make-nth (bitwise-and w0 65535)
+                           (bitwise-and (arithmetic-shift w0 -16) 65535)
+                           (bitwise-and w1 15)
+                           (bitwise-and (arithmetic-shift w1 -4) 3)
+                           (bitwise-and (arithmetic-shift w1 -8) 65535)
+                           (bitwise-and (arithmetic-shift w1 -6) 3)))
+         (tph (ub:make-tph (if (= (bitwise-and (arithmetic-shift w2 -24) 1) 1) 'utph 'rtph)
+                           (bitwise-and w2 16777215)
+                           (bitwise-and w3 16777215)
+                           (= (bitwise-and (arithmetic-shift w2 -25) 1) 1)
+                           (= (bitwise-and (arithmetic-shift w2 -26) 1) 1)))
+         (btah (ub:make-btah (code->sym (bitwise-and w4 255) *ub-opcodes*)
+                             (code->sym (bitwise-and (arithmetic-shift w4 -8) 3) *ub-modes*)
+                             (code->sym (bitwise-and (arithmetic-shift w4 -10) 3) *ub-orders*)
+                             (bitwise-and (arithmetic-shift w4 -12) 1048575)
+                             (+ w5 (arithmetic-shift w6 32))
+                             w7))
+         (etag (car ew))
+         (ext  (cond
+                 ((= etag 1) (ub:make-maetah (code->sym (cadr ew) *ub-atomics*) (caddr ew) (cadddr ew)))
+                 ((= etag 2) (ub:make-tvetah (cadr ew) (= (caddr ew) 1)))
+                 (else #f))))
+    (ub:make-packet id nth tph btah ext payload ts)))
+
+;; Configuration DSL for static UB systems (replaces UBFM firmware discovery)
+(define (ub:dsl-system name nodes links routes)
+  (hash "kind" "ub-system" "name" name "nodes" nodes "links" links "routes" routes))
+(define (ub:dsl-nodes sys)  (hash-ref sys "nodes" '()))
+(define (ub:dsl-links sys)  (hash-ref sys "links" '()))
+(define (ub:dsl-routes sys) (hash-ref sys "routes" '()))

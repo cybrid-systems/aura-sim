@@ -1,0 +1,153 @@
+;; lib/sim/ub_link.aura — UB Link & Data Link Layer: CBFC (Dedicated/Shared), PFC, 16 VLs, SP & DWRR
+;; Pure Aura, integrates with aura-sim deterministic event/cycle timestamps.
+
+(require "lib/sim/ub_packet" all:)
+
+(export sim:ub-link-info
+        ub:make-link ub:link-enqueue! ub:link-step! ub:link-pop-rx!
+        ub:link-release-credit! ub:link-stats ub:link-set-sched!
+        ub:link-pfc-paused?)
+
+(define (sim:ub-link-info)
+  (list "ub_link" "UB Link + DLL: latency/BW model, CBFC dedicated+shared credits, PFC static/dynamic, 16 VLs, SP/DWRR"))
+
+;; Link state vector:
+;; 1: lat-ns (propagation latency)
+;; 2: bw-bytes-per-ns (bandwidth)
+;; 3: num-vls (1..16)
+;; 4: sched ('sp | 'dwrr)
+;; 5: vl-queues (vector of 16 lists of packets waiting at TX)
+;; 6: ded-credits (vector of 16 ints: per-VL dedicated CBFC credits)
+;; 7: shared-credits (int: shared CBFC credit pool)
+;; 8: dwrr-weights (vector of 16 ints)
+;; 9: dwrr-deficits (vector of 16 ints)
+;; 10: rr-ptr (int)
+;; 11: pfc-thresh (int, per-VL RX occupancy threshold; dynamic scales with free shared pool)
+;; 12: pfc-dynamic? (bool)
+;; 13: in-flight (list of (cons deliver-ts pkt))
+;; 14: rx-buf (vector of 16 lists of delivered packets)
+;; 15: tx-busy-until (int)
+;; 16: stats (hash: sent, delivered, credit_stalls, pfc_pauses, dropped)
+(define (ub:make-link lat-ns bw-bpns num-vls ded-cred shared-cred pfc-thresh pfc-dyn? sched)
+  (let ((vq (make-vector 16 '()))
+        (dc (make-vector 16 ded-cred))
+        (dw (make-vector 16 1))
+        (dd (make-vector 16 0))
+        (rx (make-vector 16 '())))
+    (vector 'ub-link lat-ns bw-bpns (min 16 (max 1 num-vls)) sched
+            vq dc shared-cred dw dd 0 pfc-thresh pfc-dyn? '() rx 0
+            (hash "sent" 0 "delivered" 0 "credit_stalls" 0 "pfc_pauses" 0 "dropped" 0))))
+
+(define (ub:link-set-sched! lnk sched weights)
+  (vector-set! lnk 4 sched)
+  (if (vector? weights) (vector-set! lnk 8 weights) #t))
+
+(define (ub:link-pfc-paused? lnk vl)
+  (let* ((rx-len (length (vector-ref (vector-ref lnk 14) vl)))
+         (base   (vector-ref lnk 11))
+         (dyn?   (vector-ref lnk 12))
+         (shared (vector-ref lnk 7))
+         (eff    (if dyn? (max 1 (+ base (quotient shared 4))) base)))
+    (>= rx-len eff)))
+
+(define (ub:link-enqueue! lnk pkt)
+  (let* ((vl (bitwise-and (ub:nth-vl (ub:pkt-nth pkt)) 15))
+         (vq (vector-ref lnk 5)))
+    (vector-set! vq vl (append (vector-ref vq vl) (list pkt)))
+    #t))
+
+;; Pick next eligible VL (non-empty queue, not PFC-paused, has dedicated or shared CBFC credit)
+(define (pick-vl lnk)
+  (let ((nvls   (vector-ref lnk 3))
+        (sched  (vector-ref lnk 4))
+        (vq     (vector-ref lnk 5))
+        (dc     (vector-ref lnk 6))
+        (shared (vector-ref lnk 7))
+        (dw     (vector-ref lnk 8))
+        (dd     (vector-ref lnk 9))
+        (stats  (vector-ref lnk 16)))
+    (let ((can-send?
+           (lambda (vl)
+             (if (null? (vector-ref vq vl))
+                 #f
+                 (cond
+                   ((ub:link-pfc-paused? lnk vl)
+                    (hash-set! stats "pfc_pauses" (+ (hash-ref stats "pfc_pauses" 0) 1)) #f)
+                   ((and (<= (vector-ref dc vl) 0) (<= shared 0))
+                    (hash-set! stats "credit_stalls" (+ (hash-ref stats "credit_stalls" 0) 1)) #f)
+                   (else #t))))))
+      (if (eq? sched 'sp)
+          ;; Strict Priority: highest VL index first
+          (let lp ((v (- nvls 1)))
+            (cond ((< v 0) -1)
+                  ((can-send? v) v)
+                  (else (lp (- v 1)))))
+          ;; DWRR across VLs
+          (let ((start (vector-ref lnk 10)))
+            (let lp ((k 0))
+              (if (>= k nvls) -1
+                  (let ((v (remainder (+ start k) nvls)))
+                    (if (can-send? v)
+                        (begin
+                          (vector-set! dd v (+ (vector-ref dd v) (vector-ref dw v)))
+                          (if (> (vector-ref dd v) 0)
+                              (begin
+                                (vector-set! dd v (- (vector-ref dd v) 1))
+                                (vector-set! lnk 10 (remainder (+ v 1) nvls))
+                                v)
+                              (lp (+ k 1))))
+                        (lp (+ k 1)))))))))))
+
+;; Advance link to timestamp now-ns: deliver due in-flight packets and transmit next eligible packet
+(define (ub:link-step! lnk now-ns)
+  (let* ((inflight (vector-ref lnk 13))
+         (rx       (vector-ref lnk 14))
+         (stats    (vector-ref lnk 16)))
+    ;; 1. Deliver all in-flight packets with deliver-ts <= now-ns
+    (let lp ((xs inflight) (keep '()))
+      (if (null? xs)
+          (vector-set! lnk 13 (reverse keep))
+          (let* ((item (car xs)) (dts (car item)) (pkt (cdr item)))
+            (if (<= dts now-ns)
+                (let ((vl (bitwise-and (ub:nth-vl (ub:pkt-nth pkt)) 15)))
+                  (vector-set! rx vl (append (vector-ref rx vl) (list pkt)))
+                  (hash-set! stats "delivered" (+ (hash-ref stats "delivered" 0) 1))
+                  (lp (cdr xs) keep))
+                (lp (cdr xs) (cons item keep))))))
+    ;; 2. Transmit if TX serializer is free
+    (if (<= (vector-ref lnk 15) now-ns)
+        (let ((vl (pick-vl lnk)))
+          (if (>= vl 0)
+              (let* ((vq     (vector-ref lnk 5))
+                     (q      (vector-ref vq vl))
+                     (pkt    (car q))
+                     (dc     (vector-ref lnk 6))
+                     (len    (max 1 (ub:nth-len (ub:pkt-nth pkt))))
+                     (bw     (max 1 (vector-ref lnk 2)))
+                     (ser-ns (max 1 (quotient (+ len (- bw 1)) bw)))
+                     (dts    (+ now-ns ser-ns (vector-ref lnk 1))))
+                (vector-set! vq vl (cdr q))
+                ;; Consume dedicated credit first, else shared credit
+                (if (> (vector-ref dc vl) 0)
+                    (vector-set! dc vl (- (vector-ref dc vl) 1))
+                    (vector-set! lnk 7 (- (vector-ref lnk 7) 1)))
+                (vector-set! lnk 15 (+ now-ns ser-ns))
+                (vector-set! lnk 13 (append (vector-ref lnk 13) (list (cons dts pkt))))
+                (hash-set! stats "sent" (+ (hash-ref stats "sent" 0) 1))
+                #t)
+              #f))
+        #f)))
+
+(define (ub:link-pop-rx! lnk vl)
+  (let* ((rx (vector-ref lnk 14))
+         (q  (vector-ref rx vl)))
+    (if (null? q) #f
+        (begin (vector-set! rx vl (cdr q)) (car q)))))
+
+(define (ub:link-release-credit! lnk vl shared?)
+  (if shared?
+      (vector-set! lnk 7 (+ (vector-ref lnk 7) 1))
+      (let ((dc (vector-ref lnk 6)))
+        (vector-set! dc vl (+ (vector-ref dc vl) 1)))))
+
+(define (ub:link-stats lnk) (vector-ref lnk 16))

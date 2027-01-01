@@ -1,0 +1,101 @@
+;; lib/sim/ub_switch.aura — UB Network Layer & Switch: CNA Routing, ECMP, Packet Spraying, Hot-Swappable Policy Slots
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/ub_packet" all:)
+
+(export sim:ub-switch-info
+        ub:make-switch ub:sw-add-route! ub:sw-set-route-policy! ub:sw-set-arb-policy!
+        ub:sw-ingress! ub:sw-step! ub:sw-pop-egress! ub:sw-stats
+        ub:route-ecmp ub:route-spray ub:arb-rr ub:arb-sp)
+
+(define (sim:ub-switch-info)
+  (list "ub_switch" "UB Switch: CNA routing table, ECMP & per-packet spraying, hot-swappable route/arbitration policy slots"))
+
+;; Built-in routing policies: (lambda (sw pkt candidates) -> out-port)
+(define (ub:route-ecmp sw pkt cands)
+  (let* ((nth  (ub:pkt-nth pkt))
+         (tph  (ub:pkt-tph pkt))
+         (h    (bitwise-xor (ub:nth-scna nth) (bitwise-xor (ub:nth-dcna nth) (ub:tph-tpn tph))))
+         (idx  (remainder (abs h) (length cands))))
+    (list-ref cands idx)))
+
+(define (ub:route-spray sw pkt cands)
+  (let* ((ctr (vector-ref sw 8))
+         (idx (remainder ctr (length cands))))
+    (vector-set! sw 8 (+ ctr 1))
+    (list-ref cands idx)))
+
+;; Built-in output port arbitration policies: (lambda (sw port queue) -> (cons pkt rest))
+(define (ub:arb-rr sw port q)
+  (cons (car q) (cdr q)))
+
+(define (ub:arb-sp sw port q)
+  ;; Highest VL first
+  (let lp ((xs q) (best (car q)) (best-vl (ub:nth-vl (ub:pkt-nth (car q)))))
+    (if (null? xs)
+        (cons best (let rm ((ys q) (done #f) (acc '()))
+                     (cond ((null? ys) (reverse acc))
+                           ((and (not done) (eq? (car ys) best)) (rm (cdr ys) #t acc))
+                           (else (rm (cdr ys) done (cons (car ys) acc))))))
+        (let ((v (ub:nth-vl (ub:pkt-nth (car xs)))))
+          (if (> v best-vl) (lp (cdr xs) (car xs) v) (lp (cdr xs) best best-vl))))))
+
+;; Switch vector:
+;; 1: sw-id, 2: num-ports, 3: routes (hash: dcna -> list of out-ports),
+;; 4: in-queues (vec of lists), 5: out-queues (vec of lists),
+;; 6: route-policy, 7: arb-policy, 8: spray-ctr,
+;; 9: stats (hash: forwarded, dropped, port_counts)
+(define (ub:make-switch sw-id num-ports)
+  (vector 'ub-switch sw-id num-ports (hash)
+          (make-vector num-ports '()) (make-vector num-ports '())
+          ub:route-ecmp ub:arb-rr 0
+          (hash "forwarded" 0 "dropped" 0 "port_counts" (make-vector num-ports 0))))
+
+(define (ub:sw-add-route! sw dcna out-ports)
+  (hash-set! (vector-ref sw 3) dcna (if (list? out-ports) out-ports (list out-ports))))
+
+(define (ub:sw-set-route-policy! sw fn) (vector-set! sw 6 fn))
+(define (ub:sw-set-arb-policy!   sw fn) (vector-set! sw 7 fn))
+
+(define (ub:sw-ingress! sw in-port pkt)
+  (let ((iq (vector-ref sw 4)))
+    (vector-set! iq in-port (append (vector-ref iq in-port) (list pkt)))))
+
+(define (ub:sw-step! sw)
+  (let* ((nports (vector-ref sw 2))
+         (routes (vector-ref sw 3))
+         (iq     (vector-ref sw 4))
+         (oq     (vector-ref sw 5))
+         (rpol   (vector-ref sw 6))
+         (stats  (vector-ref sw 9))
+         (pcnts  (hash-ref stats "port_counts" #f)))
+    (let lp ((p 0) (moved 0))
+      (if (>= p nports)
+          moved
+          (let ((q (vector-ref iq p)))
+            (if (null? q)
+                (lp (+ p 1) moved)
+                (let* ((pkt   (car q))
+                       (dcna  (ub:nth-dcna (ub:pkt-nth pkt)))
+                       (cands (hash-ref routes dcna '())))
+                  (vector-set! iq p (cdr q))
+                  (if (null? cands)
+                      (begin
+                        (hash-set! stats "dropped" (+ (hash-ref stats "dropped" 0) 1))
+                        (lp (+ p 1) moved))
+                      (let ((op (rpol sw pkt cands)))
+                        (vector-set! oq op (append (vector-ref oq op) (list pkt)))
+                        (hash-set! stats "forwarded" (+ (hash-ref stats "forwarded" 0) 1))
+                        (vector-set! pcnts op (+ (vector-ref pcnts op) 1))
+                        (lp (+ p 1) (+ moved 1)))))))))))
+
+(define (ub:sw-pop-egress! sw out-port)
+  (let* ((oq   (vector-ref sw 5))
+         (q    (vector-ref oq out-port))
+         (apol (vector-ref sw 7)))
+    (if (null? q) #f
+        (let ((res (apol sw out-port q)))
+          (vector-set! oq out-port (cdr res))
+          (car res)))))
+
+(define (ub:sw-stats sw) (vector-ref sw 9))

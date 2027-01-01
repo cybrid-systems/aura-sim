@@ -1,0 +1,103 @@
+;; tests/test_ub_core.aura — Unit & Integration Tests for M9 UB #61, #62, #63, #64
+(require "lib/sim/test" all:)
+(require "lib/sim/ub_packet" all:)
+(require "lib/sim/ub_link" all:)
+(require "lib/sim/ub_switch" all:)
+(require "lib/sim/ub_transport" all:)
+
+(test:begin "test_ub_core")
+
+;; #61 Packet encode/decode, addresses, extensions (MAETAH/TVETAH), 2-node DSL
+(test:case "ub-packet-encode-decode-and-dsl"
+  (lambda ()
+    (let* ((addr (ub:make-addr 10 1001 4096 42 3735928559))
+           (nth  (ub:make-nth 10 20 3 1 128 2))
+           (tph  (ub:make-tph 'rtph 77 5 #t #f))
+           (btah (ub:make-btah 'mem-atomic 'roi 'so 42 4096 8))
+           (ext  (ub:make-maetah 'fetch-add 1 255))
+           (pkt  (ub:make-packet 1 nth tph btah ext '(1 2 3 4) 100))
+           (dec  (ub:decode-packet (ub:encode-packet pkt)))
+           (sys  (ub:dsl-system "two-node-ub"
+                   (list (list 1 10) (list 2 20))
+                   (list (list 1 2 50 32))
+                   (list (list 10 20 0) (list 20 10 0)))))
+      (test:assert-eq 10 (ub:nth-scna (ub:pkt-nth dec)) "scna roundtrip")
+      (test:assert-eq 20 (ub:nth-dcna (ub:pkt-nth dec)) "dcna roundtrip")
+      (test:assert-eq 3  (ub:nth-vl (ub:pkt-nth dec)) "vl roundtrip")
+      (test:assert-eq 77 (ub:tph-psn (ub:pkt-tph dec)) "psn roundtrip")
+      (test:assert-eq 'mem-atomic (ub:btah-opcode (ub:pkt-btah dec)) "opcode roundtrip")
+      (test:assert-eq 'so (ub:btah-order (ub:pkt-btah dec)) "order roundtrip")
+      (test:assert-eq 'fetch-add (ub:maetah-atomic-op (ub:pkt-ext dec)) "MAETAH roundtrip")
+      (test:assert-eq 2 (length (ub:dsl-nodes sys)) "2-node DSL"))))
+
+;; #62 Link latency/BW, CBFC credit exhaustion -> lossless backpressure, PFC, SP & DWRR, determinism
+(test:case "ub-link-cbfc-pfc-vl-lossless-deterministic"
+  (lambda ()
+    (let ((run-once (lambda ()
+            (let ((lnk (ub:make-link 20 64 4 1 1 4 #t 'sp)))
+              ;; Enqueue 4 packets on VL 0 & VL 2 with only 2 total credits (1 ded + 1 shared)
+              (let lp ((i 0))
+                (when (< i 4)
+                  (ub:link-enqueue! lnk (ub:make-packet i (ub:make-nth 1 2 (if (< i 2) 0 2) 0 128 0)
+                                                        (ub:make-tph 'rtph i 1 #t #f)
+                                                        (ub:make-btah 'mem-wr 'roi 'ro 1 0 64) #f '() 0))
+                  (lp (+ i 1))))
+              (let lp ((t 0) (deliv '()))
+                (if (>= t 200)
+                    (list (length deliv) (hash-ref (ub:link-stats lnk) "credit_stalls" 0) (hash-ref (ub:link-stats lnk) "dropped" 0))
+                    (begin
+                      (ub:link-step! lnk t)
+                      (let ((p2 (ub:link-pop-rx! lnk 2)) (p0 (ub:link-pop-rx! lnk 0)))
+                        (when p2 (ub:link-release-credit! lnk 2 #f))
+                        (when p0 (ub:link-release-credit! lnk 0 #f))
+                        (lp (+ t 5) (append deliv (if p2 (list (ub:pkt-id p2)) '()) (if p0 (list (ub:pkt-id p0)) '())))))))))))
+      (let ((r1 (run-once)) (r2 (run-once)))
+        (test:assert-eq 4 (car r1) "all 4 packets delivered losslessly")
+        (test:assert-true (> (cadr r1) 0) "credit exhaustion stalled TX")
+        (test:assert-eq 0 (caddr r1) "zero packets dropped")
+        (test:assert-eq r1 r2 "deterministic repeat run")))))
+
+;; #63 Multi-switch routing, ECMP & spraying multipath, hot-swappable routing policy
+(test:case "ub-switch-multipath-and-hot-swap"
+  (lambda ()
+    (let ((sw (ub:make-switch 1 4)))
+      (ub:sw-add-route! sw 20 '(1 2))
+      ;; Hot-swap to per-packet spraying and verify traffic splits evenly across ports 1 & 2
+      (ub:sw-set-route-policy! sw ub:route-spray)
+      (let lp ((i 0))
+        (when (< i 8)
+          (ub:sw-ingress! sw 0 (ub:make-packet i (ub:make-nth 10 20 0 0 64 0) (ub:make-tph 'rtph i 1 #t #f) (ub:make-btah 'mem-rd 'roi 'no 1 0 64) #f '() 0))
+          (ub:sw-step! sw)
+          (lp (+ i 1))))
+      (let ((pc (hash-ref (ub:sw-stats sw) "port_counts" #f)))
+        (test:assert-eq 4 (vector-ref pc 1) "spray port 1 got 4 pkts")
+        (test:assert-eq 4 (vector-ref pc 2) "spray port 2 got 4 pkts")))))
+
+;; #64 RTP Go-Back-N retransmit on drop, TP Bypass, ROI/UNO, NO/RO/SO/Fence completion order
+(test:case "ub-rtp-gbn-bypass-and-ta-ordering"
+  (lambda ()
+    (let* ((tx (ub:make-rtp-tx 1 4 50))
+           (rx (ub:make-rtp-rx 'roi))
+           (p0 (ub:rtp-send! tx 1 2 0 (ub:make-btah 'mem-wr 'roi 'ro 1 0 64) #f '() 0 #f))
+           (p1 (ub:rtp-send! tx 1 2 0 (ub:make-btah 'mem-wr 'roi 'ro 1 64 64) #f '() 5 #f))
+           (p2 (ub:rtp-send! tx 1 2 0 (ub:make-btah 'mem-wr 'roi 'ro 1 128 64) #f '() 10 #f))
+           (bp (ub:rtp-send! tx 1 2 0 (ub:make-btah 'mem-rd 'uno 'no 1 0 8) #f '() 12 #t)))
+      ;; Deliver p0, drop p1, deliver p2 -> rx NACKs 0, then timeout triggers Go-Back-N retransmit of p1+p2!
+      (test:assert-eq 'ack (car (ub:rtp-recv! rx p0)) "p0 acked")
+      (ub:rtp-on-ack! tx 0)
+      (test:assert-eq 'nack (car (ub:rtp-recv! rx p2)) "out-of-order p2 nacked")
+      (let ((retx (ub:rtp-check-timeout! tx 100)))
+        (test:assert-eq 2 (length retx) "Go-Back-N retransmits p1 and p2")
+        (for-each (lambda (p) (let ((r (ub:rtp-recv! rx p))) (when (eq? (car r) 'ack) (ub:rtp-on-ack! tx (cdr r))))) retx))
+      (test:assert-eq 3 (hash-ref (ub:rtp-stats tx) "acked" 0) "all 3 packets eventually delivered & acked")
+      (test:assert-true (ub:tph-bypass (ub:pkt-tph bp)) "TP Bypass UTPH flag set")
+      ;; Ordering: tx1(ro), tx2(ro), tx3(fence), tx4(ro). Complete tx2, tx4, tx3, tx1:
+      ;; tx2 retires immediately; tx4 must wait behind tx3(fence); tx3 waits for tx1; when tx1 completes -> tx1, tx3, tx4 retire in order!
+      (let ((ta (ub:make-ta-engine)))
+        (ub:ta-submit! ta 1 'ro) (ub:ta-submit! ta 2 'ro) (ub:ta-submit! ta 3 'fence) (ub:ta-submit! ta 4 'ro)
+        (ub:ta-complete! ta 2) (ub:ta-complete! ta 4) (ub:ta-complete! ta 3)
+        (test:assert-eq '(2) (ub:ta-retired-ids ta) "fence blocks tx3 and tx4 until tx1 finishes")
+        (ub:ta-complete! ta 1)
+        (test:assert-eq '(2 1 3 4) (ub:ta-retired-ids ta) "tx1, fence tx3, tx4 retire in exact spec order")))))
+
+(test:finish)

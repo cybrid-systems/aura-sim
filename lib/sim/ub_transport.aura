@@ -1,0 +1,141 @@
+;; lib/sim/ub_transport.aura — UB Transport & Transaction Layer: RTP (PSN, Timeout, Go-Back-N),
+;; TP Bypass, Service Modes (ROI/ROT/ROL/UNO), Transaction Ordering (NO/RO/SO/Fence), TP Channel & TPG.
+;; Note: TP Channel setup handshake is left unspecified by the public spec; we use a documented
+;; static TPG/TP-Channel binding table.
+
+(require "lib/sim/ub_packet" all:)
+
+(export sim:ub-transport-info
+        ub:make-tpg ub:tpg-add-channel! ub:tpg-pick-channel
+        ub:make-rtp-tx ub:rtp-send! ub:rtp-on-ack! ub:rtp-check-timeout! ub:rtp-stats
+        ub:make-rtp-rx ub:rtp-recv!
+        ub:make-ta-engine ub:ta-submit! ub:ta-complete! ub:ta-retired-ids)
+
+(define (sim:ub-transport-info)
+  (list "ub_transport" "UB Transport/TA: RTP Go-Back-N + PSN + timeout, TP Bypass, ROI/ROT/ROL/UNO, NO/RO/SO/Fence, TPG"))
+
+;; TPG (Transport Group) & TP Channels
+(define (ub:make-tpg tpg-id service-mode)
+  (vector 'ub-tpg tpg-id service-mode '() 0))
+(define (ub:tpg-add-channel! tpg tp-num)
+  (vector-set! tpg 3 (append (vector-ref tpg 3) (list tp-num))))
+(define (ub:tpg-pick-channel tpg)
+  (let* ((chs (vector-ref tpg 3))
+         (idx (remainder (vector-ref tpg 4) (length chs))))
+    (vector-set! tpg 4 (+ (vector-ref tpg 4) 1))
+    (list-ref chs idx)))
+
+;; RTP Sender (Go-Back-N sliding window + timeout retransmission)
+;; 1: tpn, 2: next-psn, 3: base-psn, 4: window, 5: rto-ns,
+;; 6: unacked (list of (list psn send-ts pkt)), 7: stats
+(define (ub:make-rtp-tx tpn window rto-ns)
+  (vector 'ub-rtp-tx tpn 0 0 window rto-ns '()
+          (hash "sent" 0 "retransmits" 0 "acked" 0 "bypass_sent" 0)))
+
+(define (ub:rtp-send! tx scna dcna vl btah ext payload now-ns bypass?)
+  (let ((stats (vector-ref tx 7)))
+    (if bypass?
+        ;; TP Bypass: zero-window low-overhead UTPH path (no PSN tracking / no retransmit)
+        (let* ((nth (ub:make-nth scna dcna vl 0 (max 64 (ub:btah-len btah)) 0))
+               (tph (ub:make-tph 'utph 0 (vector-ref tx 1) #f #t))
+               (pkt (ub:make-packet (hash-ref stats "bypass_sent" 0) nth tph btah ext payload now-ns)))
+          (hash-set! stats "bypass_sent" (+ (hash-ref stats "bypass_sent" 0) 1))
+          pkt)
+        (let ((psn  (vector-ref tx 2))
+              (base (vector-ref tx 3))
+              (win  (vector-ref tx 4)))
+          (if (>= (- psn base) win)
+              #f ;; window full
+              (let* ((nth (ub:make-nth scna dcna vl 0 (max 64 (ub:btah-len btah)) 0))
+                     (tph (ub:make-tph 'rtph psn (vector-ref tx 1) #t #f))
+                     (pkt (ub:make-packet psn nth tph btah ext payload now-ns)))
+                (vector-set! tx 2 (+ psn 1))
+                (vector-set! tx 6 (append (vector-ref tx 6) (list (list psn now-ns pkt))))
+                (hash-set! stats "sent" (+ (hash-ref stats "sent" 0) 1))
+                pkt))))))
+
+(define (ub:rtp-on-ack! tx ack-psn)
+  ;; Cumulative ACK up to ack-psn (inclusive)
+  (let ((stats (vector-ref tx 7)))
+    (if (>= ack-psn (vector-ref tx 3))
+        (let ((newly (+ (- ack-psn (vector-ref tx 3)) 1)))
+          (vector-set! tx 3 (+ ack-psn 1))
+          (vector-set! tx 6 (let lp ((xs (vector-ref tx 6)) (acc '()))
+                              (cond ((null? xs) (reverse acc))
+                                    ((<= (caar xs) ack-psn) (lp (cdr xs) acc))
+                                    (else (lp (cdr xs) (cons (car xs) acc))))))
+          (hash-set! stats "acked" (+ (hash-ref stats "acked" 0) newly))
+          #t)
+        #f)))
+
+(define (ub:rtp-check-timeout! tx now-ns)
+  ;; Go-Back-N: if oldest unacked packet timed out, retransmit ALL unacked packets in window!
+  (let ((unacked (vector-ref tx 6))
+        (rto     (vector-ref tx 5))
+        (stats   (vector-ref tx 7)))
+    (if (null? unacked)
+        '()
+        (let ((oldest-ts (cadar unacked)))
+          (if (>= (- now-ns oldest-ts) rto)
+              (let ((retx (map (lambda (e) (caddr e)) unacked)))
+                (vector-set! tx 6 (map (lambda (e) (list (car e) now-ns (caddr e))) unacked))
+                (hash-set! stats "retransmits" (+ (hash-ref stats "retransmits" 0) (length retx)))
+                retx)
+              '())))))
+
+(define (ub:rtp-stats tx) (vector-ref tx 7))
+
+;; RTP Receiver (in-order PSN check for ROI/ROT/ROL; UNO delivers immediately)
+(define (ub:make-rtp-rx mode)
+  (vector 'ub-rtp-rx mode 0 '()))
+
+(define (ub:rtp-recv! rx pkt)
+  (let* ((mode (vector-ref rx 1))
+         (tph  (ub:pkt-tph pkt))
+         (psn  (ub:tph-psn tph))
+         (exp  (vector-ref rx 2)))
+    (if (or (eq? mode 'uno) (ub:tph-bypass tph))
+        (begin (vector-set! rx 3 (append (vector-ref rx 3) (list pkt))) (cons 'deliver psn))
+        (if (= psn exp)
+            (begin
+              (vector-set! rx 2 (+ exp 1))
+              (vector-set! rx 3 (append (vector-ref rx 3) (list pkt)))
+              (cons 'ack psn))
+            (cons 'nack (- exp 1))))))
+
+;; Transaction Layer Ordering Engine: enforces NO (no order), RO (relaxed order), SO (strong order), FENCE
+;; 1: pending (list of (list tx-id order done?)), 2: retired (list of tx-id in completion order)
+(define (ub:make-ta-engine)
+  (vector 'ub-ta '() '()))
+
+(define (ub:ta-submit! ta tx-id order)
+  (vector-set! ta 1 (append (vector-ref ta 1) (list (list tx-id order #f)))))
+
+(define (ub:ta-complete! ta tx-id)
+  ;; Mark tx-id done, then drain retireable entries according to ordering rules:
+  ;; - NO / RO: may retire out-of-order UNLESS blocked behind an earlier SO or FENCE
+  ;; - SO / FENCE: must wait until ALL earlier transactions have retired!
+  (vector-set! ta 1 (map (lambda (e) (if (= (car e) tx-id) (list (car e) (cadr e) #t) e))
+                         (vector-ref ta 1)))
+  (let lp ((xs (vector-ref ta 1)) (blocked-by-barrier? #f) (earlier-pending? #f) (keep '()) (ret '()))
+    (if (null? xs)
+        (begin
+          (vector-set! ta 1 (reverse keep))
+          (vector-set! ta 2 (append (vector-ref ta 2) (reverse ret)))
+          (reverse ret))
+        (let* ((e   (car xs))
+               (id  (car e))
+               (ord (cadr e))
+               (dn  (caddr e))
+               (is-barrier? (or (eq? ord 'so) (eq? ord 'fence))))
+          (cond
+            ((and dn (not blocked-by-barrier?) (or (not is-barrier?) (not earlier-pending?)))
+             (lp (cdr xs) blocked-by-barrier? earlier-pending? keep (cons id ret)))
+            (else
+             (lp (cdr xs)
+                 (or blocked-by-barrier? is-barrier?)
+                 #t
+                 (cons e keep)
+                 ret)))))))
+
+(define (ub:ta-retired-ids ta) (vector-ref ta 2))
