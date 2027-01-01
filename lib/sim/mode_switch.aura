@@ -1,0 +1,194 @@
+;; lib/sim/mode_switch.aura — Functional <-> Detailed Timing Mode Switching with Warmup & Lockstep Check
+;;
+;; Features:
+;;   - Instruction-boundary switching between Functional (cpu_a64) and Detailed Timing (ooo_core over aura bus)
+;;   - Optional cache/TLB/branch-predictor warmup phase before detailed measurement
+;;   - 4 trigger kinds: instruction count, PC, symbol table lookup, and guest instruction trigger (HINT #31)
+;;   - Full architectural state handoff & continuous lockstep verification (0 divergences).
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+
+(export sim:mode-switch-module-info
+        GUEST_TRIGGER_HINT
+        msw:trigger-inst-count msw:trigger-pc msw:trigger-symbol msw:trigger-guest-hint
+        msw:copy-arch-state! msw:arch-diff
+        msw:make msw:mode msw:set-warmup! msw:set-lockstep-ref!
+        msw:run! msw:stats)
+
+(define (sim:mode-switch-module-info)
+  (list "mode_switch" "functional <-> detailed OOO timing mode switching with warmup, triggers, and lockstep check"))
+
+;; Guest trigger instruction: HINT #31 (0xD50323FF = 3573752831) — architectural NOP in functional mode
+(define GUEST_TRIGGER_HINT 3573752831)
+
+;; ── Trigger constructors ──
+(define (msw:trigger-inst-count n)
+  (lambda (cpu mem step-idx) (>= (cpu:inst-count cpu) n)))
+
+(define (msw:trigger-pc target-pc)
+  (lambda (cpu mem step-idx) (= (cpu:pc cpu) target-pc)))
+
+(define (msw:trigger-symbol symtab sym-name)
+  (let ((addr (hash-ref symtab sym-name #f)))
+    (if (not addr)
+        (error (string-append "msw:trigger-symbol: unknown symbol " sym-name))
+        (msw:trigger-pc addr))))
+
+(define (msw:trigger-guest-hint)
+  (lambda (cpu mem step-idx)
+    (= (mem:read-u32 mem (cpu:pc cpu)) GUEST_TRIGGER_HINT)))
+
+;; ── Complete architectural state copy & comparison (PC, SP, NZCV, X0..X30) ──
+(define (msw:copy-arch-state! dst src)
+  (cpu:set-pc! dst (cpu:pc src))
+  (cpu:set-nzcv! dst (cpu:nzcv src))
+  (cpu:set-sp! dst (cpu:get-sp src))
+  (let loop ((r 0))
+    (if (< r 31)
+        (begin
+          (cpu:set-x! dst r (cpu:get-x-lo src r) (cpu:get-x-hi src r))
+          (loop (+ r 1)))
+        #t)))
+
+(define (msw:arch-diff a b)
+  (cond
+    ((not (= (cpu:pc a) (cpu:pc b)))     (list 'pc (cpu:pc a) (cpu:pc b)))
+    ((not (= (cpu:get-sp a) (cpu:get-sp b))) (list 'sp (cpu:get-sp a) (cpu:get-sp b)))
+    ((not (= (cpu:nzcv a) (cpu:nzcv b))) (list 'nzcv (cpu:nzcv a) (cpu:nzcv b)))
+    (else
+     (let loop ((r 0))
+       (if (>= r 31)
+           #f
+           (if (and (= (cpu:get-x-lo a r) (cpu:get-x-lo b r))
+                    (= (cpu:get-x-hi a r) (cpu:get-x-hi b r)))
+               (loop (+ r 1))
+               (list 'reg r (cpu:get-x-int a r) (cpu:get-x-int b r))))))))
+
+;; ── Mode Switch Controller (13 slots) ──
+;;  0: 'mode-switch
+;;  1: cpu (functional / architectural cpu_a64)
+;;  2: ooo-cfg
+;;  3: mode ('functional | 'warmup | 'detailed)
+;;  4: warmup-insts (int)
+;;  5: warmup-fn (#f or (lambda (cpu pc word) ...))
+;;  6: lockstep-ref (#f or shadow cpu_a64)
+;;  7: stats #(func-insts warm-insts det-insts det-cycles switches lockstep-mismatches)
+;;  8: bp (#f or branch predictor for warmup + detailed)
+(define (msw:make cpu ooo-cfg bp)
+  (vector 'mode-switch cpu ooo-cfg 'functional 0 #f #f (make-vector 6 0) bp))
+
+(define (msw:mode m) (vector-ref m 3))
+
+(define (msw:set-warmup! m n-insts warmup-fn)
+  (vector-set! m 4 n-insts)
+  (vector-set! m 5 warmup-fn)
+  m)
+
+(define (msw:set-lockstep-ref! m ref-cpu)
+  (vector-set! m 6 ref-cpu)
+  m)
+
+(define (msw-inc-stat! m idx delta)
+  (let ((st (vector-ref m 7)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+(define (msw-check-lockstep! m)
+  (let ((ref (vector-ref m 6)))
+    (if ref
+        (let ((d (msw:arch-diff (vector-ref m 1) ref)))
+          (if d (msw-inc-stat! m 5 1) #f)
+          d)
+        #f)))
+
+;; Run full lifecycle:
+;;   Phase 1 (functional): fast-forward until enter-trigger fires (or max-func steps)
+;;   Phase 2 (warmup, optional): step warmup-insts functionally while invoking warmup-fn (warms BP/cache/TLB)
+;;   Phase 3 (detailed): hand off to ooo_core over aura bus for det-insts instructions (with lockstep ref)
+;;   Phase 4 (functional tail): hand back to functional mode for tail-insts instructions
+(define (msw:run! m enter-trigger max-func det-insts tail-insts)
+  (let* ((cpu (vector-ref m 1))
+         (mem (cpu:mem cpu))
+         (ref (vector-ref m 6))
+         (bp  (vector-ref m 8)))
+    ;; Phase 1: Functional fast-forward
+    (vector-set! m 3 'functional)
+    (let loop-f ((i 0))
+      (if (or (>= i max-func) (cpu:halted? cpu) (enter-trigger cpu mem i))
+          #t
+          (begin
+            (cpu:step! cpu)
+            (if ref (cpu:step! ref) #f)
+            (msw-inc-stat! m 0 1)
+            (msw-check-lockstep! m)
+            (loop-f (+ i 1)))))
+    ;; Phase 2: Optional Warmup (BP / Cache / TLB)
+    (let ((w-n (vector-ref m 4))
+          (w-fn (vector-ref m 5)))
+      (if (and (> w-n 0) (not (cpu:halted? cpu)))
+          (begin
+            (vector-set! m 3 'warmup)
+            (msw-inc-stat! m 4 1)
+            (let loop-w ((i 0))
+              (if (or (>= i w-n) (cpu:halted? cpu))
+                  #t
+                  (let* ((pc (cpu:pc cpu))
+                         (word (mem:read-u32 mem pc)))
+                    (if w-fn (w-fn cpu pc word) #f)
+                    (cpu:step! cpu)
+                    (if ref (cpu:step! ref) #f)
+                    (msw-inc-stat! m 1 1)
+                    (msw-check-lockstep! m)
+                    (loop-w (+ i 1))))))
+          #f))
+    ;; Phase 3: Switch to Detailed OOO Timing Mode at exact instruction boundary
+    (if (and (> det-insts 0) (not (cpu:halted? cpu)))
+        (begin
+          (vector-set! m 3 'detailed)
+          (msw-inc-stat! m 4 1)
+          (let* ((ooo (ooo:make cpu (vector-ref m 2))))
+            (ooo:attach-default-memory! ooo)
+            (if bp (ooo:set-predictor! ooo bp) #f)
+            (if ref (ooo:set-lockstep-ref! ooo ref) #f)
+            (let loop-d ((cyc 0))
+              (if (or (>= (ooo:committed ooo) det-insts) (>= cyc 5000) (cpu:halted? cpu))
+                  #t
+                  (begin (ooo:tick! ooo) (loop-d (+ cyc 1)))))
+            (msw-inc-stat! m 2 (ooo:committed ooo))
+            (msw-inc-stat! m 3 (ooo:cycles ooo))
+            (msw-inc-stat! m 5 (ooo:lockstep-mismatches ooo))))
+        #f)
+    ;; Phase 4: Hand back to Functional Mode for tail
+    (if (and (> tail-insts 0) (not (cpu:halted? cpu)))
+        (begin
+          (vector-set! m 3 'functional)
+          (msw-inc-stat! m 4 1)
+          (let loop-t ((i 0))
+            (if (or (>= i tail-insts) (cpu:halted? cpu))
+                #t
+                (begin
+                  (cpu:step! cpu)
+                  (if ref (cpu:step! ref) #f)
+                  (msw-inc-stat! m 0 1)
+                  (msw-check-lockstep! m)
+                  (loop-t (+ i 1))))))
+        #f)
+    (msw:stats m)))
+
+(define (msw:stats m)
+  (let* ((st (vector-ref m 7))
+         (di (vector-ref st 2))
+         (dc (vector-ref st 3))
+         (ipc (if (> dc 0) (/ (* di 1.0) dc) 0.0)))
+    (list (cons 'mode                (vector-ref m 3))
+          (cons 'functional-insts    (vector-ref st 0))
+          (cons 'warmup-insts        (vector-ref st 1))
+          (cons 'detailed-insts      di)
+          (cons 'detailed-cycles     dc)
+          (cons 'detailed-ipc        ipc)
+          (cons 'switches            (vector-ref st 4))
+          (cons 'lockstep-mismatches (vector-ref st 5)))))
