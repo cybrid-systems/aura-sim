@@ -32,4 +32,42 @@
       (test:assert-eq 1 (car (cdr diff)) "first divergence at step 1")
       (test:assert-eq 'x0-lo (car (cdr (cdr diff))) "diverged field is x0-lo"))))
 
+(test:case "trace:qemu-cpu-log-parse-and-diff"
+  (lambda ()
+    ;; Mini QEMU '-d in_asm,cpu,nochain' log for: movz x0, #10; add x0, x0, #5; svc #0
+    (let* ((qlog (string-append
+                   "----------------\n"
+                   "IN: _start\n"
+                   "0x00001000:  d2800140  mov x0, #0xa\n"
+                   "0x00001004:  91001400  add x0, x0, #5\n"
+                   " PC=0000000000001000 X00=0000000000000000 X01=0000000000000000\n"
+                   "X29=0000000000000000 X30=0000000000000000  SP=0000ffff00002000\n"
+                   "PSTATE=40000000 -Z-- EL0t\n"
+                   "----------------\n"
+                   "IN: done\n"
+                   "0x00001008:  d4000001  svc #0\n"
+                   " PC=0000000000001008 X00=000000000000000f X01=0000000000000000\n"
+                   "X29=0000000000000000 X30=0000000000000000  SP=0000ffff00002000\n"
+                   "PSTATE=40000000 -Z-- EL0t\n"))
+           (snaps (trace:parse-qemu-cpu-log qlog))
+           (mem (mem:make))
+           (c (cpu:make mem)))
+      (test:assert-eq 2 (length snaps) "parsed 2 TB snapshots")
+      (mem:write-u32! mem 4096 3531604288)
+      (mem:write-u32! mem 4100 2432701440)
+      (mem:write-u32! mem 4104 3556769793)
+      (cpu:set-pc! c 4096)
+      (cpu:set-sp! c 65536)
+      (let ((res (trace:compare-qemu-tb c snaps 100)))
+        (test:assert-eq 'match (car res) "QEMU TB diff matched")
+        (test:assert-eq 2 (car (cdr res)) "matched 2 TBs"))
+      ;; Inject mismatch in X0 of snapshot 1 -> must report mismatch on (x 0)
+      (vector-set! (vector-ref (car (cdr snaps)) 1) 0 99)
+      (let* ((c2 (cpu:make mem)))
+        (cpu:set-pc! c2 4096)
+        (cpu:set-sp! c2 65536)
+        (let ((res2 (trace:compare-qemu-tb c2 snaps 100)))
+          (test:assert-eq 'mismatch (car res2) "detected injected QEMU mismatch")
+          (test:assert-eq 1 (car (cdr res2)) "first divergence at TB 1"))))))
+
 (test:finish)

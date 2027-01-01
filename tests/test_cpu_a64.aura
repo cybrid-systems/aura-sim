@@ -133,4 +133,19 @@
       (test:assert-true (cpu:halted? cpu) "unhandled svc halts")
       (test:assert-eq 'svc (car (cpu:exception cpu)) "svc exception kind"))))
 
+(test:case "u64:decode-bit-masks-and-shifts-no-overflow"
+  (lambda ()
+    ;; tst x3, #0xcccccccccccccccc: sf=1 n=0 immr=2 imms=57 (esize=4, s=1, r=2)
+    (let ((m (u64:decode-bit-masks 1 0 2 57)))
+      (test:assert-eq 3435973836 (vector-ref m 0) "0xcccccccc lo")
+      (test:assert-eq 3435973836 (vector-ref m 1) "0xcccccccc hi"))
+    ;; lsr w0, w0, #1: sf=0 n=0 immr=1 imms=31 (esize=32, r=1, must not overflow 62-bit fixnum)
+    (let ((m (u64:decode-bit-masks 0 0 1 31)))
+      (test:assert-eq 4294967295 (vector-ref m 0) "wmask=0xffffffff")
+      (test:assert-eq 2147483647 (vector-ref m 2) "tmask=0x7fffffff"))
+    ;; asr x1, x1, #1 on negative 64-bit value (high bit set in hi32)
+    (let ((r (u64:asr 0 2147483648 1)))
+      (test:assert-eq 0 (vector-ref r 0) "asr lo")
+      (test:assert-eq 3221225472 (vector-ref r 1) "asr hi = 0xc0000000"))))
+
 (test:finish)

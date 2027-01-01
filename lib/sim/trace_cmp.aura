@@ -1,12 +1,14 @@
-;; lib/sim/trace_cmp.aura — Execution trace logger & reference log comparator (for QEMU aarch64 diffing)
+;; lib/sim/trace_cmp.aura — Execution trace logger & QEMU aarch64 reference log comparator
 (require "lib/sim/cpu_a64" all:)
+(require "lib/sim/u64" all:)
 
 (export sim:trace-cmp-module-info
         trace:make-logger trace:attach! trace:entries trace:count
-        trace:compare)
+        trace:compare
+        trace:parse-qemu-cpu-log trace:compare-qemu-tb)
 
 (define (sim:trace-cmp-module-info)
-  (list "trace_cmp" "Execution trace logger and reference log comparator"))
+  (list "trace_cmp" "Execution trace logger and QEMU aarch64 reference log comparator"))
 
 ;; Logger vector: #( 'trace-logger rev-entries count )
 (define (trace:make-logger)
@@ -51,3 +53,174 @@
            ((not (= (vector-ref r 5) (vector-ref s 5)))
             (list 'mismatch idx 'nzcv (vector-ref r 5) (vector-ref s 5)))
            (else (loop (cdr rs) (cdr ss) (+ idx 1)))))))))
+
+;; ── QEMU -d in_asm,cpu,nochain log parser & TB-entry comparator ──
+(define (hex-digit-val ch)
+  (let ((c (char->integer ch)))
+    (cond
+      ((and (>= c 48) (<= c 57)) (- c 48))
+      ((and (>= c 97) (<= c 102)) (+ 10 (- c 97)))
+      ((and (>= c 65) (<= c 70)) (+ 10 (- c 65)))
+      (else -1))))
+
+(define (parse-hex-slice s start len)
+  (let loop ((i 0) (acc 0))
+    (if (>= i len) acc
+        (let ((d (hex-digit-val (string-ref s (+ start i)))))
+          (if (< d 0) acc
+              (loop (+ i 1) (+ (* acc 16) d)))))))
+
+(define (parse-hex-u64 s start)
+  (let ((hi (parse-hex-slice s start 8))
+        (lo (parse-hex-slice s (+ start 8) 8)))
+    (vector lo hi)))
+
+(define (str-find-sub s sub start)
+  (let ((n (string-length s))
+        (m (string-length sub)))
+    (let loop ((i start))
+      (cond
+        ((> (+ i m) n) #f)
+        ((string=? (substring s i (+ i m)) sub) i)
+        (else (loop (+ i 1)))))))
+
+(define (split-lines text)
+  (let ((n (string-length text)))
+    (let loop ((i 0) (start 0) (acc '()))
+      (cond
+        ((>= i n)
+         (reverse (if (> i start) (cons (substring text start i) acc) acc)))
+        ((char=? (string-ref text i) #\newline)
+         (loop (+ i 1) (+ i 1) (cons (substring text start i) acc)))
+        (else (loop (+ i 1) start acc))))))
+
+(define (parse-reg-token line key)
+  (let ((pos (str-find-sub line key 0)))
+    (if pos
+        (let ((vstart (+ pos (string-length key))))
+          (if (<= (+ vstart 16) (string-length line))
+              (parse-hex-u64 line vstart)
+              #f))
+        #f)))
+
+(define (line-starts-with? s prefix)
+  (and (>= (string-length s) (string-length prefix))
+       (string=? (substring s 0 (string-length prefix)) prefix)))
+
+;; Parse QEMU '-d in_asm,cpu,nochain' output text into a list of TB-entry state snapshots:
+;; each snapshot is #(pc xregs-lo xregs-hi sp-lo sp-hi nzcv tb-insn-count)
+;; where tb-insn-count is the exact number of instructions in that TB (0 if unknown).
+(define (trace:parse-qemu-cpu-log text)
+  (let ((lines (split-lines text))
+        (tb-lens (make-hash-table)))
+    (let loop ((ls lines) (cur #f) (in-asm #f) (asm-pc #f) (asm-cnt 0) (acc '()))
+      (if (null? ls)
+          (let ((snaps (reverse (if cur (cons cur acc) acc))))
+            (for-each (lambda (sn)
+                        (let ((n (hash-table-ref tb-lens (vector-ref sn 0) 0)))
+                          (vector-set! sn 6 n)))
+                      snaps)
+            snaps)
+          (let ((ln (car ls)))
+            (cond
+              ((line-starts-with? ln "IN:")
+               (when (and asm-pc (> asm-cnt 0))
+                 (hash-table-set! tb-lens asm-pc asm-cnt))
+               (loop (cdr ls) cur #t #f 0 acc))
+              ((and in-asm (line-starts-with? ln "0x"))
+               (let* ((colon (str-find-sub ln ":" 2))
+                      (addr (if colon (parse-hex-slice ln 2 (- colon 2)) 0))
+                      (new-pc (if asm-pc asm-pc addr)))
+                 (loop (cdr ls) cur #t new-pc (+ asm-cnt 1) acc)))
+              ((str-find-sub ln "PC=" 0)
+               (when (and asm-pc (> asm-cnt 0))
+                 (hash-table-set! tb-lens asm-pc asm-cnt))
+               (let* ((pc-pos (str-find-sub ln "PC=" 0))
+                      (pcv (parse-hex-u64 ln (+ pc-pos 3)))
+                      (pc (u64:to-addr (vector-ref pcv 0) (vector-ref pcv 1)))
+                      (xlo (make-vector 31 0))
+                      (xhi (make-vector 31 0))
+                      (snap (vector pc xlo xhi 0 0 0 0))
+                      (x0 (parse-reg-token ln "X00="))
+                      (x1 (parse-reg-token ln "X01=")))
+                 (when x0 (vector-set! xlo 0 (vector-ref x0 0)) (vector-set! xhi 0 (vector-ref x0 1)))
+                 (when x1 (vector-set! xlo 1 (vector-ref x1 0)) (vector-set! xhi 1 (vector-ref x1 1)))
+                 (loop (cdr ls) snap #f #f 0 (if cur (cons cur acc) acc))))
+              ((and cur (str-find-sub ln "PSTATE=" 0))
+               (let* ((ppos (str-find-sub ln "PSTATE=" 0))
+                      (pstate (parse-hex-slice ln (+ ppos 7) 8))
+                      (nzcv (bitwise-and (arithmetic-shift pstate -28) 15)))
+                 (vector-set! cur 5 nzcv)
+                 (loop (cdr ls) cur #f asm-pc asm-cnt acc)))
+              (cur
+               (let ((xlo (vector-ref cur 1))
+                     (xhi (vector-ref cur 2)))
+                 (let rloop ((r 2))
+                   (when (< r 31)
+                     (let* ((tag (string-append (if (< r 10) "X0" "X") (number->string r) "="))
+                            (v (parse-reg-token ln tag)))
+                       (when v
+                         (vector-set! xlo r (vector-ref v 0))
+                         (vector-set! xhi r (vector-ref v 1))))
+                     (rloop (+ r 1))))
+                 (let ((spv (parse-reg-token ln "SP=")))
+                   (when spv
+                     (vector-set! cur 3 (vector-ref spv 0))
+                     (vector-set! cur 4 (vector-ref spv 1)))))
+               (loop (cdr ls) cur #f asm-pc asm-cnt acc))
+              (else
+               (when (and asm-pc (> asm-cnt 0))
+                 (hash-table-set! tb-lens asm-pc asm-cnt))
+               (loop (cdr ls) cur #f #f 0 acc))))))))
+
+;; Compare cpu state against every QEMU TB-entry snapshot using exact TB instruction counts.
+;; Compares PC, X0..X28, X30, SP-delta (relative to initial SP), and NZCV at every TB boundary.
+;; Returns (list 'match matched-tbs total-steps) or (list 'mismatch tb-idx step pc field ref sim).
+(define (trace:compare-qemu-tb cpu qemu-snaps max-steps)
+  (if (null? qemu-snaps)
+      (list 'match 0 0)
+      (let* ((q0 (car qemu-snaps))
+             (q-sp0 (u64:to-addr (vector-ref q0 3) (vector-ref q0 4)))
+             (s-sp0 (cpu:get-sp cpu)))
+        (cpu:set-nzcv! cpu (vector-ref q0 5))
+        (let loop ((snaps qemu-snaps) (tb-idx 0) (steps 0))
+          (if (null? snaps)
+              (list 'match tb-idx steps)
+              (let* ((q (car snaps))
+                     (qpc (vector-ref q 0))
+                     (qxlo (vector-ref q 1))
+                     (qxhi (vector-ref q 2))
+                     (qsp (u64:to-addr (vector-ref q 3) (vector-ref q 4)))
+                     (qnzcv (vector-ref q 5))
+                     (tb-len (vector-ref q 6)))
+                (if (not (= (cpu:pc cpu) qpc))
+                    (list 'mismatch tb-idx steps (cpu:pc cpu) 'pc qpc (cpu:pc cpu))
+                    (let check-regs ((r 0))
+                      (cond
+                        ((= r 31)
+                         (let ((q-sp-d (- qsp q-sp0))
+                               (s-sp-d (- (cpu:get-sp cpu) s-sp0)))
+                           (cond
+                             ((not (= q-sp-d s-sp-d))
+                              (list 'mismatch tb-idx steps qpc 'sp-delta q-sp-d s-sp-d))
+                             ((not (= qnzcv (cpu:nzcv cpu)))
+                              (list 'mismatch tb-idx steps qpc 'nzcv qnzcv (cpu:nzcv cpu)))
+                             (else
+                              ;; Execute this TB's exact instruction count
+                              (let ((n-to-step (if (> tb-len 0) tb-len 1)))
+                                (let step-tb ((k 0) (st steps))
+                                  (if (or (>= k n-to-step) (>= st max-steps) (cpu:halted? cpu))
+                                      (loop (cdr snaps) (+ tb-idx 1) st)
+                                      (begin
+                                        (cpu:step! cpu)
+                                        (step-tb (+ k 1) (+ st 1))))))))))
+                        ((= r 29) (check-regs (+ r 1)))
+                        (else
+                         (let ((rlo (vector-ref qxlo r))
+                               (rhi (vector-ref qxhi r))
+                               (slo (cpu:get-x-lo cpu r))
+                               (shi (cpu:get-x-hi cpu r)))
+                           (if (and (= rlo slo) (= rhi shi))
+                               (check-regs (+ r 1))
+                               (list 'mismatch tb-idx steps qpc (list 'x r)
+                                     (list rlo rhi) (list slo shi))))))))))))))

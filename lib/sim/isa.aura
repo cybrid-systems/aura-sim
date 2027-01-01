@@ -294,6 +294,29 @@
     ((eq? c 'ins-imm5-valid)
      (let ((imm5 (isa-extract word 20 5)))
        (not (= (bitwise-and imm5 15) 0))))
+    ((eq? c 'ext-imm4-valid)
+     (let ((q (isa-extract word 30 1))
+           (imm4 (isa-extract word 14 4)))
+       (or (= q 1) (< imm4 8))))
+    ((eq? c 'shrn-immh-valid)
+     (let ((immh (isa-extract word 22 4)))
+       (or (= immh 1) (= immh 2) (= immh 4))))
+    ((eq? c 'ld1-1reg-valid)
+     (let ((q (isa-extract word 30 1))
+           (sz (isa-extract word 11 2)))
+       (not (and (= q 0) (= sz 3)))))
+    ((eq? c 'movi-valid)
+     (let ((q (isa-extract word 30 1))
+           (op (isa-extract word 29 1))
+           (cmode (isa-extract word 15 4)))
+       (or (and (= op 0)
+                (or (= cmode 0) (= cmode 2) (= cmode 4) (= cmode 6)
+                    (= cmode 8) (= cmode 10) (= cmode 12) (= cmode 13) (= cmode 14)))
+           (and (= op 1) (= cmode 14) (= q 1)))))
+    ((eq? c 'mvni-valid)
+     (let ((cmode (isa-extract word 15 4)))
+       (or (= cmode 0) (= cmode 2) (= cmode 4) (= cmode 6)
+           (= cmode 8) (= cmode 10) (= cmode 12) (= cmode 13))))
     (else #t)))
 
 (define (isa-constraints-ok? word cs)
@@ -491,6 +514,9 @@
 (definst sevl
   (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000101 7) (11111 5))
   (asm "sevl") (class system) (semantics a64-sevl))
+(definst hint
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (crm 4) (op2 3) (11111 5))
+  (asm "hint") (class system) (semantics a64-nop))
 (definst clrex
   (encoding (1101010100 10) (0 1) (00011 5) (0011 4) (crm 4) (010 3) (11111 5))
   (asm "clrex") (class system) (semantics a64-clrex))
@@ -1188,3 +1214,74 @@
   (encoding (0 1) (q 1) (1 1) (01110 5) (0 1) (sz 1) (1 1) (rm 5) (11111 5) (1 1) (rn 5) (rd 5))
   (asm "fdiv") (class simd) (semantics a64-fdiv-vec)
   (constraint vec-fp-valid))
+
+;; Additional SIMD instructions used by glibc/CoreMark (string/memcpy/memset)
+(definst movi-vec
+  (encoding (0 1) (q 1) (op 1) (0111100000 10) (abc 3) (cmode 4) (0 1) (1 1) (defgh 5) (rd 5))
+  (asm "movi") (class simd) (semantics a64-movi-vec)
+  (constraint movi-valid))
+(definst mvni-vec
+  (encoding (0 1) (q 1) (1 1) (0111100000 10) (abc 3) (cmode 4) (0 1) (1 1) (defgh 5) (rd 5))
+  (asm "mvni") (class simd) (semantics a64-movi-vec)
+  (constraint mvni-valid))
+(definst ext-vec
+  (encoding (0 1) (q 1) (101110 6) (00 2) (0 1) (rm 5) (0 1) (imm4 4) (0 1) (rn 5) (rd 5))
+  (asm "ext") (class simd) (semantics a64-ext-vec)
+  (constraint ext-imm4-valid))
+(definst cmeq-zero-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (size 2) (10000 5) (01001 5) (10 2) (rn 5) (rd 5))
+  (asm "cmeq") (class simd) (semantics a64-cmeq-zero-vec)
+  (constraint vec-addsub-valid))
+(definst cmeq-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (size 2) (1 1) (rm 5) (10001 5) (1 1) (rn 5) (rd 5))
+  (asm "cmeq") (class simd) (semantics a64-cmeq-vec)
+  (constraint vec-addsub-valid))
+(definst cmhs-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (size 2) (1 1) (rm 5) (00111 5) (1 1) (rn 5) (rd 5))
+  (asm "cmhs") (class simd) (semantics a64-cmhs-vec)
+  (constraint vec-addsub-valid))
+(definst addp-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (size 2) (1 1) (rm 5) (10111 5) (1 1) (rn 5) (rd 5))
+  (asm "addp") (class simd) (semantics a64-addp-vec)
+  (constraint vec-addsub-valid))
+(definst umaxp-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (size 2) (1 1) (rm 5) (10100 5) (1 1) (rn 5) (rd 5))
+  (asm "umaxp") (class simd) (semantics a64-umaxp-vec)
+  (constraint vec-size-not-3))
+(definst uminp-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (size 2) (1 1) (rm 5) (10101 5) (1 1) (rn 5) (rd 5))
+  (asm "uminp") (class simd) (semantics a64-uminp-vec)
+  (constraint vec-size-not-3))
+(definst bit-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (10 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "bit") (class simd) (semantics a64-bit-vec))
+(definst bsl-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (01 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "bsl") (class simd) (semantics a64-bsl-vec))
+(definst bif-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (11 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "bif") (class simd) (semantics a64-bif-vec))
+(definst shrn-vec
+  (encoding (0 1) (0 1) (0 1) (011110 6) (immh 4) (immb 3) (100001 6) (rn 5) (rd 5))
+  (asm "shrn") (class simd) (semantics a64-shrn-vec)
+  (constraint shrn-immh-valid))
+(definst shrn2-vec
+  (encoding (0 1) (1 1) (0 1) (011110 6) (immh 4) (immb 3) (100001 6) (rn 5) (rd 5))
+  (asm "shrn2") (class simd) (semantics a64-shrn-vec)
+  (constraint shrn-immh-valid))
+(definst addhn-vec
+  (encoding (0 1) (0 1) (0 1) (01110 5) (size 2) (1 1) (rm 5) (01000 5) (0 1) (rn 5) (rd 5))
+  (asm "addhn") (class simd) (semantics a64-addhn-vec)
+  (constraint vec-size-not-3))
+(definst addhn2-vec
+  (encoding (0 1) (1 1) (0 1) (01110 5) (size 2) (1 1) (rm 5) (01000 5) (0 1) (rn 5) (rd 5))
+  (asm "addhn2") (class simd) (semantics a64-addhn-vec)
+  (constraint vec-size-not-3))
+(definst ld1-1reg
+  (encoding (0 1) (q 1) (0011000 7) (1 1) (000000 6) (0111 4) (size 2) (rn 5) (rt 5))
+  (asm "ld1") (class simd) (semantics a64-ld1-1reg)
+  (constraint ld1-1reg-valid))
+(definst ld1-1reg-post
+  (encoding (0 1) (q 1) (0011001 7) (1 1) (0 1) (rm 5) (0111 4) (size 2) (rn 5) (rt 5))
+  (asm "ld1") (class simd) (semantics a64-ld1-1reg-post)
+  (constraint ld1-1reg-valid))

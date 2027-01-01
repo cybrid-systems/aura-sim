@@ -93,7 +93,7 @@
                 ((= ptype *pt-phdr*)
                  (loop (+ i 1) max-end p-vaddr))
                 ((= ptype *pt-load*)
-                 (if (> (+ p-offset p-filesz) n)
+                 (if (and (> p-filesz 0) (> (+ p-offset p-filesz) n))
                      (error "elf:load: PT_LOAD segment exceeds file size" i)
                      #f)
                  (if (> p-filesz 0)

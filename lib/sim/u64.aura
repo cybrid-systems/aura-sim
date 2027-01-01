@@ -73,11 +73,13 @@
          (v (if (and (= sa sb) (not (= sa sr))) 1 0)))
     (vector r-lo r-hi (bitwise-ior (bitwise-ior n z) (bitwise-ior c v)))))
 
-;; ── 32-bit shifts ──
+;; ── 32-bit shifts (safe for 61-bit fixnums: mask before left-shift so result < 2^32) ──
+(define (u64-lshift32-safe u s)
+  (if (= s 0) (bitwise-and u 4294967295)
+      (arithmetic-shift (bitwise-and u (- (arithmetic-shift 1 (- 32 s)) 1)) s)))
+
 (define (u64:lsl32 v sh)
-  (let ((s (bitwise-and sh 31)))
-    (if (= s 0) (bitwise-and v 4294967295)
-        (bitwise-and (arithmetic-shift (bitwise-and v 4294967295) s) 4294967295))))
+  (u64-lshift32-safe v (bitwise-and sh 31)))
 
 (define (u64:lsr32 v sh)
   (let ((s (bitwise-and sh 31)))
@@ -97,7 +99,7 @@
         (u (bitwise-and v 4294967295)))
     (if (= s 0) u
         (bitwise-ior (arithmetic-shift u (- s))
-                     (bitwise-and (arithmetic-shift u (- 32 s)) 4294967295)))))
+                     (u64-lshift32-safe u (- 32 s))))))
 
 ;; ── 64-bit shifts (return #(lo hi)) ──
 (define (u64:lsl lo hi sh)
@@ -107,12 +109,11 @@
     (cond
       ((= s 0) (vector ulo uhi))
       ((< s 32)
-       (vector (bitwise-and (arithmetic-shift ulo s) 4294967295)
-               (bitwise-and (bitwise-ior (arithmetic-shift uhi s)
-                                         (arithmetic-shift ulo (- s 32)))
-                            4294967295)))
+       (vector (u64-lshift32-safe ulo s)
+               (bitwise-ior (u64-lshift32-safe uhi s)
+                            (arithmetic-shift ulo (- s 32)))))
       (else
-       (vector 0 (bitwise-and (arithmetic-shift ulo (- s 32)) 4294967295))))))
+       (vector 0 (u64-lshift32-safe ulo (- s 32)))))))
 
 (define (u64:lsr lo hi sh)
   (let ((s (bitwise-and sh 63))
@@ -121,9 +122,8 @@
     (cond
       ((= s 0) (vector ulo uhi))
       ((< s 32)
-       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
-                                         (arithmetic-shift uhi (- 32 s)))
-                            4294967295)
+       (vector (bitwise-ior (arithmetic-shift ulo (- s))
+                            (u64-lshift32-safe uhi (- 32 s)))
                (arithmetic-shift uhi (- s))))
       (else
        (vector (arithmetic-shift uhi (- 32 s)) 0)))))
@@ -135,9 +135,8 @@
     (cond
       ((= s 0) (vector ulo uhi))
       ((< s 32)
-       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
-                                         (arithmetic-shift uhi (- 32 s)))
-                            4294967295)
+       (vector (bitwise-ior (arithmetic-shift ulo (- s))
+                            (u64-lshift32-safe uhi (- 32 s)))
                (u64:asr32 uhi s)))
       (else
        (let ((sign-hi (if (>= uhi 2147483648) 4294967295 0)))
@@ -150,21 +149,17 @@
     (cond
       ((= s 0) (vector ulo uhi))
       ((< s 32)
-       (vector (bitwise-and (bitwise-ior (arithmetic-shift ulo (- s))
-                                         (arithmetic-shift uhi (- 32 s)))
-                            4294967295)
-               (bitwise-and (bitwise-ior (arithmetic-shift uhi (- s))
-                                         (arithmetic-shift ulo (- 32 s)))
-                            4294967295)))
+       (vector (bitwise-ior (arithmetic-shift ulo (- s))
+                            (u64-lshift32-safe uhi (- 32 s)))
+               (bitwise-ior (arithmetic-shift uhi (- s))
+                            (u64-lshift32-safe ulo (- 32 s)))))
       ((= s 32) (vector uhi ulo))
       (else
        (let ((r (- s 32)))
-         (vector (bitwise-and (bitwise-ior (arithmetic-shift uhi (- r))
-                                           (arithmetic-shift ulo (- 32 r)))
-                              4294967295)
-                 (bitwise-and (bitwise-ior (arithmetic-shift ulo (- r))
-                                           (arithmetic-shift uhi (- 32 r)))
-                              4294967295)))))))
+         (vector (bitwise-ior (arithmetic-shift uhi (- r))
+                              (u64-lshift32-safe ulo (- 32 r)))
+                 (bitwise-ior (arithmetic-shift ulo (- r))
+                              (u64-lshift32-safe uhi (- 32 r)))))))))
 
 ;; Sign-extend an unsigned immediate of width bits (bits <= 32) to signed fixnum
 (define (u64:sign-extend-imm val bits)
@@ -237,8 +232,8 @@
                       (rot (if (= r 0) ones
                                (bitwise-and
                                  (bitwise-ior (arithmetic-shift ones (- r))
-                                              (arithmetic-shift ones (- esize r)))
-                                 levels))))
+                                              (arithmetic-shift (bitwise-and ones (- (arithmetic-shift 1 r) 1)) (- esize r)))
+                                 (- (arithmetic-shift 1 esize) 1)))))
                  (u64-replicate-esize rot esize))))
          (tvec
            (if (= esize 64)
