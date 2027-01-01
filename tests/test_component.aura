@@ -1,0 +1,90 @@
+;; tests/test_component.aura — 组件模型、组件树、生命周期顺序与策略插槽测试
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+
+(test:begin "component")
+
+(test:case "lifecycle-order-and-tree-propagation"
+  (lambda ()
+    (sim:reset! 1)
+    (let ((events '())
+          (sys (comp:make "sys" 'system (hash) '(read)))
+          (core (comp:make "core0" 'core (hash "width" 4) '()))
+          (l1d (comp:make "l1d" 'cache (hash "ways" 8) '())))
+      (comp:add-child! sys core)
+      (comp:add-child! core l1d)
+      (test:assert-eq '("sys" "sys.core0" "sys.core0.l1d")
+                      (comp:tree-paths sys)
+                      "hierarchical tree paths")
+      (test:assert-eq l1d (comp:find sys "sys.core0.l1d") "comp:find locates nested child")
+      (define (attach-logger c)
+        (let ((p (comp:path c)))
+          (comp:set-hooks! c
+            (lambda (x) (set! events (cons (list 'init p) events)))
+            (lambda (x) (set! events (cons (list 'startup p) events)))
+            (lambda (x) (set! events (cons (list 'pause p) events)))
+            (lambda (x) (set! events (cons (list 'resume p) events)))
+            (lambda (x) (set! events (cons (list 'drain p) events)))
+            (lambda (x) (set! events (cons (list 'finish p) events))))))
+      (comp:walk sys attach-logger)
+      ;; Cannot init before connect
+      (test:assert-error (lambda () (comp:init! sys)) "init before connect rejected")
+      (comp:mark-connected! sys)
+      (comp:init! sys)
+      ;; Params are read-only after init
+      (test:assert-error (lambda () (comp:set-param! core "width" 8)) "param mutation after init rejected")
+      (comp:startup! sys)
+      (comp:pause! sys)
+      (comp:resume! sys)
+      (comp:drain! sys)
+      (comp:finish! sys)
+      (test:assert-eq 'finished (comp:lifecycle-state l1d) "leaf finished")
+      (test:assert-eq
+        '((init "sys") (init "sys.core0") (init "sys.core0.l1d")
+          (startup "sys") (startup "sys.core0") (startup "sys.core0.l1d")
+          (pause "sys.core0.l1d") (pause "sys.core0") (pause "sys")
+          (resume "sys") (resume "sys.core0") (resume "sys.core0.l1d")
+          (drain "sys.core0.l1d") (drain "sys.core0") (drain "sys")
+          (finish "sys.core0.l1d") (finish "sys.core0") (finish "sys"))
+        (reverse events)
+        "pre-order init/startup/resume and post-order pause/drain/finish"))))
+
+(test:case "policy-slot-swap-and-contract-check"
+  (lambda ()
+    (sim:reset! 1)
+    (let ((l1d (comp:make "l1d" 'cache (hash "ways" 4) '())))
+      ;; Contract: victim(set-state, ways) -> integer in [0, ways)
+      (define (victim-contract fn)
+        (let ((w (fn '(0 1 2 3) 4)))
+          (and (number? w) (>= w 0) (< w 4))))
+      (define (lru-victim st ways) (car st))
+      (define (mru-victim st ways) (- ways 1))
+      (define (bad-arity-victim st) 0)
+      (define (bad-range-victim st ways) 99)
+
+      (comp:define-policy-slot! l1d "replacement" 2 victim-contract lru-victim)
+      (test:assert-eq 0 (comp:call-policy l1d "replacement" (list '(0 1 2 3) 4)) "default LRU works")
+
+      ;; Valid hot swap
+      (comp:swap-policy! l1d "replacement" mru-victim #f)
+      (test:assert-eq 3 (comp:call-policy l1d "replacement" (list '(0 1 2 3) 4)) "swapped to MRU")
+      (test:assert-eq 1 (length (comp:swap-history l1d)) "swap marker recorded")
+
+      ;; Invalid arity rejected & previous impl preserved
+      (test:assert-error
+        (lambda () (comp:swap-policy! l1d "replacement" bad-arity-victim #f))
+        "wrong arity rejected")
+      (test:assert-eq 3 (comp:call-policy l1d "replacement" (list '(0 1 2 3) 4)) "rolled back after arity error")
+
+      ;; Out-of-range return rejected & previous impl preserved
+      (test:assert-error
+        (lambda () (comp:swap-policy! l1d "replacement" bad-range-victim #f))
+        "out-of-range return rejected")
+      (test:assert-error
+        (lambda () (comp:swap-policy! l1d "replacement" 42 #f))
+        "non-procedure rejected")
+      (test:assert-eq 3 (comp:call-policy l1d "replacement" (list '(0 1 2 3) 4)) "still MRU after failed swaps"))))
+
+(test:finish)

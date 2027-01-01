@@ -1,5 +1,314 @@
-;; lib/sim/component.aura — component model and lifecycle
-(export sim:component-module-info)
+;; lib/sim/component.aura — 组件模型、组件树、生命周期状态机与策略插槽
+;;
+;; 性能与确定性设计：
+;;   - 组件与策略插槽均采用定长 vector 表示
+;;   - 子组件、端口、策略插槽同时保留有序列表，遍历严格按声明顺序，绝不依赖哈希遍历顺序
+;;   - 策略插槽返回直接可调用过程，支持热替换前后的签名/契约检查与失败回滚
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(export sim:component-module-info
+        comp:make comp:component?
+        comp:name comp:type comp:path comp:lifecycle-state
+        comp:params comp:param comp:set-param!
+        comp:state comp:set-state!
+        comp:capabilities comp:ports comp:add-port! comp:port
+        comp:children comp:parent comp:add-child!
+        comp:walk comp:walk-post comp:find comp:tree-paths
+        comp:set-hooks!
+        comp:mark-connected! comp:init! comp:startup!
+        comp:pause! comp:resume! comp:drain! comp:finish!
+        comp:define-policy-slot! comp:get-policy comp:call-policy
+        comp:swap-policy! comp:swap-history
+        comp:stats-table comp:set-stats-table!)
 
 (define (sim:component-module-info)
-  (list "component" "component model and lifecycle"))
+  (list "component" "component model, hierarchy, lifecycle and policy slots"))
+
+;; ── Component vector layout (15 slots) ──
+;;  0: 'sim-comp
+;;  1: name (string)
+;;  2: type (symbol)
+;;  3: path (string, updated on add-child!)
+;;  4: lifecycle-state ('declared|'connected|'initialized|'running|'paused|'draining|'finished)
+;;  5: params (hash)
+;;  6: ports-hash (name -> port)
+;;  7: ports-order (list of port names, insertion order)
+;;  8: state (hash or arbitrary user state)
+;;  9: hooks (vector: #(init startup pause resume drain finish))
+;; 10: policy-slots (hash: slot-name -> #(sim-slot name arity contract-fn impl swap-count))
+;; 11: swap-history (list of (tick slot-name swap-count))
+;; 12: capabilities (list of symbols)
+;; 13: children (list of child components, stored in reverse and reversed on walk or appended)
+;; 14: parent (#f or parent comp)
+;; 15: stats-table (#f or stats registry ref)
+
+(define (comp:make name type params capabilities)
+  (let ((c (make-vector 16 #f)))
+    (vector-set! c 0 'sim-comp)
+    (vector-set! c 1 name)
+    (vector-set! c 2 type)
+    (vector-set! c 3 name)
+    (vector-set! c 4 'declared)
+    (vector-set! c 5 (if params params (hash)))
+    (vector-set! c 6 (hash))
+    (vector-set! c 7 '())
+    (vector-set! c 8 (hash))
+    (vector-set! c 9 (make-vector 6 #f))
+    (vector-set! c 10 (hash))
+    (vector-set! c 11 '())
+    (vector-set! c 12 (if capabilities capabilities '()))
+    (vector-set! c 13 '())
+    (vector-set! c 14 #f)
+    (vector-set! c 15 #f)
+    c))
+
+(define (comp:component? x)
+  (and (vector? x) (= (vector-length x) 16) (eq? (vector-ref x 0) 'sim-comp)))
+
+(define (comp:name c) (vector-ref c 1))
+(define (comp:type c) (vector-ref c 2))
+(define (comp:path c) (vector-ref c 3))
+(define (comp:lifecycle-state c) (vector-ref c 4))
+(define (comp:params c) (vector-ref c 5))
+(define (comp:param c k default) (hash-ref (vector-ref c 5) k default))
+(define (comp:set-param! c k v)
+  (if (not (or (eq? (vector-ref c 4) 'declared) (eq? (vector-ref c 4) 'connected)))
+      (error (string-append "comp:set-param! (" (comp:path c) "): params are read-only after init"))
+      (begin
+        (hash-set! (vector-ref c 5) k v)
+        v)))
+
+(define (comp:state c) (vector-ref c 8))
+(define (comp:set-state! c s) (vector-set! c 8 s) s)
+(define (comp:capabilities c) (vector-ref c 12))
+(define (comp:stats-table c) (vector-ref c 15))
+(define (comp:set-stats-table! c st) (vector-set! c 15 st) st)
+
+;; ── Ports ──
+(define (comp:add-port! c port-name port)
+  (hash-set! (vector-ref c 6) port-name port)
+  (vector-set! c 7 (append (vector-ref c 7) (list port-name)))
+  port)
+
+(define (comp:port c port-name)
+  (let ((p (hash-ref (vector-ref c 6) port-name #f)))
+    (if p
+        p
+        (error (string-append "comp:port: unknown port '" port-name "' on " (comp:path c))))))
+
+(define (comp:ports c)
+  (map (lambda (n) (hash-ref (vector-ref c 6) n)) (vector-ref c 7)))
+
+;; ── Tree hierarchy ──
+(define (comp-update-paths! c prefix)
+  (let ((new-path (if (string=? prefix "")
+                      (vector-ref c 1)
+                      (string-append prefix "." (vector-ref c 1)))))
+    (vector-set! c 3 new-path)
+    (let ((kids (vector-ref c 13)))
+      (while (pair? kids)
+        (comp-update-paths! (car kids) new-path)
+        (set! kids (cdr kids))))))
+
+(define (comp:add-child! parent child)
+  (if (vector-ref child 14)
+      (error (string-append "comp:add-child!: " (comp:name child) " already has a parent"))
+      '())
+  (vector-set! child 14 parent)
+  (vector-set! parent 13 (append (vector-ref parent 13) (list child)))
+  (comp-update-paths! child (vector-ref parent 3))
+  child)
+
+(define (comp:children c) (vector-ref c 13))
+(define (comp:parent c) (vector-ref c 14))
+
+;; Deterministic pre-order walk
+(define (comp:walk root fn)
+  (fn root)
+  (let ((kids (vector-ref root 13)))
+    (while (pair? kids)
+      (comp:walk (car kids) fn)
+      (set! kids (cdr kids))))
+  #t)
+
+;; Deterministic post-order walk (leaves first)
+(define (comp:walk-post root fn)
+  (let ((kids (vector-ref root 13)))
+    (while (pair? kids)
+      (comp:walk-post (car kids) fn)
+      (set! kids (cdr kids))))
+  (fn root)
+  #t)
+
+(define (comp:tree-paths root)
+  (let ((out '()))
+    (comp:walk root (lambda (c) (set! out (cons (comp:path c) out))))
+    (reverse out)))
+
+(define (comp:find root target-path)
+  (let ((found #f))
+    (comp:walk root
+      (lambda (c)
+        (if (and (not found) (string=? (comp:path c) target-path))
+            (set! found c)
+            '())))
+    found))
+
+;; ── Lifecycle hooks & strict state machine ──
+;; hooks: #(init startup pause resume drain finish)
+(define (comp:set-hooks! c init-fn startup-fn pause-fn resume-fn drain-fn finish-fn)
+  (let ((h (vector-ref c 9)))
+    (vector-set! h 0 init-fn)
+    (vector-set! h 1 startup-fn)
+    (vector-set! h 2 pause-fn)
+    (vector-set! h 3 resume-fn)
+    (vector-set! h 4 drain-fn)
+    (vector-set! h 5 finish-fn)
+    c))
+
+(define (comp-expect-state! c expected action)
+  (let ((cur (vector-ref c 4)))
+    (if (not (eq? cur expected))
+        (error (string-append "lifecycle error on " (comp:path c) ": cannot " action
+                              " from state '" (symbol->string cur)
+                              "' (expected '" (symbol->string expected) "')"))
+        #t)))
+
+(define (comp:mark-connected! root)
+  (comp:walk root
+    (lambda (c)
+      (comp-expect-state! c 'declared "connect")
+      (vector-set! c 4 'connected)))
+  #t)
+
+(define (comp:init! root)
+  (comp:walk root
+    (lambda (c)
+      (comp-expect-state! c 'connected "init")
+      (let ((fn (vector-ref (vector-ref c 9) 0)))
+        (if fn (fn c) '()))
+      (vector-set! c 4 'initialized)))
+  #t)
+
+(define (comp:startup! root)
+  (comp:walk root
+    (lambda (c)
+      (comp-expect-state! c 'initialized "startup")
+      (vector-set! c 4 'running)
+      (let ((fn (vector-ref (vector-ref c 9) 1)))
+        (if fn (fn c) '()))))
+  #t)
+
+(define (comp:pause! root)
+  (comp:walk-post root
+    (lambda (c)
+      (comp-expect-state! c 'running "pause")
+      (let ((fn (vector-ref (vector-ref c 9) 2)))
+        (if fn (fn c) '()))
+      (vector-set! c 4 'paused)))
+  #t)
+
+(define (comp:resume! root)
+  (comp:walk root
+    (lambda (c)
+      (comp-expect-state! c 'paused "resume")
+      (vector-set! c 4 'running)
+      (let ((fn (vector-ref (vector-ref c 9) 3)))
+        (if fn (fn c) '()))))
+  #t)
+
+(define (comp:drain! root)
+  (comp:walk-post root
+    (lambda (c)
+      (let ((cur (vector-ref c 4)))
+        (if (not (or (eq? cur 'running) (eq? cur 'paused)))
+            (error (string-append "lifecycle error on " (comp:path c)
+                                  ": cannot drain from state '" (symbol->string cur) "'"))
+            '()))
+      (vector-set! c 4 'draining)
+      (let ((fn (vector-ref (vector-ref c 9) 4)))
+        (if fn (fn c) '()))))
+  #t)
+
+(define (comp:finish! root)
+  (comp:walk-post root
+    (lambda (c)
+      (comp-expect-state! c 'draining "finish")
+      (let ((fn (vector-ref (vector-ref c 9) 5)))
+        (if fn (fn c) '()))
+      (vector-set! c 4 'finished)))
+  #t)
+
+;; ── Policy slots with signature & contract verification + rollback ──
+;; Slot vector: #(sim-slot name expected-arity contract-fn impl swap-count)
+(define (comp-check-policy! comp-path slot-name expected-arity contract-fn impl)
+  (if (not (procedure? impl))
+      (error (string-append "policy contract violation (" comp-path "." slot-name
+                            "): implementation must be a procedure"))
+      '())
+  ;; Run contract validator (must check arity/return-domain and return #t)
+  (if contract-fn
+      (let ((ok #f)
+            (err-reason ""))
+        (try
+          (set! ok (contract-fn impl))
+          (catch e
+            (set! ok #f)
+            (set! err-reason (if (string? e) e "contract threw error"))))
+        (if (not ok)
+            (error (string-append "policy contract violation (" comp-path "." slot-name
+                                  ", expected arity " (number->string expected-arity) "): "
+                                  (if (string=? err-reason "") "contract check returned #f" err-reason)))
+            #t))
+      #t))
+
+(define (comp:define-policy-slot! c slot-name expected-arity contract-fn default-impl)
+  (comp-check-policy! (comp:path c) slot-name expected-arity contract-fn default-impl)
+  (let ((slot (make-vector 6 #f)))
+    (vector-set! slot 0 'sim-slot)
+    (vector-set! slot 1 slot-name)
+    (vector-set! slot 2 expected-arity)
+    (vector-set! slot 3 contract-fn)
+    (vector-set! slot 4 default-impl)
+    (vector-set! slot 5 0)
+    (hash-set! (vector-ref c 10) slot-name slot)
+    slot))
+
+(define (comp:get-policy c slot-name)
+  (let ((slot (hash-ref (vector-ref c 10) slot-name #f)))
+    (if slot
+        (vector-ref slot 4)
+        (error (string-append "comp:get-policy: unknown slot '" slot-name "' on " (comp:path c))))))
+
+(define (comp:call-policy c slot-name args)
+  (apply (comp:get-policy c slot-name) args))
+
+(define (comp:swap-policy! c slot-name new-impl migrate-fn)
+  (let ((slot (hash-ref (vector-ref c 10) slot-name #f)))
+    (if (not slot)
+        (error (string-append "comp:swap-policy!: unknown slot '" slot-name "' on " (comp:path c)))
+        '())
+    (let ((old-impl (vector-ref slot 4))
+          (arity (vector-ref slot 2))
+          (contract-fn (vector-ref slot 3)))
+      ;; Validate BEFORE mutating; on failure old-impl stays intact
+      (comp-check-policy! (comp:path c) slot-name arity contract-fn new-impl)
+      (vector-set! slot 4 new-impl)
+      (let ((cnt (+ (vector-ref slot 5) 1)))
+        (vector-set! slot 5 cnt)
+        (if migrate-fn
+            (try
+              (migrate-fn c old-impl new-impl)
+              (catch e
+                ;; Roll back on migration failure
+                (vector-set! slot 4 old-impl)
+                (vector-set! slot 5 (- cnt 1))
+                (error (string-append "comp:swap-policy! migration failed, rolled back: "
+                                      (if (string? e) e "error")))))
+            '())
+        (vector-set! c 11 (append (vector-ref c 11) (list (list (sim:now) slot-name cnt))))
+        #t))))
+
+(define (comp:swap-history c) (vector-ref c 11))
