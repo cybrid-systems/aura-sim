@@ -1,0 +1,78 @@
+;; tests/test_determinism.aura — 确定性回归测试（含玩具系统多轮哈希校验与非确定性注入拦截）
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/component" all:)
+(require "lib/sim/dsl" all:)
+(require "lib/sim/stats" all:)
+(require "lib/sim/determinism" all:)
+
+(test:begin "determinism")
+
+(define (run-toy-sim extra-jitter)
+  (sim:reset! 2027)
+  (bus:reset-ids!)
+  (let* ((reg (stats:make-registry))
+         (tr (trace:make #t))
+         (rng (sim:derive-prng 2027 "soc.gen0"))
+         (c-sent (stats:counter reg "soc.gen0.sent" "ops" "requests sent"))
+         (c-done (stats:counter reg "soc.gen0.done" "ops" "responses received"))
+         (d-lat (stats:distribution reg "soc.gen0.lat" "ticks" "roundtrip latency"))
+         (p-m #f)
+         (p-s #f))
+    (set! p-m (bus:make-port "gen0.req" 'master 'req 48 64 1
+                (lambda (tick resp)
+                  (stat:inc! c-done)
+                  (stat:observe! d-lat (- tick (txn:meta resp)))
+                  (trace:record! tr tick "soc.gen0" 'resp (txn:id resp) (txn:addr resp) "done"))))
+    (set! p-s (bus:make-port "mem0.req" 'slave 'req 48 64 1
+                (lambda (tick req)
+                  (trace:record! tr tick "soc.mem0" 'req (txn:id req) (txn:addr req) "recv")
+                  (let ((svc (+ 2 (sim:prng-range! rng 5) extra-jitter)))
+                    (sim:schedule svc
+                      (lambda (t2 r)
+                        (trace:record! tr t2 "soc.mem0" 'reply (txn:id r) (txn:addr r) "send")
+                        (bus:respond! p-s r 1 (txn:issue-tick r))
+                        (bus:return-credit! p-s))
+                      req))
+                  #t)))
+    (let ((lnk (bus:connect p-m p-s 3 64)))
+      (bus:enable-backpressure! lnk 16 4 2)
+      (let ((i 0))
+        (while (< i 12)
+          (let* ((addr (* i 64))
+                 (req (bus:make-txn 'read addr 64 "gen0.req" "mem0.req" 0 #f i)))
+            (stat:inc! c-sent)
+            (trace:record! tr (sim:now) "soc.gen0" 'issue (txn:id req) addr "go")
+            (bus:send! p-m req))
+          (set! i (+ i 1))))
+      (sim:run -1)
+      (list reg tr))))
+
+(test:case "hash-sensitivity"
+  (lambda ()
+    (let ((h1 (det:hash-string "aura-sim-v0"))
+          (h2 (det:hash-string "aura-sim-v0"))
+          (h3 (det:hash-string "aura-sim-v1")))
+      (test:assert-eq 32 (string-length h1) "128-bit hex digest is 32 chars")
+      (test:assert-eq h1 h2 "same string gives same hash")
+      (test:assert-ne h1 h3 "1-char change changes hash"))))
+
+(test:case "toy-system-5-runs-deterministic"
+  (lambda ()
+    (let ((hashes (det:verify-runs "toy-soc-det" 5 (lambda () (run-toy-sim 0)))))
+      (test:assert-eq 4 (length hashes) "4 artifact hashes verified"))))
+
+(test:case "injected-nondeterminism-fails-check"
+  (lambda ()
+    (let ((run-idx 0))
+      (test:assert-error
+        (lambda ()
+          (det:verify-runs "toy-soc-nondet" 3
+            (lambda ()
+              (let ((j (if (= run-idx 2) 1 0)))
+                (set! run-idx (+ run-idx 1))
+                (run-toy-sim j)))))
+        "nondeterminism on run #2 detected and rejected"))))
+
+(test:finish)
