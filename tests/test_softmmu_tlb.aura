@@ -1,0 +1,101 @@
+;; tests/test_softmmu_tlb.aura — Verify #75 QEMU-softmmu Software TLB Fast Path, Permissions, Cross-Page & TLBI
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/mmu" all:)
+(require "lib/sim/softmmu_tlb" all:)
+
+(test:begin "test_softmmu_tlb")
+
+(define (map-4kb! mem l0 l1 l2 l3 va pa ap)
+  (let ((i0 (bitwise-and (arithmetic-shift va -39) 511))
+        (i1 (bitwise-and (arithmetic-shift va -30) 511))
+        (i2 (bitwise-and (arithmetic-shift va -21) 511))
+        (i3 (bitwise-and (arithmetic-shift va -12) 511)))
+    (mem:write-u64-lohi! mem (+ l0 (* i0 8)) (mmu:make-table-desc l1) 0)
+    (mem:write-u64-lohi! mem (+ l1 (* i1 8)) (mmu:make-table-desc l2) 0)
+    (mem:write-u64-lohi! mem (+ l2 (* i2 8)) (mmu:make-table-desc l3) 0)
+    (let ((leaf (mmu:make-page-desc pa ap 1 2 0 0 1)))
+      (mem:write-u64-lohi! mem (+ l3 (* i3 8)) (vector-ref leaf 0) (vector-ref leaf 1)))))
+
+(define (setup-vm)
+  (let* ((mem (mem:make))
+         (c   (cpu:make mem))
+         (s   (sys:attach! c (sys:make 0)))
+         (m   (mmu:attach! c s (mmu:make 16 16 4)))
+         (l0 65536) (l1 69632) (l2 73728) (l3 77824))
+    ;; VA 0x400000 -> PA 0x1000000 (RW, AP=1)
+    ;; VA 0x401000 -> PA 0x1001000 (RW, AP=1)
+    ;; VA 0x402000 -> PA 0x1002000 (RO, AP=3)
+    (map-4kb! mem l0 l1 l2 l3 4194304 16777216 1)
+    (map-4kb! mem l0 l1 l2 l3 4198400 16781312 1)
+    (map-4kb! mem l0 l1 l2 l3 4202496 16785408 3)
+    (sys:write-reg-int! c s SYSREG_MAIR_EL1 16729088)
+    (sys:write-reg-int! c s SYSREG_TTBR0_EL1 l0)
+    (sys:write-reg-int! c s SYSREG_SCTLR_EL1 1)
+    (vector mem c s m l0 l1 l2 l3)))
+
+;; 1. Correctness: RW load/store, cross-page load/store, RO permission fault, TLBI after remap
+(test:case "softmmu-correctness-crosspage-fault-and-tlbi"
+  (lambda ()
+    (let* ((vm   (setup-vm))
+           (mem  (vector-ref vm 0)) (c (vector-ref vm 1))
+           (s    (vector-ref vm 2)) (m (vector-ref vm 3))
+           (stlb (stlb:make c s m mem 256)))
+      ;; Store and load on RW VA 0x400000 -> PA 0x1000000
+      (stlb:store-u32! stlb 4194304 305419896)
+      (test:assert-eq 305419896 (stlb:load-u32 stlb 4194304) "VA 0x400000 load matches store")
+      (test:assert-eq 305419896 (mem:read-u32 mem 16777216) "Backed at exact PA 0x1000000")
+      ;; Cross-page 32-bit store/load spanning 0x400FFE..0x401001
+      (stlb:store-u32! stlb 4198398 287454020)
+      (test:assert-eq 287454020 (stlb:load-u32 stlb 4198398) "Cross-page 32-bit load/store exact")
+      ;; Read from RO page 0x402000 succeeds; write faults!
+      (mem:write-u32! mem 16785408 99999)
+      (test:assert-eq 99999 (stlb:load-u32 stlb 4202496) "RO page read succeeds")
+      (test:assert-error (lambda () (stlb:store-u32! stlb 4202496 123)) "Write to RO page faults")
+      ;; Remap VA 0x400000 -> PA 0x1001000 (val 77777) and issue TLBI!
+      (mem:write-u32! mem 16781312 77777)
+      (map-4kb! mem (vector-ref vm 4) (vector-ref vm 5) (vector-ref vm 6) (vector-ref vm 7)
+                4194304 16781312 1)
+      (mmu:tlbi-all! m)
+      (stlb:tlbi-all! stlb)
+      (test:assert-eq 77777 (stlb:load-u32 stlb 4194304) "After TLBI, VA 0x400000 sees remapped PA 0x1001000"))))
+
+;; 2. Throughput Benchmark: 50,000 virtual 32-bit loads — full MMU translate+read vs QEMU-softmmu TLB fast path
+(test:case "softmmu-fast-path-throughput-benchmark"
+  (lambda ()
+    (let* ((vm   (setup-vm))
+           (mem  (vector-ref vm 0)) (c (vector-ref vm 1))
+           (s    (vector-ref vm 2)) (m (vector-ref vm 3))
+           (stlb (stlb:make c s m mem 256))
+           (n    50000))
+      (mem:write-u32! mem 16777216 7)
+      (let* ((t0 (current-time-ms))
+             (sum-mmu
+               (let lp ((i 0) (acc 0))
+                 (if (>= i n) acc
+                     (let* ((tr (mmu:translate! m c s mem 4194304 'read))
+                            (v  (mem:read-u32 mem (vector-ref tr 1))))
+                       (lp (+ i 1) (+ acc v))))))
+             (dt-mmu (- (current-time-ms) t0))
+             (t1 (current-time-ms))
+             (sum-stlb
+               (let lp ((i 0) (acc 0))
+                 (if (>= i n) acc
+                     (lp (+ i 1) (+ acc (stlb:load-u32 stlb 4194304))))))
+             (dt-stlb (- (current-time-ms) t1))
+             (st (stlb:stats stlb))
+             (lps-mmu  (if (> dt-mmu  0) (quotient (* n 1000) dt-mmu)  0))
+             (lps-stlb (if (> dt-stlb 0) (quotient (* n 1000) dt-stlb) 0)))
+        (test:assert-eq (* n 7) sum-mmu  "MMU baseline sum exact")
+        (test:assert-eq (* n 7) sum-stlb "Soft-TLB sum exact")
+        (test:assert-true (> (cdr (assoc 'hit-rate-pct st)) 99.9) "Soft-TLB hit rate > 99.9%")
+        (test:assert-true (> lps-stlb (* lps-mmu 2)) "Soft-TLB >2x faster than full mmu:translate!+mem:read-u32")
+        (display (list 'BENCH_SOFTMMU 'loads n
+                       'mmu-ms dt-mmu 'mmu-lps lps-mmu
+                       'stlb-ms dt-stlb 'stlb-lps lps-stlb
+                       'hit-rate (cdr (assoc 'hit-rate-pct st))))
+        (newline)))))
+
+(test:finish)

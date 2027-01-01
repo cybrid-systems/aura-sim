@@ -1,0 +1,172 @@
+;; lib/sim/softmmu_tlb.aura — QEMU-softmmu Style Software TLB Fast Path for Functional-Mode Loads/Stores
+;; Pure Aura, zero third-party dependencies.
+;; Integrates with lib/sim/mmu.aura (ARMv8 4KB page tables), lib/sim/a64_sys.aura, and lib/sim/memory.aura.
+;;
+;; Fast path on TLB hit (non-page-crossing):
+;;   1. idx = (va >> 12) & mask
+;;   2. tag = (asid << 36) | (va >> 12)
+;;   3. rd-tags[idx] == tag (or wr-tags[idx] == tag) -> direct bytes-ref / bytes-set! on host 4KB page bytevector!
+;;   Zero page-table walk, zero mem:read/write wrapper indirection, zero allocation.
+
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/a64_sys" all:)
+(require "lib/sim/mmu" all:)
+
+(export sim:softmmu-tlb-module-info
+        stlb:make
+        stlb:set-asid!
+        stlb:tlbi-all!
+        stlb:tlbi-va!
+        stlb:load-u32
+        stlb:store-u32!
+        stlb:stats)
+
+(define (sim:softmmu-tlb-module-info)
+  (list "softmmu_tlb" "QEMU-softmmu direct-mapped software TLB fast path with permission checks and TLBI invalidation"))
+
+;; Software TLB vector (15 slots):
+;; 0: 'softmmu-tlb  1: mem  2: mmu  3: mask  4: rd-tags  5: wr-tags  6: pages  7: pnums
+;; 8: asid  9: hits  10: misses  11: faults  12: tlbi-flushes  13: cpu  14: sys
+(define (stlb:make cpu sys mmu mem capacity)
+  (let ((cap (if (> capacity 0) capacity 256)))
+    (vector 'softmmu-tlb mem mmu (- cap 1)
+            (make-vector cap -1)
+            (make-vector cap -1)
+            (make-vector cap #f)
+            (make-vector cap -1)
+            0 0 0 0 0 cpu sys)))
+
+(define (stlb:set-asid! stlb new-asid)
+  (vector-set! stlb 8 (bitwise-and new-asid 65535))
+  #t)
+
+(define (stlb:tlbi-all! stlb)
+  (let* ((rt (vector-ref stlb 4))
+         (wt (vector-ref stlb 5))
+         (ps (vector-ref stlb 6))
+         (n  (vector-length rt)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin
+            (vector-set! rt i -1)
+            (vector-set! wt i -1)
+            (vector-set! ps i #f)
+            (loop (+ i 1)))
+          #t))
+    (vector-set! stlb 12 (+ (vector-ref stlb 12) 1))
+    #t))
+
+(define (stlb:tlbi-va! stlb va)
+  (let ((idx (bitwise-and (arithmetic-shift va -12) (vector-ref stlb 3))))
+    (vector-set! (vector-ref stlb 4) idx -1)
+    (vector-set! (vector-ref stlb 5) idx -1)
+    (vector-set! (vector-ref stlb 6) idx #f)
+    (vector-set! stlb 12 (+ (vector-ref stlb 12) 1))
+    #t))
+
+;; Slow-path refill via lib/sim/mmu.aura mmu:translate!
+(define (stlb:refill! stlb va is-write?)
+  (vector-set! stlb 10 (+ (vector-ref stlb 10) 1))
+  (let* ((mem  (vector-ref stlb 1))
+         (mmu  (vector-ref stlb 2))
+         (cpu  (vector-ref stlb 13))
+         (sys  (vector-ref stlb 14))
+         (asid (vector-ref stlb 8))
+         (acc  (if is-write? 'write 'read))
+         (tr   (mmu:translate! mmu cpu sys mem va acc)))
+    (if (not (eq? (vector-ref tr 0) 'ok))
+        (begin
+          (vector-set! stlb 11 (+ (vector-ref stlb 11) 1))
+          (error "softmmu permission/translation fault"))
+        (let* ((pa   (vector-ref tr 1))
+               (pnum (arithmetic-shift pa -12))
+               (vpn  (arithmetic-shift va -12))
+               (idx  (bitwise-and vpn (vector-ref stlb 3)))
+               (tag  (+ (* asid 68719476736) vpn))
+               (ph   (mem:pages-hash mem))
+               (page (let ((p (hash-ref ph pnum #f)))
+                       (if p
+                           p
+                           (begin
+                             (mem:write-u8! mem pa (mem:read-u8 mem pa))
+                             (hash-ref ph pnum #f))))))
+          (vector-set! (vector-ref stlb 6) idx page)
+          (vector-set! (vector-ref stlb 7) idx pnum)
+          (vector-set! (vector-ref stlb 4) idx tag)
+          (if is-write?
+              (vector-set! (vector-ref stlb 5) idx tag)
+              (vector-set! (vector-ref stlb 5) idx -1))
+          page))))
+
+;; Fast-path 32-bit virtual load (single vector-ref tag check + direct bytes-ref!)
+(define (stlb:load-u32 stlb va)
+  (let ((poff (bitwise-and va 4095)))
+    (if (<= poff 4092)
+        (let* ((vpn (arithmetic-shift va -12))
+               (idx (bitwise-and vpn (vector-ref stlb 3)))
+               (tag (+ (* (vector-ref stlb 8) 68719476736) vpn)))
+          (if (= (vector-ref (vector-ref stlb 4) idx) tag)
+              (begin
+                (vector-set! stlb 9 (+ (vector-ref stlb 9) 1))
+                (bytes-ref (vector-ref (vector-ref stlb 6) idx) poff 'u32le))
+              (let ((page (stlb:refill! stlb va #f)))
+                (bytes-ref page poff 'u32le))))
+        (let ((b0 (stlb:load-u8-slow stlb va))
+              (b1 (stlb:load-u8-slow stlb (+ va 1)))
+              (b2 (stlb:load-u8-slow stlb (+ va 2)))
+              (b3 (stlb:load-u8-slow stlb (+ va 3))))
+          (+ b0 (* b1 256) (* b2 65536) (* b3 16777216))))))
+
+(define (stlb:load-u8-slow stlb va)
+  (let* ((vpn  (arithmetic-shift va -12))
+         (idx  (bitwise-and vpn (vector-ref stlb 3)))
+         (tag  (+ (* (vector-ref stlb 8) 68719476736) vpn))
+         (poff (bitwise-and va 4095)))
+    (if (= (vector-ref (vector-ref stlb 4) idx) tag)
+        (bytes-ref (vector-ref (vector-ref stlb 6) idx) poff)
+        (let ((page (stlb:refill! stlb va #f)))
+          (bytes-ref page poff)))))
+
+;; Fast-path 32-bit virtual store (single vector-ref tag check + direct bytes-set!)
+(define (stlb:store-u32! stlb va val)
+  (let ((poff (bitwise-and va 4095)))
+    (if (<= poff 4092)
+        (let* ((vpn (arithmetic-shift va -12))
+               (idx (bitwise-and vpn (vector-ref stlb 3)))
+               (tag (+ (* (vector-ref stlb 8) 68719476736) vpn)))
+          (if (= (vector-ref (vector-ref stlb 5) idx) tag)
+              (begin
+                (vector-set! stlb 9 (+ (vector-ref stlb 9) 1))
+                (bytes-set! (vector-ref (vector-ref stlb 6) idx) poff val 'u32le)
+                #t)
+              (let ((page (stlb:refill! stlb va #t)))
+                (bytes-set! page poff val 'u32le)
+                #t)))
+        (begin
+          (stlb:store-u8-slow! stlb va       (bitwise-and val 255))
+          (stlb:store-u8-slow! stlb (+ va 1) (bitwise-and (arithmetic-shift val -8) 255))
+          (stlb:store-u8-slow! stlb (+ va 2) (bitwise-and (arithmetic-shift val -16) 255))
+          (stlb:store-u8-slow! stlb (+ va 3) (bitwise-and (arithmetic-shift val -24) 255))
+          #t))))
+
+(define (stlb:store-u8-slow! stlb va b)
+  (let* ((vpn  (arithmetic-shift va -12))
+         (idx  (bitwise-and vpn (vector-ref stlb 3)))
+         (tag  (+ (* (vector-ref stlb 8) 68719476736) vpn))
+         (poff (bitwise-and va 4095)))
+    (if (= (vector-ref (vector-ref stlb 5) idx) tag)
+        (bytes-set! (vector-ref (vector-ref stlb 6) idx) poff b)
+        (let ((page (stlb:refill! stlb va #t)))
+          (bytes-set! page poff b)))))
+
+(define (stlb:stats stlb)
+  (let* ((h (vector-ref stlb 9))
+         (m (vector-ref stlb 10))
+         (tot (+ h m))
+         (hr (if (> tot 0) (* 100.0 (/ (* 1.0 h) (* 1.0 tot))) 0.0)))
+    (list (cons 'hits h)
+          (cons 'misses m)
+          (cons 'hit-rate-pct hr)
+          (cons 'faults (vector-ref stlb 11))
+          (cons 'tlbi-flushes (vector-ref stlb 12)))))
