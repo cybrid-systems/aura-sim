@@ -1,0 +1,79 @@
+;; tests/test_dse_proposer.aura — Verify #47 LLM proposer (prompt, parse, separated network cap) & mutation fallback
+(require "lib/sim/test" all:)
+(require "lib/sim/dse" all:)
+(require "lib/sim/dse_sandbox" all:)
+(require "lib/sim/dse_proposer" all:)
+
+(test:begin "test_dse_proposer")
+
+(define base-bp "(lambda () (cons (lambda (pc) #t) (lambda (pc t) #t)))")
+(define base-stats (list (cons 'score 56.0)))
+(define sample-hist (list (list (cons 'name "always-t") (cons 'decision 'KEEP) (cons 'score 56.0))
+                          (list (cons 'name "inverted") (cons 'decision 'ROLLBACK) (cons 'score 33.75))))
+
+;; 1. LLM generates a fenced Aura candidate that passes static check & sandbox evaluation
+(test:case "llm-proposer-generates-valid-candidate-with-network-cap"
+  (lambda ()
+    (let* ((prompt-seen (vector ""))
+           (mock-llm (lambda (p)
+                       (vector-set! prompt-seen 0 p)
+                       (string-append
+                         "Here is an improved gshare predictor:
+```aura
+"
+                         "(lambda () (let ((tbl (make-vector 128 2)) (ghr (vector 0))) "
+                         "(cons (lambda (pc) (>= (vector-ref tbl (modulo (+ (quotient pc 4) (* (vector-ref ghr 0) 5)) 128)) 2)) "
+                         "(lambda (pc taken) (let* ((idx (modulo (+ (quotient pc 4) (* (vector-ref ghr 0) 5)) 128)) (c (vector-ref tbl idx))) "
+                         "(vector-set! tbl idx (if taken (if (< c 3) (+ c 1) 3) (if (> c 0) (- c 1) 0))) "
+                         "(vector-set! ghr 0 (modulo (+ (* (vector-ref ghr 0) 2) (if taken 1 0)) 128)))))))"
+                         "
+```
+")))
+           (res (dse-prop:propose
+                  "(lambda () -> (cons predict-fn update-fn))"
+                  base-bp base-stats sample-hist
+                  (list (cons 'kind 'bp)
+                        (cons 'network-authorized? #t)
+                        (cons 'llm-transport mock-llm)
+                        (cons 'rng (evo:rng 101 0 0))
+                        (cons 'cand-id "llm-1")
+                        (cons 'parent-id "bp-0"))))
+           (cand (cdr (assoc 'candidate res)))
+           (trace (dse:make-bp-trace 2027 400))
+           (ev (dse-safe:evaluate-candidate cand dse-safe:check-bp-contract
+                                            (lambda (fac) (dse:eval-bp-strategy fac trace 2027)) 2000)))
+      (test:assert-eq 'llm (cdr (assoc 'source res)) "Candidate came from LLM proposer")
+      (test:assert-true (cdr (assoc 'static-ok? res)) "LLM candidate passed static check")
+      (test:assert-eq 'ok (cdr (assoc 'status ev)) "LLM candidate passed sandbox + contract evaluation")
+      (test:assert-true (> (cdr (assoc 'score (cdr (assoc 'metrics ev)))) 80.0) "LLM candidate beat baseline (>80%)")
+      (display (list 'BENCH_PROPOSER_LLM 'source (cdr (assoc 'source res))
+                     'prompt-len (string-length (vector-ref prompt-seen 0))
+                     'score (cdr (assoc 'score (cdr (assoc 'metrics ev))))))
+      (newline))))
+
+;; 2. Fallback to mutation operator when LLM is unavailable, unauthorized, or returns privileged code
+(test:case "fallback-to-mutation-when-llm-unavailable-or-unauthorized"
+  (lambda ()
+    (let* ((r-no-llm (dse-prop:propose "bp iface" base-bp base-stats sample-hist
+                       (list (cons 'kind 'bp) (cons 'network-authorized? #f) (cons 'llm-transport #f)
+                             (cons 'rng (evo:rng 202 0 0)) (cons 'cand-id "m1") (cons 'parent-id "bp-0"))))
+           (r-err    (dse-prop:propose "pf iface" "" base-stats '()
+                       (list (cons 'kind 'pf) (cons 'network-authorized? #t)
+                             (cons 'llm-transport (lambda (p) (error "network unreachable")))
+                             (cons 'rng (evo:rng 203 0 0)) (cons 'cand-id "m2") (cons 'parent-id "pf-0"))))
+           (r-evil   (dse-prop:propose "sched iface" "" base-stats '()
+                       (list (cons 'kind 'sched) (cons 'network-authorized? #t)
+                             (cons 'llm-transport (lambda (p) "(lambda () (shell 'evil))"))
+                             (cons 'rng (evo:rng 204 0 0)) (cons 'cand-id "m3") (cons 'parent-id "sc-0")))))
+      (test:assert-eq 'mutation-fallback (cdr (assoc 'source r-no-llm)) "Degraded to mutation when no LLM")
+      (test:assert-true (cdr (assoc 'static-ok? r-no-llm)) "Mutated bp passes static check")
+      (test:assert-eq 'mutation-fallback (cdr (assoc 'source r-err)) "Degraded to mutation on network error")
+      (test:assert-true (cdr (assoc 'static-ok? r-err)) "Mutated pf passes static check")
+      (test:assert-eq 'mutation-fallback (cdr (assoc 'source r-evil)) "Degraded to mutation when LLM emitted privileged code")
+      (test:assert-true (cdr (assoc 'static-ok? r-evil)) "Mutated sched passes static check")
+      (display (list 'BENCH_PROPOSER_FALLBACK 'bp-ok (cdr (assoc 'static-ok? r-no-llm))
+                     'pf-ok (cdr (assoc 'static-ok? r-err))
+                     'sched-ok (cdr (assoc 'static-ok? r-evil))))
+      (newline))))
+
+(test:finish)
