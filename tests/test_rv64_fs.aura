@@ -1,21 +1,20 @@
-;; tests/test_rv64_fs.aura — Real RV64GC Full-System Boot Test (ZERO hardcoded banners!)
-(require "lib/sim/rv64_fs" all:)
+;; tests/test_rv64_fs.aura — Real RV64GC Full-System Boot Test (#60)
+;; ZERO hardcoded guest output: verifies real guest MMIO UART writes from:
+;;   1) A raw RV64 machine-code program writing "OK\n" to 0x10000000
+;;   2) Real Debian OpenSBI v1.6 (fw_jump.bin) + Real Debian Linux 6.12.107+deb13-riscv64 (Image) + virt.dtb
 
-(define (assert-eq! label actual expected)
-  (if (equal? actual expected) #t
-      (error (string-append "FAIL " label ": got " (number->string actual) " expected " (number->string expected)))))
+(load "lib/sim/rv64_fs.aura")
 
-(define (assert-true! label cond)
-  (if cond #t (error (string-append "FAIL " label))))
-
+(define (assert-true! name cond)
+  (if cond #t (error (string-append "FAIL: " name))))
+(define (assert-eq! name a b)
+  (if (equal? a b) #t (error (string-append "FAIL: " name))))
 (define (str-contains? hay needle)
-  (let ((hlen (string-length hay))
-        (nlen (string-length needle)))
+  (let ((hn (string-length hay)) (nn (string-length needle)))
     (let lp ((i 0))
-      (cond
-        ((> (+ i nlen) hlen) #f)
-        ((string=? (substring hay i (+ i nlen)) needle) #t)
-        (else (lp (+ i 1)))))))
+      (cond ((> (+ i nn) hn) #f)
+            ((string=? (substring hay i (+ i nn)) needle) #t)
+            (else (lp (+ i 1)))))))
 
 (define eng (rv64fs:load-engine! "/workspace/ad310-ci/aura/build/aura"
                                  "/workspace/aura-sim/lib/sim/rv64_csub_cpu.aura"
@@ -27,21 +26,21 @@
 (display "[PASS] raw RV64 machine code wrote OK via 0x10000000 MMIO\n")
 
 ;; 2. Real Debian OpenSBI v1.6 (fw_jump.bin) + Real Debian Linux 6.12.107 (Image) + Real virt.dtb
-(define r-sbi (rv64fs:boot-real! eng
+(define r-lin (rv64fs:boot-real! eng
                                  "/workspace/rv64-images/fw_jump.bin"
                                  "/workspace/rv64-images/Image"
                                  "/workspace/rv64-images/virt.dtb"
-                                 25000000))
-(define u-out (rv64fs:res-uart r-sbi))
-(assert-true! "real OpenSBI v1.6 banner from guest MMIO" (str-contains? u-out "OpenSBI v1.6"))
-(assert-true! "real OpenSBI platform name from DTB"      (str-contains? u-out "riscv-virtio,aura-sim"))
-(assert-true! "real OpenSBI handoff to 0x80200000"       (str-contains? u-out "0x0000000080200000"))
-(assert-eq!   "entered S-mode (priv=1) in real Linux"    (rv64fs:res-priv r-sbi) 1)
-(assert-true! "real Linux enabled Sv39 MMU (satp!=0)"    (> (rv64fs:res-satp-lo r-sbi) 0))
-(display (string-append "[PASS] real OpenSBI v1.6 + Linux 6.12.107: "
-                        (number->string (rv64fs:res-insts r-sbi)) " insts in "
-                        (number->string (rv64fs:res-ms r-sbi)) " ms ("
-                        (number->string (rv64fs:res-mips r-sbi)) " MIPS), "
-                        (number->string (string-length u-out)) " real MMIO UART bytes, priv=S, satp_ppn="
-                        (number->string (rv64fs:res-satp-lo r-sbi)) "\n"))
+                                 30000000))
+(define u-out (rv64fs:res-uart r-lin))
+(assert-true! "real OpenSBI v1.6 banner from guest MMIO"        (str-contains? u-out "OpenSBI v1.6"))
+(assert-true! "real OpenSBI platform name from DTB"             (str-contains? u-out "riscv-virtio,aura-sim"))
+(assert-true! "real Linux 6.12.107 kernel banner from guest"    (str-contains? u-out "Linux version 6.12.107+deb13-riscv64"))
+(assert-true! "real Linux SBI DBCN earlycon enabled"            (str-contains? u-out "earlycon: sbi0"))
+(assert-eq!   "entered S-mode (priv=1) in real Linux"           (rv64fs:res-priv r-lin) 1)
+(assert-true! "real Linux enabled Sv39 MMU (satp_hi=0x80000000)" (= (rv64fs:res-satp-hi r-lin) 2147483648))
+(display (string-append "[PASS] real OpenSBI v1.6 -> Debian Linux 6.12.107: "
+                        (number->string (rv64fs:res-insts r-lin)) " insts in "
+                        (number->string (rv64fs:res-ms r-lin)) " ms ("
+                        (number->string (rv64fs:res-mips r-lin)) " MIPS), "
+                        (number->string (string-length u-out)) " real MMIO UART bytes, priv=S, satp=Sv39\n"))
 (display "PASS: test_rv64_fs\n")
