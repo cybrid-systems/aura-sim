@@ -1,3 +1,4 @@
 out/
 *.ckpt
 images/
+workloads/arm64/*.elf
