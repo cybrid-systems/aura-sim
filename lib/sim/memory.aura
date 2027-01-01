@@ -1,9 +1,9 @@
-;; lib/sim/memory.aura — Sparse 4 KiB paged virtual address space with aura bus port integration
+;; lib/sim/memory.aura — Sparse 4 KiB paged virtual address space with inlined 64-entry page cache & SMC tracking
 (require "std/bytes" all:)
 (require "lib/sim/bus" all:)
 
 (export sim:memory-module-info
-        mem:make mem:page-count mem:version mem:bump-version!
+        mem:make mem:page-count mem:version mem:bump-version! mem:mark-code-page!
         mem:read-u8 mem:write-u8!
         mem:read-u16 mem:write-u16!
         mem:read-u32 mem:write-u32!
@@ -18,6 +18,7 @@
 
 (define *page-size* 4096)
 (define *page-mask* 4095)
+(define *pcache-mask* 63)
 
 ;; Memory object vector:
 ;;   0: 'sim-memory
@@ -26,16 +27,29 @@
 ;;   3: version (int, bumped on code/mapping changes for decode cache invalidation)
 ;;   4: brk (int)
 ;;   5: mmap-next (int)
-;;   6: last-page-num (int, 1-entry hot page cache)
-;;   7: last-page-bytes (bytes or #f)
+;;   6: pcache-tags (vector 64 of page-num, -1 = empty)
+;;   7: pcache-pages (vector 64 of bytes(4096) or #f)
+;;   8: pcache-is-code (vector 64 of bool)
+;;   9: code-pages hash (page-num -> #t)
 (define (mem:make)
-  (vector 'sim-memory (make-hash) 0 1 0 17592186044416 -1 #f))
+  (vector 'sim-memory
+          (make-hash)
+          0
+          1
+          0
+          17592186044416
+          (make-vector 64 -1)
+          (make-vector 64 #f)
+          (make-vector 64 #f)
+          (make-hash)
+          (make-hash)))
 
 (define (mem:page-count m) (vector-ref m 2))
 (define (mem:version m) (vector-ref m 3))
 (define (mem:bump-version! m)
-  (vector-set! m 3 (+ (vector-ref m 3) 1))
-  (vector-ref m 3))
+  (let ((v (+ (vector-ref m 3) 1)))
+    (vector-set! m 3 v)
+    v))
 (define (mem:brk m) (vector-ref m 4))
 (define (mem:set-brk! m addr)
   (vector-set! m 4 addr)
@@ -48,68 +62,110 @@
     (mem:bump-version! m)
     cur))
 
-(define (mem-get-page-ro m pnum)
-  (if (= pnum (vector-ref m 6))
-      (vector-ref m 7)
-      (let ((p (hash-ref (vector-ref m 1) pnum #f)))
-        (if p
-            (begin
-              (vector-set! m 6 pnum)
-              (vector-set! m 7 p)
-              p)
-            #f))))
+(define (mem:mark-code-page! m addr)
+  (let* ((pnum (arithmetic-shift addr -12))
+         (lnum (arithmetic-shift addr -6))
+         (cp (vector-ref m 9))
+         (cl (vector-ref m 10)))
+    (if (hash-ref cl lnum #f) #f (hash-set! cl lnum #t))
+    (if (hash-ref cp pnum #f)
+        #f
+        (begin
+          (hash-set! cp pnum #t)
+          (let ((idx (bitwise-and pnum 63)))
+            (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                (vector-set! (vector-ref m 8) idx #t)
+                #f))
+          #t))))
 
-(define (mem-get-page-rw m pnum)
-  (if (= pnum (vector-ref m 6))
-      (vector-ref m 7)
-      (let* ((tbl (vector-ref m 1))
-             (p (hash-ref tbl pnum #f)))
-        (if p
-            (begin
-              (vector-set! m 6 pnum)
-              (vector-set! m 7 p)
-              p)
-            (let ((np (make-bytes *page-size* 0)))
-              (hash-set! tbl pnum np)
-              (vector-set! m 2 (+ (vector-ref m 2) 1))
-              (vector-set! m 6 pnum)
-              (vector-set! m 7 np)
-              np)))))
+(define (mem-check-smc! m addr)
+  (if (hash-ref (vector-ref m 10) (arithmetic-shift addr -6) #f)
+      (mem:bump-version! m)
+      #f))
+
+(define (mem-miss-ro m pnum idx)
+  (let ((p (hash-ref (vector-ref m 1) pnum #f)))
+    (if p
+        (begin
+          (vector-set! (vector-ref m 6) idx pnum)
+          (vector-set! (vector-ref m 7) idx p)
+          (vector-set! (vector-ref m 8) idx (if (hash-ref (vector-ref m 9) pnum #f) #t #f))
+          p)
+        #f)))
+
+(define (mem-miss-rw m pnum idx)
+  (let* ((tbl (vector-ref m 1))
+         (p (hash-ref tbl pnum #f))
+         (is-code (if (hash-ref (vector-ref m 9) pnum #f) #t #f)))
+    (if is-code (mem-check-smc! m (arithmetic-shift pnum 12)) #f)
+    (if p
+        (begin
+          (vector-set! (vector-ref m 6) idx pnum)
+          (vector-set! (vector-ref m 7) idx p)
+          (vector-set! (vector-ref m 8) idx is-code)
+          p)
+        (let ((np (make-bytes 4096 0)))
+          (hash-set! tbl pnum np)
+          (vector-set! m 2 (+ (vector-ref m 2) 1))
+          (vector-set! (vector-ref m 6) idx pnum)
+          (vector-set! (vector-ref m 7) idx np)
+          (vector-set! (vector-ref m 8) idx is-code)
+          np))))
 
 (define (mem:read-u8 m addr)
   (let* ((pnum (arithmetic-shift addr -12))
-         (off (bitwise-and addr *page-mask*))
-         (p (mem-get-page-ro m pnum)))
-    (if p (bytes-ref p off) 0)))
+         (idx (bitwise-and pnum 63))
+         (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                (vector-ref (vector-ref m 7) idx)
+                (mem-miss-ro m pnum idx))))
+    (if p (bytes-ref p (bitwise-and addr 4095)) 0)))
 
 (define (mem:write-u8! m addr val)
   (let* ((pnum (arithmetic-shift addr -12))
-         (off (bitwise-and addr *page-mask*))
-         (p (mem-get-page-rw m pnum)))
-    (bytes-set! p off (bitwise-and val 255))))
+         (idx (bitwise-and pnum 63))
+         (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                (begin
+                  (if (vector-ref (vector-ref m 8) idx) (mem-check-smc! m addr) #f)
+                  (vector-ref (vector-ref m 7) idx))
+                (mem-miss-rw m pnum idx))))
+    (bytes-set! p (bitwise-and addr 4095) (bitwise-and val 255))))
 
 (define (mem:read-u16 m addr)
-  (let ((off (bitwise-and addr *page-mask*)))
+  (let ((off (bitwise-and addr 4095)))
     (if (<= off 4094)
-        (let ((p (mem-get-page-ro m (arithmetic-shift addr -12))))
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (vector-ref (vector-ref m 7) idx)
+                      (mem-miss-ro m pnum idx))))
           (if p (bytes-ref p off 'u16le) 0))
         (bitwise-ior (mem:read-u8 m addr)
                      (arithmetic-shift (mem:read-u8 m (+ addr 1)) 8)))))
 
 (define (mem:write-u16! m addr val)
-  (let ((off (bitwise-and addr *page-mask*))
+  (let ((off (bitwise-and addr 4095))
         (v (bitwise-and val 65535)))
     (if (<= off 4094)
-        (let ((p (mem-get-page-rw m (arithmetic-shift addr -12))))
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (begin
+                        (if (vector-ref (vector-ref m 8) idx) (mem-check-smc! m addr) #f)
+                        (vector-ref (vector-ref m 7) idx))
+                      (mem-miss-rw m pnum idx))))
           (bytes-set! p off v 'u16le))
         (begin
           (mem:write-u8! m addr (bitwise-and v 255))
           (mem:write-u8! m (+ addr 1) (bitwise-and (arithmetic-shift v -8) 255))))))
 
 (define (mem:read-u32 m addr)
-  (let ((off (bitwise-and addr *page-mask*)))
+  (let ((off (bitwise-and addr 4095)))
     (if (<= off 4092)
-        (let ((p (mem-get-page-ro m (arithmetic-shift addr -12))))
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (vector-ref (vector-ref m 7) idx)
+                      (mem-miss-ro m pnum idx))))
           (if p (bytes-ref p off 'u32le) 0))
         (bitwise-ior
           (bitwise-ior (mem:read-u8 m addr)
@@ -118,10 +174,16 @@
                        (arithmetic-shift (mem:read-u8 m (+ addr 3)) 24))))))
 
 (define (mem:write-u32! m addr val)
-  (let ((off (bitwise-and addr *page-mask*))
+  (let ((off (bitwise-and addr 4095))
         (v (bitwise-and val 4294967295)))
     (if (<= off 4092)
-        (let ((p (mem-get-page-rw m (arithmetic-shift addr -12))))
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (begin
+                        (if (vector-ref (vector-ref m 8) idx) (mem-check-smc! m addr) #f)
+                        (vector-ref (vector-ref m 7) idx))
+                      (mem-miss-rw m pnum idx))))
           (bytes-set! p off v 'u32le))
         (begin
           (mem:write-u8! m addr (bitwise-and v 255))
@@ -133,32 +195,55 @@
 (define (mem:read-u64-hi m addr) (mem:read-u32 m (+ addr 4)))
 
 (define (mem:write-u64-lohi! m addr lo hi)
-  (mem:write-u32! m addr lo)
-  (mem:write-u32! m (+ addr 4) hi))
+  (let ((off (bitwise-and addr 4095)))
+    (if (<= off 4088)
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (begin
+                        (if (vector-ref (vector-ref m 8) idx) (mem-check-smc! m addr) #f)
+                        (vector-ref (vector-ref m 7) idx))
+                      (mem-miss-rw m pnum idx))))
+          (bytes-set! p off (bitwise-and lo 4294967295) 'u32le)
+          (bytes-set! p (+ off 4) (bitwise-and hi 4294967295) 'u32le))
+        (begin
+          (mem:write-u32! m addr lo)
+          (mem:write-u32! m (+ addr 4) hi)))))
 
-;; Convenience for addresses/values that fit in a 48..60-bit fixnum.
 (define (mem:read-u64 m addr)
-  (+ (mem:read-u32 m addr) (* (mem:read-u32 m (+ addr 4)) 4294967296)))
+  (let ((off (bitwise-and addr 4095)))
+    (if (<= off 4088)
+        (let* ((pnum (arithmetic-shift addr -12))
+               (idx (bitwise-and pnum 63))
+               (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                      (vector-ref (vector-ref m 7) idx)
+                      (mem-miss-ro m pnum idx))))
+          (if p (+ (bytes-ref p off 'u32le) (* (bytes-ref p (+ off 4) 'u32le) 4294967296)) 0))
+        (+ (mem:read-u32 m addr) (* (mem:read-u32 m (+ addr 4)) 4294967296)))))
 
 (define (mem:write-u64! m addr val)
   (let* ((lo (bitwise-and val 4294967295))
          (hi (bitwise-and (arithmetic-shift val -32) 4294967295)))
-    (mem:write-u32! m addr lo)
-    (mem:write-u32! m (+ addr 4) hi)))
+    (mem:write-u64-lohi! m addr lo hi)))
 
 (define (mem:write-bytes! m addr bv src-off len)
-  (let loop ((i 0))
-    (if (< i len)
-        (let* ((cur (+ addr i))
-               (pnum (arithmetic-shift cur -12))
-               (poff (bitwise-and cur *page-mask*))
-               (rem (- len i))
-               (avail (- *page-size* poff))
-               (chunk (if (< rem avail) rem avail))
-               (p (mem-get-page-rw m pnum)))
-          (bytes-copy! p poff (bytes-slice bv (+ src-off i) (+ src-off i chunk)))
-          (loop (+ i chunk)))
-        (mem:bump-version! m))))
+  (let ((cp (vector-ref m 9)))
+    (let loop ((i 0) (touched-code #f))
+      (if (< i len)
+          (let* ((cur (+ addr i))
+                 (pnum (arithmetic-shift cur -12))
+                 (idx (bitwise-and pnum 63))
+                 (poff (bitwise-and cur 4095))
+                 (rem (- len i))
+                 (avail (- 4096 poff))
+                 (chunk (if (< rem avail) rem avail))
+                 (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                        (vector-ref (vector-ref m 7) idx)
+                        (mem-miss-rw m pnum idx)))
+                 (tc (or touched-code (if (hash-ref cp pnum #f) #t #f))))
+            (bytes-copy! p poff (bytes-slice bv (+ src-off i) (+ src-off i chunk)))
+            (loop (+ i chunk) tc))
+          (if touched-code (mem:bump-version! m) (mem:version m))))))
 
 (define (mem:read-bytes m addr len)
   (let ((out (make-bytes len 0)))
@@ -166,11 +251,14 @@
       (if (< i len)
           (let* ((cur (+ addr i))
                  (pnum (arithmetic-shift cur -12))
-                 (poff (bitwise-and cur *page-mask*))
+                 (idx (bitwise-and pnum 63))
+                 (poff (bitwise-and cur 4095))
                  (rem (- len i))
-                 (avail (- *page-size* poff))
+                 (avail (- 4096 poff))
                  (chunk (if (< rem avail) rem avail))
-                 (p (mem-get-page-ro m pnum)))
+                 (p (if (= (vector-ref (vector-ref m 6) idx) pnum)
+                        (vector-ref (vector-ref m 7) idx)
+                        (mem-miss-ro m pnum idx))))
             (if p
                 (bytes-copy! out i (bytes-slice p poff (+ poff chunk)))
                 #f)
@@ -194,8 +282,6 @@
               (bytes->string (make-bytes (reverse acc)))
               (loop (+ i 1) (cons b acc)))))))
 
-;; Modular integration with lib/sim/bus.aura:
-;; Responds to 'read and 'write bus transactions against this address space.
 (define (mem:attach-bus-port! m port)
   (port:set-handler! port
     (lambda (p txn)
