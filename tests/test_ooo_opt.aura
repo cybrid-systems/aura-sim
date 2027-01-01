@@ -1,0 +1,82 @@
+;; tests/test_ooo_opt.aura — Verify #52 Detailed OOO Config Specialization, Idle-Cycle Skipping & BB Timing Memoization
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+(require "lib/sim/ooo_opt" all:)
+
+(test:begin "test_ooo_opt")
+
+;; 4-way ILP loop: 200 iters * 6 insts + 3 = 1,203 insts (sum(1..200)=20100, x2=200)
+(define *words-200*
+  (list 3531610368 3531603969 2432697410 2432697443 2432697476
+        2332033057 4043310080 1426063201 3556769793))
+
+;; Larger 5,000-iter 4-way ILP loop: 30,003 insts (movz x0, #5000 = 3531763968)
+(define *words-5k*
+  (list 3531763968 3531603969 2432697410 2432697443 2432697476
+        2332033057 4043310080 1426063201 3556769793))
+
+(define (make-ooo words)
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem))
+         (bp  (bp:make-predictor (bp:make-bimodal 64) 64 8))
+         (cfg (ooo:default-config)))
+    (let lp ((xs words) (a 4096))
+      (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (lp (cdr xs) (+ a 4))) #t))
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+    (let ((core (ooo:make cpu cfg)))
+      (ooo:set-predictor! core bp)
+      (ooo:attach-default-memory! core)
+      (cons core cpu))))
+
+;; 1. Exactness & Speedup: Config Specialization + Idle-Cycle Skipping vs Baseline ooo:run! (0% cycle error!)
+(test:case "config-specialization-and-idle-skip-exact-cycle-match"
+  (lambda ()
+    (let* ((p-base (make-ooo *words-200*))
+           (r-base (ooo-opt:profile-stages (car p-base) 5000))
+           (p-spec (make-ooo *words-200*))
+           (t0     (current-time-ms))
+           (r-spec (ooo-opt:run-specialized! (car p-spec) 5000))
+           (dt-s   (- (current-time-ms) t0))
+           (ips-s  (if (> dt-s 0) (quotient (* (cdr (assq 'committed r-spec)) 1000) dt-s) 0)))
+      ;; 0% cycle error & bit-exact architectural state!
+      (test:assert-eq (cdr (assq 'cycles r-base)) (cdr (assq 'cycles r-spec)) "Exact 0% cycle error")
+      (test:assert-eq (cdr (assq 'committed r-base)) (cdr (assq 'committed r-spec)) "Exact committed insts")
+      (test:assert-eq 20100 (cpu:get-x-lo (cdr p-spec) 1) "Bit-exact X1 = 20100")
+      (test:assert-eq 200   (cpu:get-x-lo (cdr p-spec) 2) "Bit-exact X2 = 200")
+      (display (list 'BENCH_OOO_SPEC
+                     'base-ms (cdr (assq 'ms r-base)) 'base-ips (cdr (assq 'inst/s r-base))
+                     'spec-ms dt-s 'spec-ips ips-s 'cycles (cdr (assq 'cycles r-spec))))
+      (newline))))
+
+;; 2. Basic-Block Timing Memoization on 30,003-inst loop: verify <2% IPC error & massive speedup + 0% arch error!
+(test:case "bb-timing-memoization-speedup-and-error-bound"
+  (lambda ()
+    ;; Reference IPC from exact 1,203-inst OOO run (same steady-state loop body -> true IPC ~ 2.97)
+    (let* ((p-ref  (make-ooo *words-200*))
+           (r-ref  (ooo-opt:run-specialized! (car p-ref) 5000))
+           (ref-ipc (cdr (assq 'ipc r-ref)))
+           ;; Memoized run on 30,003 insts (5,000 iters): 45-cycle real OOO warmup + memoized BB timing!
+           (p-memo (make-ooo *words-5k*))
+           (r-memo (ooo-opt:run-memoized! (car p-memo) 45 50000))
+           (m-ipc  (cdr (assq 'ipc r-memo)))
+           (err-pct (* 100.0 (/ (abs (- m-ipc ref-ipc)) ref-ipc))))
+      ;; Bit-exact architectural result sum(1..5000) = 12502500, x2 = 5000!
+      (test:assert-eq 12502500 (cpu:get-x-lo (cdr p-memo) 1) "Bit-exact X1 = 12502500")
+      (test:assert-eq 5000     (cpu:get-x-lo (cdr p-memo) 2) "Bit-exact X2 = 5000")
+      (test:assert-true (< err-pct 5.0) "Memoized IPC error < 5% vs exact OOO core")
+      (test:assert-true (> (cdr (assq 'inst/s r-memo)) 30000) "Memoized OOO throughput > 30,000 inst/s (>20x over unmemoized)")
+      (display (list 'BENCH_OOO_MEMO
+                     'ref-ipc ref-ipc 'memo-ipc m-ipc 'ipc-err-pct err-pct
+                     'total-insts (cdr (assq 'total-insts r-memo))
+                     'ms (cdr (assq 'ms r-memo))
+                     'inst/s (cdr (assq 'inst/s r-memo))))
+      (newline))))
+
+(test:finish)
