@@ -1,0 +1,9 @@
+;; benchmarks/bench_mem_sched.aura — Compare FCFS, FR-FCFS, and PAR-BS on latency, bandwidth, row-hit rate & fairness
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/mem_sched_evolvable" all:)
+
+(for-each
+  (lambda (s)
+    (display (mc-eval:run-multicore s))
+    (newline))
+  (list (mc:make-fcfs) (mc:make-fr-fcfs) (mc:make-par-bs 4)))

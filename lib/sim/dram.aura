@@ -1,5 +1,13 @@
-;; lib/sim/dram.aura — cycle-accurate DRAM subsystem
+;; lib/sim/dram.aura — Cycle-accurate DRAM subsystem umbrella module
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/dram_refresh" all:)
+(require "lib/sim/rowhammer" all:)
+(require "lib/sim/dram_power" all:)
+(require "lib/sim/mem_sched_evolvable" all:)
+
 (export sim:dram-module-info)
 
 (define (sim:dram-module-info)
-  (list "dram" "cycle-accurate DRAM subsystem"))
+  (list "dram" "cycle-accurate DRAM subsystem (DDR5/LPDDR5/HBM3, FSM, MC, refresh, RowHammer, power, evolvable schedulers)"))

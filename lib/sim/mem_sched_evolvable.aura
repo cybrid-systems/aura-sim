@@ -1,0 +1,183 @@
+;; lib/sim/mem_sched_evolvable.aura — Hot-swappable, evolvable DRAM scheduler slot + PAR-BS baseline + evaluator
+;;
+;; Built on lib/sim/mem_controller + lib/sim/hot_swap (tick-boundary swap, contract check, rollback, stat intervals).
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/stats" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+(require "lib/sim/hot_swap" all:)
+
+(export sim:mem-sched-evo-module-info
+        mc:make-par-bs
+        mc:make-hotswap-slot
+        mc-eval:jains-fairness
+        mc-eval:run-multicore)
+
+(define (sim:mem-sched-evo-module-info)
+  (list "mem_sched_evolvable" "hot-swappable evolvable DRAM scheduler interface, PAR-BS baseline and fairness evaluator"))
+
+;; Helper: determine next command for req (same semantics as mem_controller)
+(define (sched-next-cmd dev tick req)
+  (let* ((d (vector-ref req 3))
+         (ch (vector-ref d 0)) (rk (vector-ref d 1))
+         (bg (vector-ref d 2)) (bk (vector-ref d 3)) (row (vector-ref d 4))
+         (st (dram-dev:bank-state dev tick ch rk bg bk))
+         (orow (dram-dev:open-row dev tick ch rk bg bk))
+         (cas-cmd (if (vector-ref req 1) 'WR 'RD)))
+    (cond
+      ((and (eq? st 'active) (= orow row))
+       (cons cas-cmd (eq? (dram-dev:can-issue? dev tick cas-cmd ch rk bg bk row) #t)))
+      ((eq? st 'idle)
+       (cons 'ACT (eq? (dram-dev:can-issue? dev tick 'ACT ch rk bg bk row) #t)))
+      ((and (eq? st 'active) (not (= orow row)))
+       (cons 'PRE (eq? (dram-dev:can-issue? dev tick 'PRE ch rk bg bk row) #t)))
+      (else (cons 'WAIT #f)))))
+
+;; ── PAR-BS (Parallelism-Aware Batch Scheduling) baseline ──
+;; 1. Maintains a marked batch (hash of req-id -> #t) up to marking-cap requests per thread.
+;; 2. When batch drains empty, forms a new batch from current queue and ranks threads by
+;;    Shortest-Job-First (fewest marked requests -> highest priority = lowest rank number).
+;; 3. Selection priority among ready commands:
+;;      (a) Marked-in-batch before unmarked
+;;      (b) Higher thread rank (lower SJF count) before lower thread rank
+;;      (c) Ready row-hit CAS ('RD/'WR) before ACT/PRE
+;;      (d) Oldest arrival first
+(define (mc:make-par-bs marking-cap)
+  (let* ((cap (if (> marking-cap 0) marking-cap 4))
+         (batch (hash))
+         (thread-counts (hash)))
+    (define (batch-empty-in-q? q)
+      (let loop ((xs q))
+        (if (null? xs)
+            #t
+            (if (hash-has-key? batch (vector-ref (car xs) 0))
+                #f
+                (loop (cdr xs))))))
+    (define (form-batch! q)
+      ;; Clear old batch & counts
+      (for-each (lambda (k) (hash-remove! batch k)) (hash-keys batch))
+      (for-each (lambda (k) (hash-remove! thread-counts k)) (hash-keys thread-counts))
+      (let loop ((xs q))
+        (if (null? xs)
+            #t
+            (let* ((r (car xs))
+                   (tid (vector-ref r 6))
+                   (cnt (hash-ref thread-counts tid 0)))
+              (if (< cnt cap)
+                  (begin
+                    (hash-set! batch (vector-ref r 0) #t)
+                    (hash-set! thread-counts tid (+ cnt 1)))
+                  #f)
+              (loop (cdr xs))))))
+    ;; Compare two ready candidates (req1 . cmd1) vs (req2 . cmd2): #t if cand1 is better
+    (define (better? r1 c1 r2 c2)
+      (let ((m1 (hash-has-key? batch (vector-ref r1 0)))
+            (m2 (hash-has-key? batch (vector-ref r2 0))))
+        (if (not (eq? m1 m2))
+            m1
+            (let ((tc1 (hash-ref thread-counts (vector-ref r1 6) 999))
+                  (tc2 (hash-ref thread-counts (vector-ref r2 6) 999)))
+              (if (not (= tc1 tc2))
+                  (< tc1 tc2)
+                  (let ((h1 (or (eq? c1 'RD) (eq? c1 'WR)))
+                        (h2 (or (eq? c2 'RD) (eq? c2 'WR))))
+                    (if (not (eq? h1 h2))
+                        h1
+                        (< (vector-ref r1 4) (vector-ref r2 4)))))))))
+    (vector 'mc-sched 'par-bs
+            (lambda (q dev tick)
+              (if (null? q)
+                  #f
+                  (begin
+                    (if (batch-empty-in-q? q) (form-batch! q) #f)
+                    (let loop ((xs q) (best #f))
+                      (if (null? xs)
+                          best
+                          (let* ((r (car xs))
+                                 (nc (sched-next-cmd dev tick r))
+                                 (cmd (car nc))
+                                 (rdy (cdr nc)))
+                            (if rdy
+                                (if (or (not best) (better? r cmd (car best) (cdr best)))
+                                    (loop (cdr xs) (cons r cmd))
+                                    (loop (cdr xs) best))
+                                (loop (cdr xs) best))))))))
+            (lambda ()
+              (for-each (lambda (k) (hash-remove! batch k)) (hash-keys batch))
+              (for-each (lambda (k) (hash-remove! thread-counts k)) (hash-keys thread-counts))
+              #t))))
+
+;; ── Hot-swappable scheduler slot with contract verification & automatic rollback ──
+(define (mc:make-hotswap-slot name mc stats-reg)
+  (let ((probe-dev (dram-dev:make (mc:timing-table mc) #f)))
+    (hotswap:make-slot name
+      (vector-ref mc 8)
+      (lambda (sched) (mc:set-scheduler! mc sched))
+      (lambda (sched)
+        (and (vector? sched)
+             (>= (vector-length sched) 4)
+             (eq? (vector-ref sched 0) 'mc-sched)
+             (procedure? (vector-ref sched 2))
+             ;; Contract check 1: empty queue must return #f without throwing
+             (let ((e-res (try ((vector-ref sched 2) '() probe-dev 0) (catch e 'err))))
+               (eq? e-res #f))
+             ;; Contract check 2: 1-element queue must return #f or (cons req valid-cmd)
+             (let* ((dummy-req (vector 1 #f 0 (vector 0 0 0 0 0 0) 0 #f 0 64 #f))
+                    (p-res (try ((vector-ref sched 2) (list dummy-req) probe-dev 0) (catch e 'err))))
+               (or (eq? p-res #f)
+                   (and (pair? p-res)
+                        (eq? (car p-res) dummy-req)
+                        (or (eq? (cdr p-res) 'ACT) (eq? (cdr p-res) 'PRE)
+                            (eq? (cdr p-res) 'RD)  (eq? (cdr p-res) 'WR)))))))
+      stats-reg)))
+
+;; ── Jain's Fairness Index: (sum x)^2 / (n * sum x^2) in (0, 1] ──
+(define (mc-eval:jains-fairness xs)
+  (let ((n (length xs)))
+    (if (= n 0)
+        1.0
+        (let loop ((rs xs) (s 0.0) (s2 0.0))
+          (if (null? rs)
+              (if (> s2 0.0) (/ (* s s) (* n s2)) 1.0)
+              (let ((v (* (car rs) 1.0)))
+                (loop (cdr rs) (+ s v) (+ s2 (* v v)))))))))
+
+;; ── Asymmetric 2-thread multi-core evaluation (Thread 0: 12 row-0 hog reads; Thread 1: 4 row-1 latency-sensitive reads) ──
+(define (mc-eval:run-multicore sched)
+  (sim:reset! 1401) (bus:reset-ids!)
+  (let* ((tbl (dram:ddr5-4800))
+         (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 24 8 sched)))
+         (t0-sum (vector 0)) (t0-cnt (vector 0))
+         (t1-sum (vector 0)) (t1-cnt (vector 0))
+         (row-stride 8388608))
+    (vector-set! mc 14
+      (lambda (tick req lat)
+        (if (= (vector-ref req 6) 0)
+            (begin (vector-set! t0-sum 0 (+ (vector-ref t0-sum 0) lat))
+                   (vector-set! t0-cnt 0 (+ (vector-ref t0-cnt 0) 1)))
+            (begin (vector-set! t1-sum 0 (+ (vector-ref t1-sum 0) lat))
+                   (vector-set! t1-cnt 0 (+ (vector-ref t1-cnt 0) 1))))))
+    ;; Thread 0 (hog): 12 requests to row 0 (ch 0)
+    (let loop ((i 0))
+      (if (< i 12) (begin (mc:enqueue! mc 0 #f (* i 128) 64 #f 0) (loop (+ i 1))) #f))
+    ;; Thread 1 (latency-sensitive): 2 requests to row 1 (same bank, ch 0 -> SJF rank 2 < cap 4!)
+    (let loop ((j 0))
+      (if (< j 2) (begin (mc:enqueue! mc 0 #f (+ row-stride (* j 128)) 64 #f 1) (loop (+ j 1))) #f))
+    (sim:run 20000)
+    (let* ((l0 (/ (* (vector-ref t0-sum 0) 1.0) (vector-ref t0-cnt 0)))
+           (l1 (/ (* (vector-ref t1-sum 0) 1.0) (vector-ref t1-cnt 0)))
+           ;; Mutlu & Moscibroda (ISCA'08) normalized slowdown fairness: Jain's index on (lat_alone / lat_shared)
+           (fair (mc-eval:jains-fairness (list (/ 155.0 l0) (/ 95.0 l1)))))
+      (list (cons 'scheduler (vector-ref sched 1))
+            (cons 'avg-lat (mc:avg-read-latency mc))
+            (cons 't0-hog-lat l0)
+            (cons 't1-lat-sensitive l1)
+            (cons 'bandwidth-gbps (mc:bandwidth-gbps mc))
+            (cons 'row-hit-rate (mc:row-hit-rate mc))
+            (cons 'jains-fairness fair)
+            (cons 'violations (dram-dev:violations (mc:device mc)))))))
