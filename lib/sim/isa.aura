@@ -1,5 +1,397 @@
-;; lib/sim/isa.aura — ISA interface (ARM64 first, RV64GC later)
-(export sim:isa-module-info)
+;; lib/sim/isa.aura — ISA description DSL and generated decoder (AArch64 A64 first, RV64GC later)
+;;
+;; An instruction is described once with definst:
+;;
+;;   (definst add-shifted-reg
+;;     (encoding (sf 1) (0 1) (0 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+;;     (asm "add")
+;;     (class alu)
+;;     (semantics a64-add-shifted-reg))
+;;
+;; Encoding fields are listed from bit 31 down to bit 0. A field is either a
+;; fixed bit pattern written as binary digits, such as (01011 5) — the first
+;; element is the bits, the second is the width — or an operand field (name width). The decoder (mask/match tables and operand
+;; extraction) is generated from these descriptions; adding an instruction only
+;; requires adding a definst.
+;;
+;; Decoded instructions are vectors:
+;;   #(name class asm semantics operands)
+;; where operands is a list of (operand-name . value) pairs in encoding order.
+;; isa:decode returns #f for encodings that match no description.
 
 (define (sim:isa-module-info)
   (list "isa" "ISA interface (ARM64 first, RV64GC later)"))
+
+(export sim:isa-module-info definst isa-define-inst! isa:decode isa:instruction-count isa:instruction-names isa:decoded-name
+        isa:decoded-class isa:decoded-asm isa:decoded-semantics isa:decoded-operands
+        isa:operand isa:register-isa! isa:use-isa! isa:current-isa isa:isa-names)
+
+;; ── Bit helpers ──
+(define (isa-bit-width-mask w)
+  (- (arithmetic-shift 1 w) 1))
+
+(define (isa-extract word hi w)
+  (bitwise-and (arithmetic-shift word (- w (+ hi 1))) (isa-bit-width-mask w)))
+
+;; A fixed pattern is written with digits 0/1 only. Returns the numeric value,
+;; or -1 if the symbol contains another digit.
+(define (isa-bits-value lit)
+  (let ((s (number->string lit)))
+    (let loop ((i 0) (n (string-length s)) (acc 0))
+      (if (>= i n)
+          acc
+          (let ((c (char->integer (string-ref s i))))
+            (if (or (= c 48) (= c 49))
+                (loop (+ i 1) n (+ (* acc 2) (- c 48)))
+                -1))))))
+
+(define (isa-fixed-field? f)
+  (number? (car f)))
+
+;; ── Description registry ──
+;; Each ISA plugin owns a list of descriptors:
+;;   (name mask match fields asm class semantics)
+;; fields: list of (name hi width) for operand fields, high to low.
+(define *isa-plugins* (make-vector 1 '()))   ;; list of (isa-name . descriptor-list-cell)
+(define *isa-current* (make-vector 1 '()))    ;; descriptor list of the active ISA
+(define *isa-current-name* (make-vector 1 'a64))
+
+(define (isa-plugin-cell name plugins)
+  (if (null? plugins)
+      #f
+      (if (eq? (car (car plugins)) name)
+          (cdr (car plugins))
+          (isa-plugin-cell name (cdr plugins)))))
+
+(define (isa:register-isa! name)
+  (if (isa-plugin-cell name (vector-ref *isa-plugins* 0))
+      #f
+      (begin
+        (vector-set! *isa-plugins* 0 (cons (cons name (make-vector 1 '())) (vector-ref *isa-plugins* 0)))
+        #t)))
+
+(define (isa:use-isa! name)
+  (let ((cell (isa-plugin-cell name (vector-ref *isa-plugins* 0))))
+    (if cell
+        (begin
+          (vector-set! *isa-current* 0 cell)
+          (vector-set! *isa-current-name* 0 name)
+          #t)
+        #f)))
+
+(define (isa:current-isa) (vector-ref *isa-current-name* 0))
+
+(define (isa-plugin-names plugins acc)
+  (if (null? plugins)
+      acc
+      (isa-plugin-names (cdr plugins) (cons (car (car plugins)) acc))))
+
+(define (isa:isa-names) (isa-plugin-names (vector-ref *isa-plugins* 0) '()))
+
+(isa:register-isa! 'a64)
+(isa:use-isa! 'a64)
+
+;; Compile encoding fields into (mask match operand-fields).
+(define (isa-compile-fields fields bit acc-mask acc-match acc-ops)
+  (if (null? fields)
+      (if (= bit -1)
+          (list acc-mask acc-match acc-ops)
+          (error "definst: encoding fields cover" (+ bit 1) "bits too few (need 32)"))
+      (let* ((f (car fields))
+             (w (car (cdr f)))
+             (hi bit)
+             (lo (+ (- bit w) 1)))
+        (if (< lo 0)
+            (error "definst: encoding fields exceed 32 bits" f)
+            (if (isa-fixed-field? f)
+                (let ((v (isa-bits-value (car f))))
+                  (if (or (< v 0) (> v (isa-bit-width-mask w)))
+                      (error "definst: invalid fixed bit pattern" f)
+                      (isa-compile-fields (cdr fields) (- lo 1)
+                        (bitwise-ior acc-mask (arithmetic-shift (isa-bit-width-mask w) lo))
+                        (bitwise-ior acc-match (arithmetic-shift v lo))
+                        acc-ops)))
+                (isa-compile-fields (cdr fields) (- lo 1) acc-mask acc-match
+                  (append acc-ops (list (list (car f) hi w)))))))))
+
+(define (isa-clause-rest clauses key default)
+  (if (null? clauses)
+      default
+      (if (eq? (car (car clauses)) key)
+          (cdr (car clauses))
+          (isa-clause-rest (cdr clauses) key default))))
+
+(define (isa-clause-value clauses key default)
+  (let ((rest (isa-clause-rest clauses key #f)))
+    (if (eq? rest #f)
+        default
+        (if (pair? rest) (car rest) rest))))
+
+(define (isa-clause-list clauses key)
+  (let ((rest (isa-clause-rest clauses key '())))
+    (if (pair? rest) rest '())))
+
+;; Called by the definst macro at load time.
+(define (isa-define-inst! isa-name name clauses)
+  (let ((cell (isa-plugin-cell isa-name (vector-ref *isa-plugins* 0))))
+    (if (not cell)
+        (error "definst: unknown ISA" isa-name)
+        (let* ((enc (isa-clause-list clauses 'encoding))
+               (compiled (isa-compile-fields enc 31 0 0 '()))
+               (desc (list name (car compiled) (car (cdr compiled)) (car (cdr (cdr compiled)))
+                           (isa-clause-value clauses 'asm "")
+                           (isa-clause-value clauses 'class 'other)
+                           (isa-clause-value clauses 'semantics #f)
+                           (isa-clause-list clauses 'constraint))))
+          (vector-set! cell 0 (append (vector-ref cell 0) (list desc)))
+          name))))
+
+;; (definst name clause...)            — A64 description
+;; (definst (isa name) clause...)      — description for another ISA plugin
+(defmacro (definst head . clauses)
+  (if (pair? head)
+      (list 'isa-define-inst! (list 'quote (car head)) (list 'quote (car (cdr head))) (list 'quote clauses))
+      (list 'isa-define-inst! (list 'quote 'a64) (list 'quote head) (list 'quote clauses))))
+
+
+;; Optional decode constraints reject reserved encodings that still match
+;; the mask. A failed constraint means the encoding is unallocated.
+(define (isa-sf word) (isa-extract word 31 1))
+(define (isa-constraint-ok? word c)
+  (cond
+    ((eq? c 'sf0-imm6-clear)
+     (if (= (isa-sf word) 0) (= (isa-extract word 15 1) 0) #t))
+    ((eq? c 'shift-not-reserved)
+     (not (= (isa-extract word 23 2) 3)))
+    ((eq? c 'sf0-hw-low)
+     (if (= (isa-sf word) 0) (= (isa-extract word 22 1) 0) #t))
+    ((eq? c 'pair-opc-valid)
+     (not (= (isa-extract word 31 2) 3)))
+    (else #t)))
+(define (isa-constraints-ok? word cs)
+  (if (null? cs)
+      #t
+      (if (isa-constraint-ok? word (car cs))
+          (isa-constraints-ok? word (cdr cs))
+          #f)))
+
+;; ── Generated decoder ──
+(define (isa-extract-operands word fields acc)
+  (if (null? fields)
+      acc
+      (let ((f (car fields)))
+        (isa-extract-operands word (cdr fields)
+          (append acc (list (cons (car f) (isa-extract word (car (cdr f)) (car (cdr (cdr f)))))))))))
+
+(define (isa-match-loop word descs)
+  (if (null? descs)
+      #f
+      (let ((d (car descs)))
+        (if (= (bitwise-and word (car (cdr d))) (car (cdr (cdr d))))
+            (if (isa-constraints-ok? word (list-ref d 7))
+                (let ((fields (car (cdr (cdr (cdr d))))))
+                  (vector (car d)
+                          (car (cdr (cdr (cdr (cdr (cdr d))))))
+                          (car (cdr (cdr (cdr (cdr d)))))
+                          (car (cdr (cdr (cdr (cdr (cdr (cdr d)))))))
+                          (isa-extract-operands word fields '())))
+                #f)
+            (isa-match-loop word (cdr descs))))))
+
+(define (isa:decode word)
+  (isa-match-loop (bitwise-and word 4294967295) (vector-ref (vector-ref *isa-current* 0) 0)))
+
+(define (isa:instruction-count)
+  (length (vector-ref (vector-ref *isa-current* 0) 0)))
+
+(define (isa-names-of descs acc)
+  (if (null? descs) acc (isa-names-of (cdr descs) (append acc (list (car (car descs)))))))
+
+(define (isa:instruction-names)
+  (isa-names-of (vector-ref (vector-ref *isa-current* 0) 0) '()))
+
+(define (isa:decoded-name d) (vector-ref d 0))
+(define (isa:decoded-class d) (vector-ref d 1))
+(define (isa:decoded-asm d) (vector-ref d 2))
+(define (isa:decoded-semantics d) (vector-ref d 3))
+(define (isa:decoded-operands d) (vector-ref d 4))
+
+(define (isa-operand-lookup ops name)
+  (if (null? ops)
+      #f
+      (if (eq? (car (car ops)) name)
+          (cdr (car ops))
+          (isa-operand-lookup (cdr ops) name))))
+
+(define (isa:operand d name)
+  (isa-operand-lookup (vector-ref d 4) name))
+
+;; ── AArch64 A64 descriptions ──
+;; Field order is bit 31 down to bit 0. Fixed patterns are binary digits.
+
+;; Data processing -- shifted register
+(definst add-shifted-reg
+  (encoding (sf 1) (0 1) (0 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "add") (class alu) (semantics a64-add-shifted-reg)
+  (constraint sf0-imm6-clear shift-not-reserved))
+(definst adds-shifted-reg
+  (encoding (sf 1) (0 1) (1 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "adds") (class alu) (semantics a64-adds-shifted-reg)
+  (constraint sf0-imm6-clear shift-not-reserved))
+(definst sub-shifted-reg
+  (encoding (sf 1) (1 1) (0 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "sub") (class alu) (semantics a64-sub-shifted-reg)
+  (constraint sf0-imm6-clear shift-not-reserved))
+(definst subs-shifted-reg
+  (encoding (sf 1) (1 1) (1 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "subs") (class alu) (semantics a64-subs-shifted-reg)
+  (constraint sf0-imm6-clear shift-not-reserved))
+
+(definst and-shifted-reg
+  (encoding (sf 1) (00 2) (01010 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "and") (class alu) (semantics a64-and-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst bic-shifted-reg
+  (encoding (sf 1) (00 2) (01010 5) (shift 2) (1 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "bic") (class alu) (semantics a64-bic-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst orr-shifted-reg
+  (encoding (sf 1) (01 2) (01010 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "orr") (class alu) (semantics a64-orr-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst orn-shifted-reg
+  (encoding (sf 1) (01 2) (01010 5) (shift 2) (1 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "orn") (class alu) (semantics a64-orn-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst eor-shifted-reg
+  (encoding (sf 1) (10 2) (01010 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "eor") (class alu) (semantics a64-eor-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst eon-shifted-reg
+  (encoding (sf 1) (10 2) (01010 5) (shift 2) (1 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "eon") (class alu) (semantics a64-eon-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst ands-shifted-reg
+  (encoding (sf 1) (11 2) (01010 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "ands") (class alu) (semantics a64-ands-shifted-reg)
+  (constraint sf0-imm6-clear))
+(definst bics-shifted-reg
+  (encoding (sf 1) (11 2) (01010 5) (shift 2) (1 1) (rm 5) (imm6 6) (rn 5) (rd 5))
+  (asm "bics") (class alu) (semantics a64-bics-shifted-reg)
+  (constraint sf0-imm6-clear))
+
+;; Data processing -- immediate
+(definst add-imm
+  (encoding (sf 1) (0 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "add") (class alu) (semantics a64-add-imm))
+(definst adds-imm
+  (encoding (sf 1) (0 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "adds") (class alu) (semantics a64-adds-imm))
+(definst sub-imm
+  (encoding (sf 1) (1 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "sub") (class alu) (semantics a64-sub-imm))
+(definst subs-imm
+  (encoding (sf 1) (1 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "subs") (class alu) (semantics a64-subs-imm))
+
+(definst movn
+  (encoding (sf 1) (00 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movn") (class alu) (semantics a64-movn)
+  (constraint sf0-hw-low))
+(definst movz
+  (encoding (sf 1) (10 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movz") (class alu) (semantics a64-movz)
+  (constraint sf0-hw-low))
+(definst movk
+  (encoding (sf 1) (11 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movk") (class alu) (semantics a64-movk)
+  (constraint sf0-hw-low))
+
+(definst adr
+  (encoding (0 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
+  (asm "adr") (class alu) (semantics a64-adr))
+(definst adrp
+  (encoding (1 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
+  (asm "adrp") (class alu) (semantics a64-adrp))
+
+;; Branches
+(definst b
+  (encoding (0 1) (00101 5) (imm26 26))
+  (asm "b") (class branch) (semantics a64-b))
+(definst bl
+  (encoding (1 1) (00101 5) (imm26 26))
+  (asm "bl") (class branch) (semantics a64-bl))
+(definst b-cond
+  (encoding (01010100 8) (imm19 19) (0 1) (condcode 4))
+  (asm "bcond") (class branch) (semantics a64-b-cond))
+(definst cbz
+  (encoding (sf 1) (011010 6) (0 1) (imm19 19) (rt 5))
+  (asm "cbz") (class branch) (semantics a64-cbz))
+(definst cbnz
+  (encoding (sf 1) (011010 6) (1 1) (imm19 19) (rt 5))
+  (asm "cbnz") (class branch) (semantics a64-cbnz))
+(definst br
+  (encoding (1101011 7) (0000 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "br") (class branch) (semantics a64-br))
+(definst blr
+  (encoding (1101011 7) (0001 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "blr") (class branch) (semantics a64-blr))
+(definst ret
+  (encoding (1101011 7) (0010 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "ret") (class branch) (semantics a64-ret))
+
+;; Loads and stores, unsigned immediate
+(definst str-imm-uoff
+  (encoding (size 2) (111 3) (0 1) (01 2) (00 2) (imm12 12) (rn 5) (rt 5))
+  (asm "str") (class load-store) (semantics a64-str-imm))
+(definst ldr-imm-uoff
+  (encoding (size 2) (111 3) (0 1) (01 2) (01 2) (imm12 12) (rn 5) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-imm))
+
+;; Load/store pair
+(definst stp-signed
+  (encoding (opc 2) (101 3) (0 1) (010 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp)
+  (constraint pair-opc-valid))
+(definst ldp-signed
+  (encoding (opc 2) (101 3) (0 1) (010 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp)
+  (constraint pair-opc-valid))
+(definst stp-pre
+  (encoding (opc 2) (101 3) (0 1) (011 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp-pre)
+  (constraint pair-opc-valid))
+(definst ldp-pre
+  (encoding (opc 2) (101 3) (0 1) (011 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp-pre)
+  (constraint pair-opc-valid))
+(definst stp-post
+  (encoding (opc 2) (101 3) (0 1) (001 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp-post)
+  (constraint pair-opc-valid))
+(definst ldp-post
+  (encoding (opc 2) (101 3) (0 1) (001 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp-post)
+  (constraint pair-opc-valid))
+
+;; Multiply / divide
+(definst madd
+  (encoding (sf 1) (00 2) (11011 5) (000 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "madd") (class muldiv) (semantics a64-madd))
+(definst msub
+  (encoding (sf 1) (00 2) (11011 5) (000 3) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
+  (asm "msub") (class muldiv) (semantics a64-msub))
+(definst sdiv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000011 6) (rn 5) (rd 5))
+  (asm "sdiv") (class muldiv) (semantics a64-sdiv))
+(definst udiv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000010 6) (rn 5) (rd 5))
+  (asm "udiv") (class muldiv) (semantics a64-udiv))
+
+;; System
+(definst svc
+  (encoding (11010100 8) (000 3) (imm16 16) (00001 5))
+  (asm "svc") (class system) (semantics a64-svc))
+(definst nop
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000000 7) (11111 5))
+  (asm "nop") (class system) (semantics a64-nop))

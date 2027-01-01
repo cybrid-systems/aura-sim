@@ -1,0 +1,51 @@
+;; tests/test_isa.aura — A64 指令描述 DSL 与生成译码器
+(require "lib/sim/test" all:)
+(require "lib/sim/isa" all:)
+
+(test:begin "isa")
+
+(define (decode-name w)
+  (let ((d (isa:decode w)))
+    (if d (isa:decoded-name d) 'none)))
+
+(test:case "descriptions-generate-decoder"
+  (lambda ()
+    (test:assert-true (> (isa:instruction-count) 30) "A64 descriptions registered")
+    (test:assert-eq 'a64 (isa:current-isa) "default ISA is a64")))
+
+(test:case "decode-known-encodings"
+  (lambda ()
+    ;; Encodings assembled by clang -target aarch64 and checked with capstone.
+    (test:assert-eq 'add-shifted-reg (decode-name 2332164128) "add x0, x1, x2")
+    (test:assert-eq 'sub-shifted-reg (decode-name 3405905952) "sub x0, x1, x2")
+    (test:assert-eq 'orr-shifted-reg (decode-name 2852193248) "mov x0, x1 is orr alias")
+    (test:assert-eq 'add-imm (decode-name 2432701472) "add x0, x1, #5")
+    (test:assert-eq 'movz (decode-name 3531753088) "movz x0, #0x1234")
+    (test:assert-eq 'b (decode-name 335544324) "b")
+    (test:assert-eq 'bl (decode-name 2483027976) "bl")
+    (test:assert-eq 'b-cond (decode-name 1409286208) "b.eq")
+    (test:assert-eq 'ret (decode-name 3596551104) "ret")
+    (test:assert-eq 'ldr-imm-uoff (decode-name 4181721120) "ldr x0, [x1]")
+    (test:assert-eq 'ldp-signed (decode-name 2839611360) "ldp x0, x1, [sp, #16]")
+    (test:assert-eq 'stp-pre (decode-name 2847898621) "stp x29, x30, [sp, #-16]!")
+    (test:assert-eq 'madd (decode-name 2600631328) "mul x0, x1, x2")
+    (test:assert-eq 'svc (decode-name 3556769793) "svc #0")
+    (test:assert-eq 'nop (decode-name 3573751839) "nop")
+    (test:assert-eq 'adr (decode-name 268435456) "adr x0")
+    (test:assert-eq 'adrp (decode-name 2415919105) "adrp x1")))
+
+(test:case "decode-operands"
+  (lambda ()
+    (let ((d (isa:decode 2332164128)))
+      (test:assert-eq 1 (isa:operand d 'sf) "sf")
+      (test:assert-eq 2 (isa:operand d 'rm) "rm")
+      (test:assert-eq 1 (isa:operand d 'rn) "rn")
+      (test:assert-eq 0 (isa:operand d 'rd) "rd")
+      (test:assert-eq 'alu (isa:decoded-class d) "class"))))
+
+(test:case "reserved-shifted-register-rejected"
+  (lambda ()
+    ;; 0x0b52bbf7: 32-bit ADD shifted register with imm6 bit 5 set, unallocated.
+    (test:assert-eq 'none (decode-name 189971447) "reserved imm6 rejected")))
+
+(test:finish)
