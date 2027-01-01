@@ -1,0 +1,367 @@
+;; lib/sim/dram_device.aura — Cycle-accurate DRAM bank/bank-group/rank/channel state machine & timing checker
+;;
+;; Bank states: 'idle | 'activating | 'active | 'precharging | 'refreshing
+;; Commands: 'ACT | 'PRE | 'PREab | 'RD | 'WR | 'REFab | 'REFpb | 'RFMab | 'RFMpb
+;; Enforces JEDEC bank, bank-group, rank (incl. tFAW 4-ACT window), and channel timing constraints.
+;;
+;; Pure Aura, zero third-party dependencies, O(1) vector indexing on hot paths.
+
+(require "lib/sim/dram_timing" all:)
+
+(export sim:dram-device-module-info
+        dram-dev:make dram-dev:device?
+        dram-dev:timing-table dram-dev:bank-state dram-dev:open-row
+        dram-dev:can-issue? dram-dev:issue!
+        dram-dev:set-cmd-hook!
+        dram-dev:cmd-counts dram-dev:violations)
+
+(define (sim:dram-device-module-info)
+  (list "dram_device" "cycle-accurate DRAM bank/rank/channel FSM with full JEDEC timing checker"))
+
+;; ── Bank vector (11 slots) ──
+;; 0: state ('idle | 'activating | 'active | 'precharging | 'refreshing)
+;; 1: open-row (-1 if closed)
+;; 2: state-done-tick (when activating->active, precharging->idle, refreshing->idle)
+;; 3: last-act  4: last-pre  5: last-rd  6: last-wr  7: last-ref
+;; 8: next-act-ok  9: next-pre-ok  10: next-cas-ok
+(define (make-bank)
+  (vector 'idle -1 -1 -1000000 -1000000 -1000000 -1000000 -1000000 0 0 0))
+
+;; ── Bank-group vector (4 slots): 0: last-act  1: last-rd  2: last-wr  3: banks-vec ──
+(define (make-bg n-banks)
+  (let ((bks (make-vector n-banks #f)))
+    (let loop ((i 0))
+      (if (< i n-banks) (begin (vector-set! bks i (make-bank)) (loop (+ i 1))) #f))
+    (vector -1000000 -1000000 -1000000 bks)))
+
+;; ── Rank vector (9 slots) ──
+;; 0: last-act  1: last-rd  2: last-wr  3: ref-done-tick
+;; 4: faw-ring (4-slot vector of last 4 ACT ticks)  5: faw-idx (0..3)
+;; 6: bgs-vec  7: n-bgs  8: n-banks-per-bg
+(define (make-rank n-bgs n-banks)
+  (let ((bgs (make-vector n-bgs #f)))
+    (let loop ((i 0))
+      (if (< i n-bgs) (begin (vector-set! bgs i (make-bg n-banks)) (loop (+ i 1))) #f))
+    (vector -1000000 -1000000 -1000000 -1
+            (vector -1000000 -1000000 -1000000 -1000000)
+            0 bgs n-bgs n-banks)))
+
+;; ── Channel vector (3 slots): 0: last-cmd-tick  1: data-bus-free-tick  2: ranks-vec ──
+(define (make-channel n-ranks n-bgs n-banks)
+  (let ((rks (make-vector n-ranks #f)))
+    (let loop ((i 0))
+      (if (< i n-ranks) (begin (vector-set! rks i (make-rank n-bgs n-banks)) (loop (+ i 1))) #f))
+    (vector -1000000 0 rks)))
+
+;; ── Device vector (7 slots) ──
+;; 0: 'sim-dram-dev  1: timing-table  2: channels-vec
+;; 3: cmd-counts #(0:ACT 1:PRE 2:RD 3:WR 4:REFab 5:REFpb 6:RFM)
+;; 4: violation-count  5: strict? (#t raises error on violation, #f records only)
+;; 6: cmd-hook (#f or (lambda (tick cmd ch rk bg bk row) ...))
+(define (dram-dev:make tbl . opt-strict)
+  (if (not (dram:timing-table? tbl))
+      (error "dram-dev:make: expected a dram:timing-table")
+      #f)
+  (let* ((ov (dram:org-vec tbl))
+         (n-ch (vector-ref ov 0))
+         (n-rk (vector-ref ov 1))
+         (n-bg (vector-ref ov 2))
+         (n-bk (vector-ref ov 3))
+         (chs (make-vector n-ch #f))
+         (strict? (if (null? opt-strict) #t (car opt-strict))))
+    (let loop ((i 0))
+      (if (< i n-ch) (begin (vector-set! chs i (make-channel n-rk n-bg n-bk)) (loop (+ i 1))) #f))
+    (vector 'sim-dram-dev tbl chs (vector 0 0 0 0 0 0 0) 0 strict? #f)))
+
+(define (dram-dev:device? x)
+  (and (vector? x) (= (vector-length x) 7) (eq? (vector-ref x 0) 'sim-dram-dev)))
+(define (dram-dev:timing-table d) (vector-ref d 1))
+(define (dram-dev:violations d) (vector-ref d 4))
+(define (dram-dev:set-cmd-hook! d fn) (vector-set! d 6 fn) d)
+
+(define (dev-get-ch d ch) (vector-ref (vector-ref d 2) ch))
+(define (dev-get-rk d ch rk) (vector-ref (vector-ref (dev-get-ch d ch) 2) rk))
+(define (dev-get-bg d ch rk bg) (vector-ref (vector-ref (dev-get-rk d ch rk) 6) bg))
+(define (dev-get-bk d ch rk bg bk) (vector-ref (vector-ref (dev-get-bg d ch rk bg) 3) bk))
+
+;; Advance transient bank state ('activating -> 'active, 'precharging/'refreshing -> 'idle) at tick
+(define (bank-sync-state! b tick)
+  (let ((st (vector-ref b 0))
+        (done (vector-ref b 2)))
+    (cond
+      ((and (eq? st 'activating) (>= tick done))
+       (vector-set! b 0 'active)
+       'active)
+      ((and (or (eq? st 'precharging) (eq? st 'refreshing)) (>= tick done))
+       (vector-set! b 0 'idle)
+       (vector-set! b 1 -1)
+       'idle)
+      (else st))))
+
+(define (dram-dev:bank-state d tick ch rk bg bk)
+  (bank-sync-state! (dev-get-bk d ch rk bg bk) tick))
+
+(define (dram-dev:open-row d tick ch rk bg bk)
+  (let ((b (dev-get-bk d ch rk bg bk)))
+    (bank-sync-state! b tick)
+    (vector-ref b 1)))
+
+(define (rank-all-banks-idle? rk-v tick)
+  (let ((bgs (vector-ref rk-v 6))
+        (nbg (vector-ref rk-v 7))
+        (nbk (vector-ref rk-v 8)))
+    (let gloop ((g 0))
+      (if (>= g nbg)
+          #t
+          (let ((bks (vector-ref (vector-ref bgs g) 3)))
+            (let bloop ((k 0))
+              (if (>= k nbk)
+                  (gloop (+ g 1))
+                  (if (eq? (bank-sync-state! (vector-ref bks k) tick) 'idle)
+                      (bloop (+ k 1))
+                      #f))))))))
+
+;; ── Timing constraint checker: returns #t if legal, or (cons 'violation reason-sym) ──
+(define (dram-dev:can-issue? d tick cmd ch rk bg bk row)
+  (let* ((tv (dram:timing-vec (vector-ref d 1)))
+         (tCL    (vector-ref tv 1))
+         (tCWL   (vector-ref tv 2))
+         (tRCD   (vector-ref tv 3))
+         (tRP    (vector-ref tv 4))
+         (tRAS   (vector-ref tv 5))
+         (tRC    (vector-ref tv 6))
+         (tRRDS  (vector-ref tv 7))
+         (tRRDL  (vector-ref tv 8))
+         (tFAW   (vector-ref tv 9))
+         (tCCDS  (vector-ref tv 10))
+         (tCCDL  (vector-ref tv 11))
+         (tWTRS  (vector-ref tv 12))
+         (tWTRL  (vector-ref tv 13))
+         (tWR    (vector-ref tv 14))
+         (tRTP   (vector-ref tv 15))
+         (tRTW   (vector-ref tv 16))
+         (tBL    (vector-ref tv 17))
+         (ch-v (dev-get-ch d ch))
+         (rk-v (dev-get-rk d ch rk))
+         (bg-v (dev-get-bg d ch rk bg))
+         (bk-v (dev-get-bk d ch rk bg bk))
+         (st (bank-sync-state! bk-v tick)))
+    (cond
+      ;; Rank-wide refresh blocks all commands until ref-done-tick
+      ((< tick (vector-ref rk-v 3))
+       (cons 'violation 'tRFC))
+
+      ((eq? cmd 'ACT)
+       (cond
+         ((not (eq? st 'idle)) (cons 'violation 'bank-not-idle))
+         ((< tick (vector-ref bk-v 8)) (cons 'violation 'tRP-or-tRC-or-tRFCpb))
+         ((< (- tick (vector-ref bk-v 3)) tRC) (cons 'violation 'tRC))
+         ((< (- tick (vector-ref bg-v 0)) tRRDL) (cons 'violation 'tRRD-L))
+         ((< (- tick (vector-ref rk-v 0)) tRRDS) (cons 'violation 'tRRD-S))
+         ((< (- tick (vector-ref (vector-ref rk-v 4) (vector-ref rk-v 5))) tFAW) (cons 'violation 'tFAW))
+         (else #t)))
+
+      ((eq? cmd 'PRE)
+       (cond
+         ((eq? st 'refreshing) (cons 'violation 'bank-refreshing))
+         ((eq? st 'precharging) (cons 'violation 'already-precharging))
+         ((eq? st 'idle) #t)
+         ((< (- tick (vector-ref bk-v 3)) tRAS) (cons 'violation 'tRAS))
+         ((< (- tick (vector-ref bk-v 5)) tRTP) (cons 'violation 'tRTP))
+         ((< (- tick (vector-ref bk-v 6)) (+ tCWL tBL tWR)) (cons 'violation 'tWR))
+         (else #t)))
+
+      ((eq? cmd 'PREab)
+       ;; Check all active banks in rank satisfy tRAS/tRTP/tWR
+       (let ((bgs (vector-ref rk-v 6)) (nbg (vector-ref rk-v 7)) (nbk (vector-ref rk-v 8)))
+         (let gloop ((g 0))
+           (if (>= g nbg)
+               #t
+               (let ((bks (vector-ref (vector-ref bgs g) 3)))
+                 (let bloop ((k 0))
+                   (if (>= k nbk)
+                       (gloop (+ g 1))
+                       (let* ((b (vector-ref bks k))
+                              (bs (bank-sync-state! b tick)))
+                         (cond
+                           ((eq? bs 'refreshing) (cons 'violation 'bank-refreshing))
+                           ((or (eq? bs 'active) (eq? bs 'activating))
+                            (cond
+                              ((< (- tick (vector-ref b 3)) tRAS) (cons 'violation 'tRAS))
+                              ((< (- tick (vector-ref b 5)) tRTP) (cons 'violation 'tRTP))
+                              ((< (- tick (vector-ref b 6)) (+ tCWL tBL tWR)) (cons 'violation 'tWR))
+                              (else (bloop (+ k 1)))))
+                           (else (bloop (+ k 1))))))))))))
+
+      ((eq? cmd 'RD)
+       (cond
+         ((not (eq? st 'active))
+          (if (eq? st 'activating) (cons 'violation 'tRCD) (cons 'violation 'bank-not-active)))
+         ((and (>= row 0) (not (= (vector-ref bk-v 1) row))) (cons 'violation 'row-mismatch))
+         ((< (- tick (vector-ref bk-v 3)) tRCD) (cons 'violation 'tRCD))
+         ((< (- tick (vector-ref bg-v 1)) tCCDL) (cons 'violation 'tCCD-L))
+         ((< (- tick (vector-ref rk-v 1)) tCCDS) (cons 'violation 'tCCD-S))
+         ((< (- tick (vector-ref bg-v 2)) (+ tCWL tBL tWTRL)) (cons 'violation 'tWTR-L))
+         ((< (- tick (vector-ref rk-v 2)) (+ tCWL tBL tWTRS)) (cons 'violation 'tWTR-S))
+         (else #t)))
+
+      ((eq? cmd 'WR)
+       (cond
+         ((not (eq? st 'active))
+          (if (eq? st 'activating) (cons 'violation 'tRCD) (cons 'violation 'bank-not-active)))
+         ((and (>= row 0) (not (= (vector-ref bk-v 1) row))) (cons 'violation 'row-mismatch))
+         ((< (- tick (vector-ref bk-v 3)) tRCD) (cons 'violation 'tRCD))
+         ((< (- tick (vector-ref bg-v 2)) tCCDL) (cons 'violation 'tCCD-L))
+         ((< (- tick (vector-ref rk-v 2)) tCCDS) (cons 'violation 'tCCD-S))
+         ((< (- tick (vector-ref rk-v 1)) tRTW) (cons 'violation 'tRTW))
+         (else #t)))
+
+      ((or (eq? cmd 'REFab) (eq? cmd 'RFMab))
+       (if (not (rank-all-banks-idle? rk-v tick))
+           (cons 'violation 'rank-not-idle-for-REFab)
+           #t))
+
+      ((or (eq? cmd 'REFpb) (eq? cmd 'RFMpb))
+       (if (not (eq? st 'idle))
+           (cons 'violation 'bank-not-idle-for-REFpb)
+           #t))
+
+      (else (cons 'violation 'unknown-cmd)))))
+
+(define (max2 a b) (if (> a b) a b))
+
+;; ── Issue command at tick: checks timing, transitions FSM, returns completion tick ──
+(define (dram-dev:issue! d tick cmd ch rk bg bk row)
+  (let ((chk (dram-dev:can-issue? d tick cmd ch rk bg bk row)))
+    (if (not (eq? chk #t))
+        (begin
+          (vector-set! d 4 (+ (vector-ref d 4) 1))
+          (if (vector-ref d 5)
+              (error "dram-dev:issue!: JEDEC timing violation" (list cmd 'tick tick 'reason (cdr chk)))
+              chk))
+        (let* ((tv (dram:timing-vec (vector-ref d 1)))
+               (tCL    (vector-ref tv 1))
+               (tCWL   (vector-ref tv 2))
+               (tRCD   (vector-ref tv 3))
+               (tRP    (vector-ref tv 4))
+               (tRC    (vector-ref tv 6))
+               (tBL    (vector-ref tv 17))
+               (tRFC   (vector-ref tv 18))
+               (tRFCpb (vector-ref tv 19))
+               (tRFM   (vector-ref tv 22))
+               (ch-v (dev-get-ch d ch))
+               (rk-v (dev-get-rk d ch rk))
+               (bg-v (dev-get-bg d ch rk bg))
+               (bk-v (dev-get-bk d ch rk bg bk))
+               (cc (vector-ref d 3))
+               (hook (vector-ref d 6)))
+          (vector-set! ch-v 0 tick)
+          (if hook (hook tick cmd ch rk bg bk row) #f)
+          (cond
+            ((eq? cmd 'ACT)
+             (vector-set! bk-v 0 'activating)
+             (vector-set! bk-v 1 row)
+             (vector-set! bk-v 2 (+ tick tRCD))
+             (vector-set! bk-v 3 tick)
+             (vector-set! bk-v 8 (max2 (vector-ref bk-v 8) (+ tick tRC)))
+             (vector-set! bg-v 0 tick)
+             (vector-set! rk-v 0 tick)
+             (let ((fi (vector-ref rk-v 5)))
+               (vector-set! (vector-ref rk-v 4) fi tick)
+               (vector-set! rk-v 5 (remainder (+ fi 1) 4)))
+             (vector-set! cc 0 (+ (vector-ref cc 0) 1))
+             (+ tick tRCD))
+
+            ((eq? cmd 'PRE)
+             (vector-set! bk-v 0 'precharging)
+             (vector-set! bk-v 2 (+ tick tRP))
+             (vector-set! bk-v 4 tick)
+             (vector-set! bk-v 8 (max2 (vector-ref bk-v 8) (+ tick tRP)))
+             (vector-set! cc 1 (+ (vector-ref cc 1) 1))
+             (+ tick tRP))
+
+            ((eq? cmd 'PREab)
+             (let ((bgs (vector-ref rk-v 6)) (nbg (vector-ref rk-v 7)) (nbk (vector-ref rk-v 8)))
+               (let gloop ((g 0))
+                 (if (< g nbg)
+                     (let ((bks (vector-ref (vector-ref bgs g) 3)))
+                       (let bloop ((k 0))
+                         (if (< k nbk)
+                             (let ((b (vector-ref bks k)))
+                               (if (not (eq? (bank-sync-state! b tick) 'idle))
+                                   (begin
+                                     (vector-set! b 0 'precharging)
+                                     (vector-set! b 2 (+ tick tRP))
+                                     (vector-set! b 4 tick)
+                                     (vector-set! b 8 (max2 (vector-ref b 8) (+ tick tRP))))
+                                   #f)
+                               (bloop (+ k 1)))
+                             #f))
+                       (gloop (+ g 1)))
+                     #f)))
+             (vector-set! cc 1 (+ (vector-ref cc 1) 1))
+             (+ tick tRP))
+
+            ((eq? cmd 'RD)
+             (vector-set! bk-v 5 tick)
+             (vector-set! bg-v 1 tick)
+             (vector-set! rk-v 1 tick)
+             (vector-set! ch-v 1 (max2 (vector-ref ch-v 1) (+ tick tCL tBL)))
+             (vector-set! cc 2 (+ (vector-ref cc 2) 1))
+             (+ tick tCL tBL))
+
+            ((eq? cmd 'WR)
+             (vector-set! bk-v 6 tick)
+             (vector-set! bg-v 2 tick)
+             (vector-set! rk-v 2 tick)
+             (vector-set! ch-v 1 (max2 (vector-ref ch-v 1) (+ tick tCWL tBL)))
+             (vector-set! cc 3 (+ (vector-ref cc 3) 1))
+             (+ tick tCWL tBL))
+
+            ((or (eq? cmd 'REFab) (eq? cmd 'RFMab))
+             (let ((dur (if (eq? cmd 'RFMab) tRFM tRFC)))
+               (vector-set! rk-v 3 (+ tick dur))
+               (let ((bgs (vector-ref rk-v 6)) (nbg (vector-ref rk-v 7)) (nbk (vector-ref rk-v 8)))
+                 (let gloop ((g 0))
+                   (if (< g nbg)
+                       (let ((bks (vector-ref (vector-ref bgs g) 3)))
+                         (let bloop ((k 0))
+                           (if (< k nbk)
+                               (let ((b (vector-ref bks k)))
+                                 (vector-set! b 0 'refreshing)
+                                 (vector-set! b 1 -1)
+                                 (vector-set! b 2 (+ tick dur))
+                                 (vector-set! b 7 tick)
+                                 (vector-set! b 8 (max2 (vector-ref b 8) (+ tick dur)))
+                                 (bloop (+ k 1)))
+                               #f))
+                         (gloop (+ g 1)))
+                       #f)))
+               (if (eq? cmd 'RFMab)
+                   (vector-set! cc 6 (+ (vector-ref cc 6) 1))
+                   (vector-set! cc 4 (+ (vector-ref cc 4) 1)))
+               (+ tick dur)))
+
+            ((or (eq? cmd 'REFpb) (eq? cmd 'RFMpb))
+             (let ((dur (if (eq? cmd 'RFMpb) tRFM tRFCpb)))
+               (vector-set! bk-v 0 'refreshing)
+               (vector-set! bk-v 1 -1)
+               (vector-set! bk-v 2 (+ tick dur))
+               (vector-set! bk-v 7 tick)
+               (vector-set! bk-v 8 (max2 (vector-ref bk-v 8) (+ tick dur)))
+               (if (eq? cmd 'RFMpb)
+                   (vector-set! cc 6 (+ (vector-ref cc 6) 1))
+                   (vector-set! cc 5 (+ (vector-ref cc 5) 1)))
+               (+ tick dur)))
+
+            (else tick))))))
+
+(define (dram-dev:cmd-counts d)
+  (let ((cc (vector-ref d 3)))
+    (list (cons 'ACT (vector-ref cc 0))
+          (cons 'PRE (vector-ref cc 1))
+          (cons 'RD  (vector-ref cc 2))
+          (cons 'WR  (vector-ref cc 3))
+          (cons 'REFab (vector-ref cc 4))
+          (cons 'REFpb (vector-ref cc 5))
+          (cons 'RFM (vector-ref cc 6)))))

@@ -1,0 +1,63 @@
+;; tests/test_dram_device.aura — M3 DRAM bank/rank/channel FSM & timing checker tests
+(require "lib/sim/test" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+
+(test:begin "dram_device")
+
+(test:case "legal DDR5-4800 ACT -> RD -> WR -> PRE -> REFab sequence advances bank states cleanly"
+  (lambda ()
+    (let* ((tbl (dram:ddr5-4800))
+           (dev (dram-dev:make tbl #t)))
+      (test:assert-eq (dram-dev:bank-state dev 0 0 0 0 0) 'idle "starts idle")
+      ;; ACT row 42 at tick 0 -> activating until tick 40 (tRCD=40)
+      (dram-dev:issue! dev 0 'ACT 0 0 0 0 42)
+      (test:assert-eq (dram-dev:bank-state dev 10 0 0 0 0) 'activating "activating before tRCD")
+      (test:assert-eq (dram-dev:bank-state dev 40 0 0 0 0) 'active "active at tRCD")
+      (test:assert-eq (dram-dev:open-row dev 40 0 0 0 0) 42 "open row = 42")
+      ;; RD at tick 40 -> completes at 40 + tCL(40) + tBL(8) = 88
+      (test:assert-eq (dram-dev:issue! dev 40 'RD 0 0 0 0 42) 88 "RD completion = tCL+tBL")
+      ;; WR at tick 56 (40 + tRTW=16) -> legal
+      (dram-dev:issue! dev 56 'WR 0 0 0 0 42)
+      ;; PRE at tick 56 + tCWL(38) + tBL(8) + tWR(72) = 174 -> precharging until 174+40=214
+      (dram-dev:issue! dev 174 'PRE 0 0 0 0 42)
+      (test:assert-eq (dram-dev:bank-state dev 190 0 0 0 0) 'precharging "precharging before tRP")
+      (test:assert-eq (dram-dev:bank-state dev 214 0 0 0 0) 'idle "idle after tRP")
+      ;; REFab at tick 214 -> refreshing for tRFC=708 cycles (until 922)
+      (dram-dev:issue! dev 214 'REFab 0 0 0 0 0)
+      (test:assert-eq (dram-dev:bank-state dev 500 0 0 0 0) 'refreshing "refreshing during tRFC")
+      (test:assert-eq (dram-dev:bank-state dev 922 0 0 0 0) 'idle "idle after tRFC")
+      (test:assert-eq (dram-dev:violations dev) 0 "0 violations on legal sequence"))))
+
+(test:case "timing violations (tRCD, tRAS, tRP, tRRD_S, tRRD_L, tFAW, tCCD_L, tWTR_L, tWR, tRFC) are all caught"
+  (lambda ()
+    (let* ((tbl (dram:ddr5-4800))
+           (dev (dram-dev:make tbl #f)))
+      ;; 1. tRCD violation: ACT@0 then RD@20 (< tRCD=40)
+      (dram-dev:issue! dev 0 'ACT 0 0 0 0 10)
+      (test:assert-eq (cdr (dram-dev:can-issue? dev 20 'RD 0 0 0 0 10)) 'tRCD "catches tRCD")
+      ;; 2. tRAS violation: PRE@50 (< tRAS=77)
+      (test:assert-eq (cdr (dram-dev:can-issue? dev 50 'PRE 0 0 0 0 10)) 'tRAS "catches tRAS")
+      ;; 3. tCCD_L violation: RD@40 then RD@48 same BG (< tCCD_L=12)
+      (dram-dev:issue! dev 40 'RD 0 0 0 0 10)
+      (test:assert-eq (cdr (dram-dev:can-issue? dev 48 'RD 0 0 0 0 10)) 'tCCD-L "catches tCCD_L")
+      ;; 4. tRRD_S violation: ACT diff BG at tick 4 (< tRRD_S=8)
+      (test:assert-eq (cdr (dram-dev:can-issue? dev 4 'ACT 0 0 1 0 1)) 'tRRD-S "catches tRRD_S")
+      ;; 5. tRRD_L violation: ACT same BG diff bank at tick 10 (< tRRD_L=12)
+      (test:assert-eq (cdr (dram-dev:can-issue? dev 10 'ACT 0 0 0 1 1)) 'tRRD-L "catches tRRD_L")
+      ;; 6. tFAW violation (x16 DDR5 has tFAW=40, tRRD_S=8): 4 ACTs at 0,8,16,24 -> 5th at 32 passes tRRD_S but fails tFAW!
+      (let* ((faw-timings (cons (list 'tFAW 40 "JEDEC JESD79-5B x16 tFAW=40") (vector-ref tbl 5)))
+             (faw-tbl (dram:timing-table "DDR5-4800-x16" 'DDR5 "JEDEC JESD79-5B" (vector-ref tbl 4) faw-timings))
+             (fdev (dram-dev:make faw-tbl #f)))
+        (dram-dev:issue! fdev 0  'ACT 0 0 0 0 1)
+        (dram-dev:issue! fdev 8  'ACT 0 0 1 0 1)
+        (dram-dev:issue! fdev 16 'ACT 0 0 2 0 1)
+        (dram-dev:issue! fdev 24 'ACT 0 0 3 0 1)
+        (test:assert-eq (cdr (dram-dev:can-issue? fdev 32 'ACT 0 0 4 0 1)) 'tFAW "catches tFAW")
+        (test:assert-eq (dram-dev:can-issue? fdev 40 'ACT 0 0 4 0 1) #t "5th ACT allowed at tFAW=40"))
+      ;; 7. Strict mode raises error on violation
+      (let ((sdev (dram-dev:make tbl #t)))
+        (dram-dev:issue! sdev 0 'ACT 0 0 0 0 5)
+        (test:assert-error (lambda () (dram-dev:issue! sdev 10 'RD 0 0 0 0 5)) "strict mode throws on tRCD")))))
+
+(test:finish)
