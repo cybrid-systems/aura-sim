@@ -104,11 +104,11 @@ flowchart TB
     MC["内存控制器"]
     DRAM["DRAM 设备<br/>DDR5 / LPDDR5 / HBM3"]
     PIM["PIM 单元"]
-    DEV["设备: UART / CLINT / PLIC / virtio / DMA"]
+    DEV["设备: PL011 / GICv3 / generic timer / virtio-mmio / DMA"]
   end
 
   subgraph EXEC["执行引擎"]
-    ISA["RV64GC ISA DSL<br/>(预留 ARM64)"]
+    ISA["AArch64 ISA DSL<br/>(后期: RV64GC)"]
     FUNC["功能模式<br/>解释 / JIT / AOT"]
     TIME["详细时序模式"]
   end
@@ -374,28 +374,30 @@ flowchart LR
 
 ### 9.1 ISA
 
-- 首先支持 **RV64GC**（I、M、A、F、D、C 扩展），特权架构支持 M/S/U 模式和 Sv39。
+- 首先支持 **ARM64（AArch64）**：以 ARMv8-A/v9-A 为基线，实现 A64 指令集；异常级别先做 EL0/EL1，EL2/EL3 作为后续工作。ARM64 是信创主流架构之一，也与 openEuler ARM64 等国产操作系统生态直接对接。
 - ISA 用宏 DSL 描述：每条指令声明编码、汇编格式、操作数、语义函数和分类（访存、分支、乘除等）。译码器由描述自动生成。
-- 接口上为 **ARM64** 预留：ISA 相关部分（译码、语义、特权、中断控制器、启动流程）通过 ISA 接口隔离，便于后续支持 ARM64，服务信创场景。
+- ISA 相关部分（译码、语义、特权/异常级别、中断控制器、启动流程）通过 ISA 接口隔离。**RISC-V RV64GC** 作为后续 ISA 以插件形式接入（见路线图 M8），复用同一套 DSL、内核、bus、cache、DRAM 和 PIM 组件。
 
 ```lisp
-;; 提议：ISA DSL 描述一条指令
-(definst add (rd rs1 rs2)
-  (encoding (opcode #b0110011) (funct3 #b000) (funct7 #b0000000))
+;; 提议：ISA DSL 描述一条 A64 指令（编码字段为示意）
+(definst add-shifted-reg (rd rn rm shift imm6)
+  (encoding (sf 1) (op 0) (S 0) (group #b01011) (shift shift) (imm6 imm6))
   (class alu)
-  (semantics (set-reg rd (+ (reg rs1) (reg rs2)))))
+  (semantics (set-reg rd (+ (reg rn) (shifted (reg rm) shift imm6)))))
 ```
 
 ### 9.2 系统调用模拟模式（SE）
 
-- 早期步骤：不启动操作系统，直接加载静态链接的用户态 ELF，由仿真器代理 Linux 系统调用（brk、mmap、write、exit 等）。
-- SE 模式先做功能正确性（对照 spike 或 QEMU 的指令执行结果），再接时序核，用于跑 CoreMark 和 SPEC 片段。
+- 早期步骤：不启动操作系统，直接加载静态链接的 AArch64 用户态 ELF，由仿真器代理 Linux 系统调用（`svc #0`，系统调用号在 x8；brk、mmap、write、exit 等）。
+- SE 模式先做功能正确性（对照 QEMU aarch64 用户态模式的指令执行结果），再接时序核，用于跑 CoreMark 和 SPEC 片段。
 
 ### 9.3 MMU
 
-- TLB（指令和数据分开，可配置大小和相联度）、Sv39 页表遍历器（page table walker）、权限和访问位检查、缺页异常。
+- stage-1 地址翻译，4KB granule：TTBR0_EL1/TTBR1_EL1、TCR_EL1、MAIR_EL1 等系统寄存器。
+- TLB（指令和数据分开，可配置大小和相联度）、页表遍历器（page table walker）、访问权限（AP/UXN/PXN）、访问标志（AF）检查，以及翻译、访问标志、权限 fault。
+- TLB 维护指令（TLBI 系列）和屏障（DSB、ISB）。
 - 页表遍历的访存也经过 cache 层级，计入时序。
-- PMP（物理内存保护）按需支持。
+- stage-2 翻译随 EL2 作为后续工作。
 
 ### 9.4 核
 
@@ -418,9 +420,10 @@ flowchart LR
 
 | 设备 | 作用 |
 |---|---|
-| UART（16550） | 控制台输出和输入 |
-| CLINT | 定时器和核间中断 |
-| PLIC | 外部中断控制器 |
+| PL011 UART | 控制台输出和输入 |
+| GICv3 | 中断控制器：distributor、redistributor、CPU interface（系统寄存器接口） |
+| ARM generic timer | 物理定时器和虚拟定时器 |
+| PSCI | 电源状态协调接口（CPU_ON、CPU_OFF、SYSTEM_OFF、SYSTEM_RESET 等），由仿真器直接提供，无需固件 |
 | virtio-blk | 块设备，加载根文件系统 |
 | virtio-net | 网络设备（后期） |
 | DMA 引擎 | 设备直接访存，经 `dma` 端口接入 bus |
@@ -430,7 +433,8 @@ flowchart LR
 
 ### 9.8 启动
 
-- 启动流程：加载 OpenSBI 固件和 Linux 内核（加设备树），从复位向量开始执行，经 OpenSBI 进入 Linux，挂载 virtio-blk 根文件系统，进入用户态。
+- 启动流程：按 ARM64 Linux 启动约定直接加载内核 `Image`，把设备树地址放入 x0，在 EL1 进入内核入口；不依赖固件。内核挂载 virtio-blk 根文件系统，进入用户态。
+- TF-A、U-Boot 等固件启动作为后续可选工作（需要 EL2/EL3）。
 - 启动阶段用功能模式加速，进入用户态或到达感兴趣区间后切换到时序模式。
 - 固件和内核镜像作为外部输入，不提交到仓库。
 
@@ -527,7 +531,7 @@ flowchart LR
 ### 11.3 主机接口
 
 - **MMIO**：主机写 PIM 控制寄存器，下发命令、查询状态。
-- **自定义指令**：在 RV64 的自定义指令编码空间中定义 PIM 指令，由核译码后转成 PIM 命令。
+- **自定义指令**：在 AArch64 的未分配编码空间中定义 PIM 指令，由核译码后转成 PIM 命令；后续接入 RV64GC 时可改用 RISC-V 的自定义指令编码空间。
 - 运行时库：提供 Aura 侧的卸载接口，把 kernel 映射到 PIM 命令序列。
 
 ### 11.4 一致性与数据放置
@@ -588,8 +592,8 @@ flowchart TB
 ### 13.1 功能正确性
 
 - ISA 单元测试：每条指令的边界情况。
-- 对照 spike 和 QEMU：在 SE 模式下逐指令比较寄存器和内存变化（锁步或执行日志比对）。
-- 全系统：启动 OpenSBI 和 Linux，运行用户态测试集。
+- 对照 QEMU aarch64（用户态模式）：在 SE 模式下逐指令比较寄存器和内存变化（锁步或执行日志比对）。
+- 全系统：对照 QEMU `virt` 机器（aarch64）直接启动 Linux，运行用户态测试集。
 
 ### 13.2 时序正确性
 
@@ -603,12 +607,12 @@ flowchart TB
 
 ### 13.4 与 gem5 对照
 
-- 相同配置（核宽度、ROB、cache 大小、内存）下运行相同负载，比较 IPC、MPKI、分支预测准确率。
+- 使用 gem5 的 ARM ISA 模型（ARM full-system 与 syscall-emulation），在相同配置（核宽度、ROB、cache 大小、内存）下运行相同负载，比较 IPC、MPKI、分支预测准确率。
 - 比较“改一次预测器到出结果的时间”，体现热替换的价值。
 
 ### 13.5 真实硬件校准
 
-- 在可获得的 RISC-V 开发板上测量微基准和代表性负载，校准关键参数。
+- 在可获得的 ARM64 机器（例如 openEuler ARM64 服务器）上，通过 PMU 硬件性能计数器（perf）测量微基准和代表性负载，校准关键参数：周期、指令数、cache 缺失、分支误预测等。
 - 校准是长期工作，结果记录误差范围。
 
 ### 13.6 确定性验证
@@ -649,11 +653,11 @@ flowchart TB
 
 ## 16. 工程约束
 
-- **不引入第三方库**：aura-sim 用纯 Aura 编写，使用 Aura 自带的运行时和标准库；如确需原生部分，只用 C++26 标准库，并优先推动在 Aura 侧实现。对照用的 gem5、Ramulator2、DRAMsim3、spike、QEMU 只作为外部验证工具运行，不作为依赖链接或打包。
+- **不引入第三方库**：aura-sim 用纯 Aura 编写，使用 Aura 自带的运行时和标准库；如确需原生部分，只用 C++26 标准库，并优先推动在 Aura 侧实现。对照用的 gem5（ARM）、Ramulator2、DRAMsim3、QEMU aarch64 只作为外部验证工具运行，不作为依赖链接或打包。
 - **命名不带 issue 编号**：所有标识符、组件名、文件名只描述含义，不嵌入 issue 编号。
 - **README 简洁**：只写定位、快速开始和链接，不堆状态，不放视频或 GIF。
 - **构建与编译**：如涉及 Aura 运行时的原生部分，使用 GCC 编译。
-- **外部镜像**：OpenSBI、Linux 内核、根文件系统等镜像不提交到仓库，由脚本下载或由使用者提供。
+- **外部镜像**：Linux 内核、设备树、根文件系统，以及后续的 TF-A/U-Boot、OpenSBI 等镜像不提交到仓库，由脚本下载或由使用者提供。
 
 ---
 
