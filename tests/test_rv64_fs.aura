@@ -1,14 +1,12 @@
 ;; tests/test_rv64_fs.aura — Real RV64GC Full-System Boot Test (#60)
 ;; ZERO hardcoded guest output: verifies real guest MMIO UART writes from:
 ;;   1) A raw RV64 machine-code program writing "OK\n" to 0x10000000
-;;   2) Real Debian OpenSBI v1.6 (fw_jump.bin) + Real Debian Linux 6.12.107+deb13-riscv64 (Image) + virt.dtb
+;;   2) Real Debian OpenSBI v1.6 -> Real Debian Linux 6.12.107+deb13-riscv64 -> Real U-mode /init (PID 1)
 
 (load "lib/sim/rv64_fs.aura")
 
 (define (assert-true! name cond)
   (if cond #t (error (string-append "FAIL: " name))))
-(define (assert-eq! name a b)
-  (if (equal? a b) #t (error (string-append "FAIL: " name))))
 (define (str-contains? hay needle)
   (let ((hn (string-length hay)) (nn (string-length needle)))
     (let lp ((i 0))
@@ -25,22 +23,26 @@
 (assert-true! "raw RV64 MMIO UART output is OK+LF" (string=? (rv64fs:res-uart r-raw) "OK\n"))
 (display "[PASS] raw RV64 machine code wrote OK via 0x10000000 MMIO\n")
 
-;; 2. Real Debian OpenSBI v1.6 (fw_jump.bin) + Real Debian Linux 6.12.107 (Image) + Real virt.dtb
-(define r-lin (rv64fs:boot-real! eng
-                                 "/workspace/rv64-images/fw_jump.bin"
-                                 "/workspace/rv64-images/Image"
-                                 "/workspace/rv64-images/virt.dtb"
-                                 30000000))
-(define u-out (rv64fs:res-uart r-lin))
+;; 2. Real Debian OpenSBI v1.6 -> Real Debian Linux 6.12.107 -> Real U-mode /init (PID 1)
+(define r-usr (rv64fs:boot-real-initrd! eng
+                                        "/workspace/rv64-images/fw_jump.bin"
+                                        "/workspace/rv64-images/Image"
+                                        "/workspace/rv64-images/virt.dtb"
+                                        "/workspace/rv64-images/initramfs.cpio"
+                                        1350000000))
+(define u-out (rv64fs:res-uart r-usr))
 (assert-true! "real OpenSBI v1.6 banner from guest MMIO"        (str-contains? u-out "OpenSBI v1.6"))
 (assert-true! "real OpenSBI platform name from DTB"             (str-contains? u-out "riscv-virtio,aura-sim"))
 (assert-true! "real Linux 6.12.107 kernel banner from guest"    (str-contains? u-out "Linux version 6.12.107+deb13-riscv64"))
-(assert-true! "real Linux SBI DBCN earlycon enabled"            (str-contains? u-out "earlycon: sbi0"))
-(assert-eq!   "entered S-mode (priv=1) in real Linux"           (rv64fs:res-priv r-lin) 1)
-(assert-true! "real Linux enabled Sv39 MMU (satp_hi=0x80000000)" (= (rv64fs:res-satp-hi r-lin) 2147483648))
-(display (string-append "[PASS] real OpenSBI v1.6 -> Debian Linux 6.12.107: "
-                        (number->string (rv64fs:res-insts r-lin)) " insts in "
-                        (number->string (rv64fs:res-ms r-lin)) " ms ("
-                        (number->string (rv64fs:res-mips r-lin)) " MIPS), "
-                        (number->string (string-length u-out)) " real MMIO UART bytes, priv=S, satp=Sv39\n"))
+(assert-true! "real Linux 16550A ttyS0 console took over"       (str-contains? u-out "10000000.serial: ttyS0 at MMIO 0x10000000"))
+(assert-true! "real Linux launched /init as PID 1"              (str-contains? u-out "Run /init as init process"))
+(assert-true! "real U-mode /init output printed via console"    (str-contains? u-out "AURA-SIM RV64 USERSPACE /init OK"))
+(assert-true! "real U-mode (priv=0) instructions executed > 0"  (> (rv64fs:res-umode-insts r-usr) 0))
+(assert-true! "real Linux enabled Sv39 MMU (satp.MODE=8)" (= (quotient (rv64fs:res-satp-hi r-usr) 268435456) 8))
+(display (string-append "[PASS] real OpenSBI v1.6 -> Debian Linux 6.12.107 -> U-mode /init: "
+                        (number->string (rv64fs:res-insts r-usr)) " insts in "
+                        (number->string (rv64fs:res-ms r-usr)) " ms ("
+                        (number->string (rv64fs:res-mips r-usr)) " MIPS), "
+                        (number->string (rv64fs:res-umode-insts r-usr)) " U-mode insts, "
+                        (number->string (string-length u-out)) " real MMIO UART bytes\n"))
 (display "PASS: test_rv64_fs\n")

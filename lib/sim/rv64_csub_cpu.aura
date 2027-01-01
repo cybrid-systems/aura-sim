@@ -695,6 +695,7 @@
                (pc-hi (aref gs 80))
                (pa    (rv-translate ram gs csrs pc-lo pc-hi)))
           (aset! gs 34 (+ (aref gs 34) 1))
+          (if (= (aref gs 33) 0) (aset! gs 83 (+ (aref gs 83) 1)) 0)
           (aset! gs 37 (+ (aref gs 37) 1))
           (aset! gs 40 (+ (aref gs 40) 1))
           (if (< pa 0)

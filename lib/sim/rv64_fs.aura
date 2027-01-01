@@ -21,7 +21,8 @@
         rv64fs:res-satp-lo
         rv64fs:res-satp-hi
         rv64fs:res-last-cause
-        rv64fs:res-uart)
+        rv64fs:res-uart
+        rv64fs:res-umode-insts)
 
 (define (sim:rv64-fs-info)
   (list "rv64_fs" "Bit-exact 64-bit RV64GC + M/S/U + CSR + Sv39 + 16550 UART MMIO + CLINT full-system simulator (std/csub .so)"))
@@ -129,9 +130,10 @@
              (ulen     (c-view-ref gv 39))
              (satp-lo  (c-view-ref cv 384))
              (satp-hi  (c-view-ref cv (+ 4096 384)))
+             (umode    (c-view-ref gv 83))
              (out      (rv64fs:read-uart-str uart ulen)))
         (c-free ram) (c-free uart) (c-free gs) (c-free csrs)
-        (vector 'rv64fs-result executed ms mips pc-lo pc-hi priv traps satp-lo satp-hi cause out)))))
+        (vector 'rv64fs-result executed ms mips pc-lo pc-hi priv traps satp-lo satp-hi cause out umode)))))
 
 ;; Execute a raw list of 32-bit RV64 instructions loaded at 0x80000000 (for self-contained unit tests)
 (define (rv64fs:boot-raw-program! eng words max-insts)
@@ -166,7 +168,7 @@
              (ulen     (c-view-ref gv 39))
              (out      (rv64fs:read-uart-str uart ulen)))
         (c-free ram) (c-free uart) (c-free gs) (c-free csrs)
-        (vector 'rv64fs-result executed ms mips pc-lo pc-hi priv traps 0 0 cause out)))))
+        (vector 'rv64fs-result executed ms mips pc-lo pc-hi priv traps 0 0 cause out 0)))))
 
 (define (rv64fs:res-insts r)      (vector-ref r 1))
 (define (rv64fs:res-ms r)         (vector-ref r 2))
@@ -179,3 +181,4 @@
 (define (rv64fs:res-satp-hi r)    (vector-ref r 9))
 (define (rv64fs:res-last-cause r) (vector-ref r 10))
 (define (rv64fs:res-uart r)       (vector-ref r 11))
+(define (rv64fs:res-umode-insts r) (vector-ref r 12))
