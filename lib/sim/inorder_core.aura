@@ -1,0 +1,516 @@
+;; lib/sim/inorder_core.aura — 5-stage cycle-accurate in-order ARM64 pipeline core
+;;
+;; Pipeline stages: IF (Fetch) -> ID (Decode) -> EX (Execute) -> MEM (Memory) -> WB (Writeback)
+;; - Instruction fetch and data memory accesses traverse typed aura bus links (lib/sim/bus).
+;; - Data hazards (RAW with configurable EX->ID / MEM->ID forwarding, load-use stalls)
+;;   and control hazards (pluggable branch predictor slot + squash on mispredict).
+;; - Lockstep architectural verification against an independent functional cpu_a64 reference.
+;;
+;; Pure Aura, zero third-party dependencies, fixed-layout vectors on hot paths.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/cpu_a64_ext" all:)
+(require "lib/sim/stats" all:)
+
+(export sim:inorder-module-info
+        inorder:default-config inorder:make inorder:core?
+        inorder:if-port inorder:mem-port inorder:attach-default-memory!
+        inorder:set-predictor! inorder:set-lockstep-ref!
+        inorder:tick! inorder:run!
+        inorder:cycles inorder:committed inorder:ipc
+        inorder:stalls inorder:stats-summary
+        inorder:lockstep-mismatches inorder:last-mismatch
+        inorder:classify-inst)
+
+(define (sim:inorder-module-info)
+  (list "inorder_core" "5-stage cycle-accurate AArch64 in-order pipeline core over aura bus"))
+
+;; ── Default configuration (7-slot vector) ──
+;; 0: 'inorder-cfg  1: forwarding?  2: fetch-lat  3: mem-lat  4: mul-lat  5: div-lat  6: bus-bw
+(define (inorder:default-config)
+  (vector 'inorder-cfg #t 1 2 3 8 64))
+
+;; ── Static instruction classification (cached per 32-bit word) ──
+;; Returns 9-slot vector:
+;; 0: dst (-1 if none/xzr)  1: src1 (-1 if none)  2: src2 (-1 if none)
+;; 3: is-load?  4: is-store?  5: is-branch?  6: is-cond-branch?
+;; 7: ex-lat-kind ('alu | 'mul | 'div | 'sys)  8: mem-size (bytes)
+(define *uop-cache* (hash))
+
+(define (uop-reg-or-none d key allow-sp?)
+  (let ((r (isa:operand d key)))
+    (if (not r)
+        -1
+        (if (= r 31)
+            (if allow-sp? 31 -1)
+            r))))
+
+(define (uop-load-sem? sem)
+  (or (eq? sem 'a64-ldr-imm) (eq? sem 'a64-ldrb-imm) (eq? sem 'a64-ldrh-imm)
+      (eq? sem 'a64-ldr-pre) (eq? sem 'a64-ldr-post) (eq? sem 'a64-ldur)
+      (eq? sem 'a64-ldr-reg) (eq? sem 'a64-ldr-lit)
+      (eq? sem 'a64-ldrsb-imm) (eq? sem 'a64-ldrsh-imm) (eq? sem 'a64-ldrsw-imm)
+      (eq? sem 'a64-ldrsh-reg) (eq? sem 'a64-ldrsw-reg) (eq? sem 'a64-ldrsb-reg)
+      (eq? sem 'a64-ldrsw-post) (eq? sem 'a64-ldrsh-post) (eq? sem 'a64-ldrsb-post)
+      (eq? sem 'a64-ldp-signed) (eq? sem 'a64-ldp-pre) (eq? sem 'a64-ldp-post)
+      (eq? sem 'a64-ldxr) (eq? sem 'a64-ldaxr) (eq? sem 'a64-ldar)
+      (eq? sem 'a64-ldr-fp-uoff) (eq? sem 'a64-ldp-fp-signed)))
+
+(define (uop-store-sem? sem)
+  (or (eq? sem 'a64-str-imm) (eq? sem 'a64-strb-imm) (eq? sem 'a64-strh-imm)
+      (eq? sem 'a64-str-pre) (eq? sem 'a64-str-post) (eq? sem 'a64-stur)
+      (eq? sem 'a64-str-reg)
+      (eq? sem 'a64-stp-signed) (eq? sem 'a64-stp-pre) (eq? sem 'a64-stp-post)
+      (eq? sem 'a64-stxr) (eq? sem 'a64-stlxr) (eq? sem 'a64-stlr)
+      (eq? sem 'a64-str-fp-uoff) (eq? sem 'a64-stp-fp-signed)))
+
+(define (uop-branch-sem? sem)
+  (or (eq? sem 'a64-b) (eq? sem 'a64-bl) (eq? sem 'a64-br) (eq? sem 'a64-blr)
+      (eq? sem 'a64-ret) (eq? sem 'a64-b-cond) (eq? sem 'a64-cbz) (eq? sem 'a64-cbnz)
+      (eq? sem 'a64-tbz) (eq? sem 'a64-tbnz)))
+
+(define (uop-cond-branch-sem? sem)
+  (or (eq? sem 'a64-b-cond) (eq? sem 'a64-cbz) (eq? sem 'a64-cbnz)
+      (eq? sem 'a64-tbz) (eq? sem 'a64-tbnz)))
+
+(define (uop-sp-base-sem? sem)
+  (or (uop-load-sem? sem) (uop-store-sem? sem)
+      (eq? sem 'a64-add-imm) (eq? sem 'a64-sub-imm)
+      (eq? sem 'a64-adds-imm) (eq? sem 'a64-subs-imm)
+      (eq? sem 'a64-add-ext-reg) (eq? sem 'a64-sub-ext-reg)))
+
+(define (uop-mem-size d sem)
+  (cond
+    ((or (eq? sem 'a64-ldp-signed) (eq? sem 'a64-ldp-pre) (eq? sem 'a64-ldp-post)
+         (eq? sem 'a64-stp-signed) (eq? sem 'a64-stp-pre) (eq? sem 'a64-stp-post)) 16)
+    ((or (eq? sem 'a64-ldrb-imm) (eq? sem 'a64-strb-imm) (eq? sem 'a64-ldrsb-imm)) 1)
+    ((or (eq? sem 'a64-ldrh-imm) (eq? sem 'a64-strh-imm) (eq? sem 'a64-ldrsh-imm) (eq? sem 'a64-ldrsh-reg)) 2)
+    (else
+     (let ((sz (isa:operand d 'size)))
+       (if sz (arithmetic-shift 1 sz) 8)))))
+
+(define (inorder:classify-inst word)
+  (let ((cached (hash-ref *uop-cache* word #f)))
+    (if cached
+        cached
+        (let ((d (isa:decode word)))
+          (if (not d)
+              (let ((u (vector -1 -1 -1 #f #f #f #f 'alu 0)))
+                (hash-set! *uop-cache* word u)
+                u)
+              (let* ((sem (isa:decoded-semantics d))
+                     (ld? (uop-load-sem? sem))
+                     (st? (uop-store-sem? sem))
+                     (br? (uop-branch-sem? sem))
+                     (cbr? (uop-cond-branch-sem? sem))
+                     (sp-ok? (uop-sp-base-sem? sem))
+                     (dst (cond
+                            (st? -1)
+                            ((or (eq? sem 'a64-bl) (eq? sem 'a64-blr)) 30)
+                            (ld? (uop-reg-or-none d 'rt #f))
+                            ((or (eq? sem 'a64-add-imm) (eq? sem 'a64-sub-imm)) (uop-reg-or-none d 'rd #t))
+                            (else (uop-reg-or-none d 'rd #f))))
+                     (src1 (cond
+                             ((or (eq? sem 'a64-cbz) (eq? sem 'a64-cbnz) (eq? sem 'a64-tbz) (eq? sem 'a64-tbnz))
+                              (uop-reg-or-none d 'rt #f))
+                             ((or (eq? sem 'a64-br) (eq? sem 'a64-blr) (eq? sem 'a64-ret))
+                              (uop-reg-or-none d 'rn #f))
+                             (else (uop-reg-or-none d 'rn sp-ok?))))
+                     (src2 (cond
+                             (st? (uop-reg-or-none d 'rt #f))
+                             (else (uop-reg-or-none d 'rm #f))))
+                     (lat-kind (cond
+                                 ((or (eq? sem 'a64-madd) (eq? sem 'a64-msub) (eq? sem 'a64-smull)
+                                      (eq? sem 'a64-umull) (eq? sem 'a64-smulh) (eq? sem 'a64-umulh)) 'mul)
+                                 ((or (eq? sem 'a64-sdiv) (eq? sem 'a64-udiv)) 'div)
+                                 ((eq? sem 'a64-svc) 'sys)
+                                 (else 'alu)))
+                     (msz (if (or ld? st?) (uop-mem-size d sem) 0))
+                     (u (vector dst src1 src2 ld? st? br? cbr? lat-kind msz)))
+                (hash-set! *uop-cache* word u)
+                u))))))
+
+;; ── Pipeline entry (10-slot vector) ──
+;; 0: pc  1: word  2: uop  3: pred-taken?  4: pred-target
+;; 5: ex-rem (cycles remaining in EX)  6: mem-issued?  7: mem-done?
+;; 8: mem-addr  9: actual-next-pc (filled on commit or branch resolve)
+(define (make-pipe-entry pc word uop pt ptgt ex-rem)
+  (vector pc word uop pt ptgt ex-rem #f #f 0 (+ pc 4)))
+
+;; ── Architectural state comparison for lockstep verification ──
+(define (cpu-states-equal? a b)
+  (if (not (= (cpu:pc a) (cpu:pc b)))
+      (list 'pc (cpu:pc a) (cpu:pc b))
+      (if (not (= (cpu:get-sp a) (cpu:get-sp b)))
+          (list 'sp (cpu:get-sp a) (cpu:get-sp b))
+          (if (not (= (cpu:nzcv a) (cpu:nzcv b)))
+              (list 'nzcv (cpu:nzcv a) (cpu:nzcv b))
+              (if (not (eq? (cpu:halted? a) (cpu:halted? b)))
+                  (list 'halted (cpu:halted? a) (cpu:halted? b))
+                  (let loop ((i 0))
+                    (if (>= i 31)
+                        #t
+                        (if (or (not (= (cpu:get-x-lo a i) (cpu:get-x-lo b i)))
+                                (not (= (cpu:get-x-hi a i) (cpu:get-x-hi b i))))
+                            (list 'x i (cpu:get-x-lo a i) (cpu:get-x-lo b i))
+                            (loop (+ i 1))))))))))
+
+;; ── Default static branch predictor (always not-taken) ──
+(define (default-bp-predict pc word) (cons #f (+ pc 4)))
+(define (default-bp-update pc taken target is-call is-ret) #t)
+
+;; ── Core structure (28-slot vector) ──
+;; 0: 'inorder-core
+;; 1: cpu (architectural cpu_a64)
+;; 2: cfg (inorder-cfg vector)
+;; 3: fetch-pc (speculative fetch PC)
+;; 4: if-stage  (#f or pipe-entry waiting to advance to ID)
+;; 5: id-stage  (#f or pipe-entry)
+;; 6: ex-stage  (#f or pipe-entry)
+;; 7: mem-stage (#f or pipe-entry)
+;; 8: wb-stage  (#f or pipe-entry)
+;; 9: if-port (bus master port)
+;; 10: mem-port (bus master port)
+;; 11: if-pending? (#t while IF bus request in flight)
+;; 12: if-resp-word (#f or fetched 32-bit word returned by bus)
+;; 13: if-resp-pc (pc of pending IF txn)
+;; 14: if-epoch (incremented on branch flush to discard stale in-flight IF responses)
+;; 15: mem-pending? (#t while MEM bus request in flight)
+;; 16: bp-predict (lambda (pc word) -> (taken? . target))
+;; 17: bp-update  (lambda (pc taken target is-call is-ret) -> _)
+;; 18: lockstep-ref (#f or reference cpu_a64)
+;; 19: lockstep-mismatches (int)
+;; 20: last-mismatch (#f or diff list)
+;; 21: cycles
+;; 22: committed
+;; 23: fetch-stalls
+;; 24: data-stalls
+;; 25: mem-stalls
+;; 26: control-stalls (cycles/flushes)
+;; 27: counters-vec #(flushes loads stores branches mispredicts bus-txns)
+(define (inorder:make cpu cfg)
+  (let* ((c (make-vector 28 #f))
+         (cv (vector 0 0 0 0 0 0)))
+    (vector-set! c 0 'inorder-core)
+    (vector-set! c 1 cpu)
+    (vector-set! c 2 (if cfg cfg (inorder:default-config)))
+    (vector-set! c 3 (cpu:pc cpu))
+    (vector-set! c 11 #f)
+    (vector-set! c 12 #f)
+    (vector-set! c 13 0)
+    (vector-set! c 14 0)
+    (vector-set! c 15 #f)
+    (vector-set! c 16 default-bp-predict)
+    (vector-set! c 17 default-bp-update)
+    (vector-set! c 18 #f)
+    (vector-set! c 19 0)
+    (vector-set! c 20 #f)
+    (vector-set! c 21 0)
+    (vector-set! c 22 0)
+    (vector-set! c 23 0)
+    (vector-set! c 24 0)
+    (vector-set! c 25 0)
+    (vector-set! c 26 0)
+    (vector-set! c 27 cv)
+    ;; Create typed bus master ports with response handlers
+    (let ((if-port (bus:make-port "core.if" 'master 'req 64 64 1
+                     (lambda (tick txn)
+                       (let ((meta (txn:meta txn)))
+                         ;; Only accept response matching current fetch epoch
+                         (if (and (pair? meta) (= (car meta) (vector-ref c 14)))
+                             (begin
+                               (vector-set! c 11 #f)
+                               (vector-set! c 12 (txn:payload txn)))
+                             #f)))))
+          (mem-port (bus:make-port "core.mem" 'master 'req 64 64 1
+                      (lambda (tick txn)
+                        (vector-set! c 15 #f)
+                        (let ((me (vector-ref c 7)))
+                          (if me (vector-set! me 7 #t) #f))))))
+      (vector-set! c 9 if-port)
+      (vector-set! c 10 mem-port))
+    c))
+
+(define (inorder:core? x)
+  (and (vector? x) (= (vector-length x) 28) (eq? (vector-ref x 0) 'inorder-core)))
+
+(define (inorder:if-port c) (vector-ref c 9))
+(define (inorder:mem-port c) (vector-ref c 10))
+(define (inorder:set-predictor! c pred-fn upd-fn)
+  (vector-set! c 16 pred-fn)
+  (vector-set! c 17 upd-fn)
+  c)
+(define (inorder:set-lockstep-ref! c ref-cpu)
+  (vector-set! c 18 ref-cpu)
+  c)
+
+;; Attach default bus-connected memory slaves (using cpu:mem) with configured latency & bandwidth
+(define (inorder:attach-default-memory! c)
+  (let* ((cpu (vector-ref c 1))
+         (mem (cpu:mem cpu))
+         (cfg (vector-ref c 2))
+         (if-lat (vector-ref cfg 2))
+         (mem-lat (vector-ref cfg 3))
+         (bw (vector-ref cfg 6))
+         (if-slave (bus:make-port "mem.if" 'slave 'req 64 64 1 #f))
+         (dm-slave (bus:make-port "mem.data" 'slave 'req 64 64 1 #f)))
+    (port:set-handler! if-slave
+      (lambda (tick txn)
+        (let ((word (mem:read-u32 mem (txn:addr txn))))
+          (bus:respond! if-slave txn word (txn:meta txn)))))
+    (port:set-handler! dm-slave
+      (lambda (tick txn)
+        (bus:respond! dm-slave txn #t (txn:meta txn))))
+    (bus:connect (vector-ref c 9) if-slave if-lat bw)
+    (bus:connect (vector-ref c 10) dm-slave mem-lat bw)
+    (cons if-slave dm-slave)))
+
+;; ── Hazard detection helper ──
+;; Checks RAW hazard between ID entry and older in-flight entries (EX, MEM, WB).
+(define (has-raw-hazard? id-e ex-e mem-e wb-e fwd?)
+  (let* ((u (vector-ref id-e 2))
+         (s1 (vector-ref u 1))
+         (s2 (vector-ref u 2)))
+    (if (and (= s1 -1) (= s2 -1))
+        #f
+        (let ((dep-on? (lambda (older)
+                         (if (not older)
+                             #f
+                             (let ((odst (vector-ref (vector-ref older 2) 0)))
+                               (and (>= odst 0) (or (= odst s1) (= odst s2))))))))
+          (if fwd?
+              ;; With EX->ID & MEM->ID forwarding:
+              ;; - Stall if producer in EX is a load (load-use) or still has ex-rem > 1
+              ;; - Stall if producer in MEM is a load not yet done
+              (or (and ex-e (dep-on? ex-e)
+                       (or (vector-ref (vector-ref ex-e 2) 3)
+                           (> (vector-ref ex-e 5) 1)))
+                  (and mem-e (dep-on? mem-e)
+                       (vector-ref (vector-ref mem-e 2) 3)
+                       (not (vector-ref mem-e 7))))
+              ;; Without forwarding: stall if ANY older in-flight stage writes s1 or s2
+              (or (dep-on? ex-e) (dep-on? mem-e) (dep-on? wb-e)))))))
+
+(define (uop-ex-cycles u cfg)
+  (let ((k (vector-ref u 7)))
+    (cond
+      ((eq? k 'mul) (vector-ref cfg 4))
+      ((eq? k 'div) (vector-ref cfg 5))
+      (else 1))))
+
+(define (cv-inc! c idx)
+  (let ((cv (vector-ref c 27)))
+    (vector-set! cv idx (+ (vector-ref cv idx) 1))))
+
+;; ── Single cycle pipeline advance ──
+(define (inorder:tick! c)
+  (let* ((cpu (vector-ref c 1))
+         (cfg (vector-ref c 2))
+         (fwd? (vector-ref cfg 1))
+         (ref (vector-ref c 18)))
+    (vector-set! c 21 (+ (vector-ref c 21) 1))
+    ;; 1. WB stage: commit instruction architecturally (+ lockstep verify)
+    (let ((wb (vector-ref c 8)))
+      (if wb
+          (let* ((expected-pc (vector-ref wb 0))
+                 (u (vector-ref wb 2))
+                 (br? (vector-ref u 5)))
+            (vector-set! c 8 #f)
+            (if (not (cpu:halted? cpu))
+                (begin
+                  (cpu:step! cpu)
+                  (vector-set! c 22 (+ (vector-ref c 22) 1))
+                  (if (vector-ref u 3) (cv-inc! c 1) #f)
+                  (if (vector-ref u 4) (cv-inc! c 2) #f)
+                  (if br? (cv-inc! c 3) #f)
+                  ;; Lockstep comparison with independent functional reference
+                  (if ref
+                      (begin
+                        (cpu:step! ref)
+                        (let ((eq-res (cpu-states-equal? cpu ref)))
+                          (if (not (eq? eq-res #t))
+                              (begin
+                                (vector-set! c 19 (+ (vector-ref c 19) 1))
+                                (vector-set! c 20 (list 'step (vector-ref c 22) 'pc expected-pc 'diff eq-res)))
+                              #f)))
+                      #f)
+                  ;; Control hazard resolution on branches / syscalls / exceptions
+                  (let* ((actual-npc (cpu:pc cpu))
+                         (pred-npc (vector-ref wb 4))
+                         (taken? (not (= actual-npc (+ expected-pc 4)))))
+                    (if br?
+                        ((vector-ref c 17) expected-pc taken? actual-npc #f #f)
+                        #f)
+                    (if (and (not (cpu:halted? cpu))
+                             (not (= actual-npc pred-npc)))
+                        ;; Mispredict / redirect: flush IF, ID, EX, MEM and redirect fetch-pc!
+                        (begin
+                          (if br? (cv-inc! c 4) #f)
+                          (cv-inc! c 0)
+                          (vector-set! c 26 (+ (vector-ref c 26) 1))
+                          (vector-set! c 4 #f)
+                          (vector-set! c 5 #f)
+                          (vector-set! c 6 #f)
+                          (vector-set! c 7 #f)
+                          (vector-set! c 11 #f)
+                          (vector-set! c 12 #f)
+                          (vector-set! c 14 (+ (vector-ref c 14) 1))
+                          (vector-set! c 15 #f)
+                          (vector-set! c 3 actual-npc))
+                        #f)))
+                #f))
+          #f))
+
+    ;; 2. MEM stage: issue bus memory transaction if load/store, advance to WB when done
+    (let ((me (vector-ref c 7)))
+      (if me
+          (let* ((u (vector-ref me 2))
+                 (is-mem? (or (vector-ref u 3) (vector-ref u 4))))
+            (if (not is-mem?)
+                (if (not (vector-ref c 8))
+                    (begin (vector-set! c 8 me) (vector-set! c 7 #f))
+                    #f)
+                (if (vector-ref me 7)
+                    ;; Memory bus response arrived -> advance to WB
+                    (if (not (vector-ref c 8))
+                        (begin (vector-set! c 8 me) (vector-set! c 7 #f))
+                        #f)
+                    (if (not (vector-ref me 6))
+                        ;; Issue bus transaction for load/store
+                        (let* ((addr (vector-ref me 8))
+                               (sz (vector-ref u 8))
+                               (kind (if (vector-ref u 3) 'req 'req))
+                               (txn (bus:make-txn kind addr sz 'core 'mem 0 #f (if (vector-ref u 3) 'load 'store)))
+                               (res (bus:send! (vector-ref c 10) txn)))
+                          (if (not (eq? res 'queue-full))
+                              (begin
+                                (vector-set! me 6 #t)
+                                (vector-set! c 15 #t)
+                                (cv-inc! c 5))
+                              (vector-set! c 25 (+ (vector-ref c 25) 1))))
+                        ;; Still waiting for bus response
+                        (vector-set! c 25 (+ (vector-ref c 25) 1))))))
+          #f))
+
+    ;; 3. EX stage: decrement execute latency; advance to MEM when ready
+    (let ((ex (vector-ref c 6)))
+      (if ex
+          (let ((rem (vector-ref ex 5)))
+            (if (> rem 1)
+                (vector-set! ex 5 (- rem 1))
+                (if (not (vector-ref c 7))
+                    (begin
+                      ;; Approximate effective address from current architectural base reg for bus txn
+                      (let* ((u (vector-ref ex 2))
+                             (s1 (vector-ref u 1))
+                             (base-addr (if (= s1 31) (cpu:get-sp cpu) (if (>= s1 0) (cpu:get-x-int cpu s1) 0))))
+                        (vector-set! ex 8 base-addr))
+                      (vector-set! c 7 ex)
+                      (vector-set! c 6 #f))
+                    #f)))
+          #f))
+
+    ;; 4. ID stage: check RAW data hazards; advance to EX if clear
+    (let ((id (vector-ref c 5)))
+      (if id
+          (if (vector-ref c 6)
+              #f
+              (if (has-raw-hazard? id (vector-ref c 6) (vector-ref c 7) (vector-ref c 8) fwd?)
+                  (vector-set! c 24 (+ (vector-ref c 24) 1))
+                  (begin
+                    (vector-set! c 6 id)
+                    (vector-set! c 5 #f))))
+          #f))
+
+    ;; 5. IF stage: receive completed bus fetch or issue new bus fetch
+    (if (not (cpu:halted? cpu))
+        (begin
+          ;; If a bus fetch response has arrived and ID is empty, decode & push to ID
+          (if (and (vector-ref c 12) (not (vector-ref c 5)))
+              (let* ((fpc (vector-ref c 13))
+                     (word (vector-ref c 12))
+                     (u (inorder:classify-inst word))
+                     (br? (vector-ref u 5))
+                     (pred (if br? ((vector-ref c 16) fpc word) (cons #f (+ fpc 4))))
+                     (pt (car pred))
+                     (ptgt (cdr pred))
+                     (e (make-pipe-entry fpc word u pt ptgt (uop-ex-cycles u cfg))))
+                (vector-set! c 12 #f)
+                (vector-set! c 5 e)
+                (vector-set! c 3 ptgt))
+              #f)
+          ;; If no fetch in flight and no buffered fetched word, issue new IF bus txn
+          (if (and (not (vector-ref c 11)) (not (vector-ref c 12)) (not (vector-ref c 5)))
+              (let* ((fpc (vector-ref c 3))
+                     (ep (vector-ref c 14))
+                     (txn (bus:make-txn 'req fpc 4 'core 'if 0 #f (cons ep fpc)))
+                     (res (bus:send! (vector-ref c 9) txn)))
+                (if (not (eq? res 'queue-full))
+                    (begin
+                      (vector-set! c 11 #t)
+                      (vector-set! c 13 fpc)
+                      (cv-inc! c 5))
+                    (vector-set! c 23 (+ (vector-ref c 23) 1))))
+              (if (vector-ref c 11)
+                  (vector-set! c 23 (+ (vector-ref c 23) 1))
+                  #f)))
+        #f)
+    #t))
+
+;; ── Run pipeline on sim:kernel until CPU halts or max-cycles reached ──
+(define (inorder:run! c max-cycles)
+  (let ((cpu (vector-ref c 1))
+        (start-cyc (vector-ref c 21)))
+    (let* ((h-box (vector 0))
+           (tick-h (sim:register-handler!
+                    (lambda (tick payload)
+                      (inorder:tick! c)
+                      (let ((elapsed (- (vector-ref c 21) start-cyc)))
+                        (if (and (< elapsed max-cycles)
+                                 (not (and (cpu:halted? cpu)
+                                           (not (vector-ref c 5))
+                                           (not (vector-ref c 6))
+                                           (not (vector-ref c 7))
+                                           (not (vector-ref c 8)))))
+                            (sim:schedule 1 (vector-ref h-box 0) #f)
+                            (sim:stop 'inorder-done)))))))
+      (vector-set! h-box 0 tick-h)
+      (sim:schedule 1 tick-h #f)
+      (sim:run (+ (sim:now) max-cycles 100))
+      (- (vector-ref c 21) start-cyc))))
+
+;; ── Stats accessors ──
+(define (inorder:cycles c) (vector-ref c 21))
+(define (inorder:committed c) (vector-ref c 22))
+(define (inorder:ipc c)
+  (let ((cy (vector-ref c 21)))
+    (if (> cy 0) (/ (* (vector-ref c 22) 1.0) cy) 0.0)))
+(define (inorder:lockstep-mismatches c) (vector-ref c 19))
+(define (inorder:last-mismatch c) (vector-ref c 20))
+
+(define (inorder:stalls c)
+  (list (cons 'fetch (vector-ref c 23))
+        (cons 'data (vector-ref c 24))
+        (cons 'mem (vector-ref c 25))
+        (cons 'control (vector-ref c 26))))
+
+(define (inorder:stats-summary c)
+  (let ((cv (vector-ref c 27)))
+    (list (cons 'cycles (vector-ref c 21))
+          (cons 'committed (vector-ref c 22))
+          (cons 'ipc (inorder:ipc c))
+          (cons 'fetch-stalls (vector-ref c 23))
+          (cons 'data-stalls (vector-ref c 24))
+          (cons 'mem-stalls (vector-ref c 25))
+          (cons 'control-stalls (vector-ref c 26))
+          (cons 'flushes (vector-ref cv 0))
+          (cons 'loads (vector-ref cv 1))
+          (cons 'stores (vector-ref cv 2))
+          (cons 'branches (vector-ref cv 3))
+          (cons 'mispredicts (vector-ref cv 4))
+          (cons 'bus-txns (vector-ref cv 5))
+          (cons 'lockstep-mismatches (vector-ref c 19)))))
