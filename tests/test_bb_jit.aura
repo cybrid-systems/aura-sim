@@ -1,0 +1,55 @@
+;; tests/test_bb_jit.aura — Verify #51 Functional AArch64 Basic-Block JIT (interp vs --jit + SMC)
+(require "lib/sim/test" all:)
+(require "lib/sim/bb_jit" all:)
+
+(test:begin "test_bb_jit")
+
+;; 200,000-iteration AArch64 sum loop (600,003 instructions):
+;;   0x1000: movz x0, #50000    (3533203968)  -- 50k * 4 = 200k via 4x outer or direct 50k = 150,003 insts;
+;;   Use 60,000 iters (movz x0, #60000 = 0xd29d4c00 = 3533523968) -> 180,003 insts;
+;;   Actually run 5 rounds of 60,000 iters = 900,015 insts for stable ms timing even under --jit!
+(define *loop60k*
+  (list 3533523968 3531603969 2332033057 4043310080 1426063297 3556769793))
+
+(define (load-prog! vm words)
+  (let lp ((xs words) (a 4096))
+    (if (pair? xs) (begin (bbjit:write-u32! vm a (car xs)) (lp (cdr xs) (+ a 4))) #t)))
+
+;; 1. Throughput & exactness benchmark (900,015 AArch64 instructions = 5 * 60,000 loop iters)
+(test:case "bb-jit-exactness-and-throughput"
+  (lambda ()
+    (let ((vm (bbjit:make-vm)))
+      (load-prog! vm *loop60k*)
+      (let* ((t0 (current-time-ms))
+             (tot-steps
+               (let rep ((k 0) (acc 0))
+                 (if (>= k 5)
+                     acc
+                     (begin
+                       (bbjit:set-pc! vm 4096)
+                       (let ((s (bbjit:run! vm 500000)))
+                         (test:assert-eq 1800030000 (bbjit:reg-get vm 1) "sum(1..60000) = 1800030000")
+                         (rep (+ k 1) (+ acc s)))))))
+             (dt (- (current-time-ms) t0))
+             (ips (if (> dt 0) (quotient (* tot-steps 1000) dt) (* tot-steps 1000))))
+        (test:assert-eq 900015 tot-steps "900,015 exact instructions executed")
+        (display (list 'BENCH_BB_JIT 'steps tot-steps 'ms dt 'inst/s ips 'stats (bbjit:stats vm)))
+        (newline)))))
+
+;; 2. Self-Modifying Code (SMC) invalidation under BB JIT
+(test:case "bb-jit-smc-invalidation"
+  (lambda ()
+    (let ((vm (bbjit:make-vm)))
+      ;; 0x1000: movz x0, #11 (3531604320); 0x1004: svc #0 (3556769793)
+      (load-prog! vm (list 3531604320 3556769793))
+      (bbjit:set-pc! vm 4096)
+      (bbjit:run! vm 100)
+      (test:assert-eq 11 (bbjit:reg-get vm 0) "Before SMC: x0 = 11")
+      ;; Patch 0x1000 to movz x0, #99 (3531607136)
+      (bbjit:write-u32! vm 4096 3531607136)
+      (bbjit:set-pc! vm 4096)
+      (bbjit:run! vm 100)
+      (test:assert-eq 99 (bbjit:reg-get vm 0) "After SMC: JIT cache invalidated and x0 = 99")
+      (test:assert-eq 1 (cdr (assoc 'smc-invalidations (bbjit:stats vm))) "1 SMC invalidation counted"))))
+
+(test:finish)

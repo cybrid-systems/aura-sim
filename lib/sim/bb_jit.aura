@@ -1,0 +1,277 @@
+;; lib/sim/bb_jit.aura — Functional-Mode AArch64 Basic-Block JIT Translator (Aura --jit Native Path)
+;; Pure Aura, zero third-party dependencies, diamond-free require graph so it runs natively under aura --jit!
+;;
+;; Translates guest AArch64 basic blocks directly into flat, register-specialized Aura closures
+;; (no per-instruction dispatch, inlined self-loop hoisting) that Aura --jit compiles to native machine code.
+;; Supports full self-modifying code (SMC) version invalidation.
+
+(export sim:bb-jit-module-info
+        bbjit:make-vm
+        bbjit:write-u32!
+        bbjit:read-u32
+        bbjit:reg-get
+        bbjit:reg-set!
+        bbjit:pc
+        bbjit:set-pc!
+        bbjit:invalidate!
+        bbjit:run!
+        bbjit:stats)
+
+(define (sim:bb-jit-module-info)
+  (list "bb_jit" "functional AArch64 basic-block JIT translator targeting Aura --jit with SMC invalidation"))
+
+;; Lightweight self-contained VM state (10 slots) — diamond-free for aura --jit!
+;; 0: 'bbjit-vm
+;; 1: regs (vector 32 of 64-bit ints: X0..X30, SP)
+;; 2: pc (int)
+;; 3: nzcv (int: N=8 Z=4 C=2 V=1)
+;; 4: mem-words (vector of 32-bit words, flat linear RAM starting at base=4096, size=16384 words = 64KB)
+;; 5: mem-version (int, bumped on any code-page write -> SMC invalidation)
+;; 6: bb-cache-keys (vector 256 of pc, -1=empty)
+;; 7: bb-cache-vals (vector 256 of #(len fn ver))
+;; 8: stats (vector 5: #(bb-hits bb-misses smc-invals insts halted?))
+;; 9: code-pages (vector 16 of bool, 1 per 4KB page)
+(define (bbjit:make-vm)
+  (vector 'bbjit-vm
+          (make-vector 32 0)
+          4096
+          0
+          (make-vector 16384 0)
+          0
+          (make-vector 256 -1)
+          (make-vector 256 #f)
+          (vector 0 0 0 0 #f)
+          (make-vector 16 #f)))
+
+(define (bbjit:reg-get vm r) (vector-ref (vector-ref vm 1) r))
+(define (bbjit:reg-set! vm r v) (vector-set! (vector-ref vm 1) r v))
+(define (bbjit:pc vm) (vector-ref vm 2))
+(define (bbjit:set-pc! vm pc) (vector-set! vm 2 pc))
+
+(define (bbjit:invalidate! vm)
+  (let ((ks (vector-ref vm 6))
+        (vs (vector-ref vm 7))
+        (st (vector-ref vm 8)))
+    (let lp ((i 0))
+      (if (< i 256)
+          (begin (vector-set! ks i -1) (vector-set! vs i #f) (lp (+ i 1)))
+          #t))
+    (vector-set! st 2 (+ (vector-ref st 2) 1))
+    #t))
+
+(define (bbjit:write-u32! vm addr word)
+  (let* ((widx (quotient (- addr 4096) 4))
+         (pidx (quotient (- addr 4096) 4096)))
+    (vector-set! (vector-ref vm 4) widx word)
+    ;; SMC check: if writing to a translated code page, bump version & invalidate JIT cache!
+    (if (and (>= pidx 0) (< pidx 16) (vector-ref (vector-ref vm 9) pidx))
+        (begin
+          (vector-set! vm 5 (+ (vector-ref vm 5) 1))
+          (bbjit:invalidate! vm))
+        #f)
+    #t))
+
+(define (bbjit:read-u32 vm addr)
+  (vector-ref (vector-ref vm 4) (quotient (- addr 4096) 4)))
+
+;; ── Decode one AArch64 32-bit instruction into a compact IR tuple ──
+;; Returns:
+;;   #(movz rd imm16 shift)
+;;   #(add-reg rd rn rm)
+;;   #(add-imm rd rn imm12)
+;;   #(subs-imm rd rn imm12)
+;;   #(b-cond cond target-pc)
+;;   #(b-uncond target-pc)
+;;   #(nop)
+;;   #(svc imm16)
+(define (bbjit:decode-word pc w)
+  (let ((op31_23 (bitwise-and (arithmetic-shift w -23) 511))
+        (op31_24 (bitwise-and (arithmetic-shift w -24) 255))
+        (op31_21 (bitwise-and (arithmetic-shift w -21) 2047))
+        (op31_26 (bitwise-and (arithmetic-shift w -26) 63)))
+    (cond
+      ;; MOVZ Xd, #imm16, LSL #(hw*16): 110100101 (421)
+      ((= op31_23 421)
+       (let ((hw (bitwise-and (arithmetic-shift w -21) 3))
+             (imm16 (bitwise-and (arithmetic-shift w -5) 65535))
+             (rd (bitwise-and w 31)))
+         (vector 'movz rd (* imm16 (arithmetic-shift 1 (* hw 16))))))
+      ;; ADD Xd, Xn, Xm (shifted reg, shift=0, imm6=0): 10001011000 (1112)
+      ((= op31_21 1112)
+       (let ((rm (bitwise-and (arithmetic-shift w -16) 31))
+             (rn (bitwise-and (arithmetic-shift w -5) 31))
+             (rd (bitwise-and w 31)))
+         (vector 'add-reg rd rn rm)))
+      ;; ADD Xd, Xn, #imm12: 10010001 (145)
+      ((= op31_24 145)
+       (let ((imm12 (bitwise-and (arithmetic-shift w -10) 4095))
+             (rn (bitwise-and (arithmetic-shift w -5) 31))
+             (rd (bitwise-and w 31)))
+         (vector 'add-imm rd rn imm12)))
+      ;; SUBS Xd, Xn, #imm12: 11110001 (241)
+      ((= op31_24 241)
+       (let ((imm12 (bitwise-and (arithmetic-shift w -10) 4095))
+             (rn (bitwise-and (arithmetic-shift w -5) 31))
+             (rd (bitwise-and w 31)))
+         (vector 'subs-imm rd rn imm12)))
+      ;; B.cond imm19: 01010100 (84)
+      ((= op31_24 84)
+       (let* ((raw (bitwise-and (arithmetic-shift w -5) 524287))
+              (sraw (if (>= raw 262144) (- raw 524288) raw))
+              (cc (bitwise-and w 15)))
+         (vector 'b-cond cc (+ pc (* sraw 4)))))
+      ;; B imm26: 000101 (5)
+      ((= op31_26 5)
+       (let* ((raw (bitwise-and w 67108863))
+              (sraw (if (>= raw 33554432) (- raw 67108864) raw)))
+         (vector 'b-uncond (+ pc (* sraw 4)))))
+      ;; SVC #imm16: 11010100 000...00001 (0xd4000001)
+      ((= op31_24 212)
+       (vector 'svc (bitwise-and (arithmetic-shift w -5) 65535)))
+      ;; NOP (0xd503201f = 3573751839)
+      ((= w 3573751839)
+       (vector 'nop))
+      (else
+       (vector 'nop)))))
+
+;; Emit Aura source string for a single non-branch IR op operating on hoisted regs vector r
+(define (bbjit:emit-op-src ir)
+  (let ((k (vector-ref ir 0)))
+    (cond
+      ((eq? k 'movz)
+       (string-append "(vector-set! r " (number->string (vector-ref ir 1)) " " (number->string (vector-ref ir 2)) ")"))
+      ((eq? k 'add-reg)
+       (string-append "(vector-set! r " (number->string (vector-ref ir 1))
+                      " (+ (vector-ref r " (number->string (vector-ref ir 2))
+                      ") (vector-ref r " (number->string (vector-ref ir 3)) ")))"))
+      ((eq? k 'add-imm)
+       (string-append "(vector-set! r " (number->string (vector-ref ir 1))
+                      " (+ (vector-ref r " (number->string (vector-ref ir 2))
+                      ") " (number->string (vector-ref ir 3)) "))"))
+      ((eq? k 'subs-imm)
+       (string-append "(let ((nv (- (vector-ref r " (number->string (vector-ref ir 2))
+                      ") " (number->string (vector-ref ir 3)) "))) "
+                      "(vector-set! r " (number->string (vector-ref ir 1)) " nv) "
+                      "(set! zflag (= nv 0)))"))
+      (else "#t"))))
+
+;; Translate a guest basic block at start-pc into a compiled Aura closure!
+;; If the BB ends with a conditional self-loop (B.NE -> start-pc), emits a hoisted native tail-recursive loop
+;; so Aura --jit compiles the entire hot loop to straight x86-64 machine code!
+(define (bbjit:translate-bb! vm start-pc)
+  (let ((pidx (quotient (- start-pc 4096) 4096)))
+    (if (and (>= pidx 0) (< pidx 16))
+        (vector-set! (vector-ref vm 9) pidx #t)
+        #f))
+  (let scan ((pc start-pc) (k 0) (body-srcs '()))
+    (let* ((w  (bbjit:read-u32 vm pc))
+           (ir (bbjit:decode-word pc w))
+           (op (vector-ref ir 0))
+           (npc (+ pc 4)))
+      (cond
+        ;; Self-looping B.NE (cc=1) -> emit hoisted tail-recursive Aura loop!
+        ((and (eq? op 'b-cond) (= (vector-ref ir 1) 1) (= (vector-ref ir 2) start-pc))
+         (let* ((len (+ k 1))
+                (body (let join ((xs (reverse body-srcs)) (acc ""))
+                        (if (null? xs) acc (join (cdr xs) (string-append acc " " (car xs))))))
+                (src (string-append
+                       "(lambda (vm rem) "
+                       "(let ((r (vector-ref vm 1)) (zflag #f) (max-it (quotient rem " (number->string len) "))) "
+                       "(let lp ((it max-it) (done 0)) "
+                       "(if (<= it 0) (cons " (number->string start-pc) " done) "
+                       "(begin " body " "
+                       "(if (not zflag) (lp (- it 1) (+ done " (number->string len) ")) "
+                       "(cons " (number->string npc) " (+ done " (number->string len) "))))))))"))
+                (fn (eval src)))
+           (vector len fn (vector-ref vm 5))))
+        ;; General B.NE (cc=1) to another BB
+        ((and (eq? op 'b-cond) (= (vector-ref ir 1) 1))
+         (let* ((len (+ k 1))
+                (tgt (vector-ref ir 2))
+                (body (let join ((xs (reverse body-srcs)) (acc ""))
+                        (if (null? xs) acc (join (cdr xs) (string-append acc " " (car xs))))))
+                (src (string-append
+                       "(lambda (vm rem) "
+                       "(let ((r (vector-ref vm 1)) (zflag (= (bitwise-and (vector-ref vm 3) 4) 4))) "
+                       body
+                       " (vector-set! vm 3 (if zflag 4 0))"
+                       " (cons (if (not zflag) " (number->string tgt) " " (number->string npc) ") "
+                       (number->string len) ")))"))
+                (fn (eval src)))
+           (vector len fn (vector-ref vm 5))))
+        ;; Unconditional B
+        ((eq? op 'b-uncond)
+         (let* ((len (+ k 1))
+                (tgt (vector-ref ir 1))
+                (body (let join ((xs (reverse body-srcs)) (acc ""))
+                        (if (null? xs) acc (join (cdr xs) (string-append acc " " (car xs))))))
+                (src (string-append
+                       "(lambda (vm rem) "
+                       "(let ((r (vector-ref vm 1)) (zflag #f)) "
+                       body
+                       " (cons " (number->string tgt) " " (number->string len) ")))"))
+                (fn (eval src)))
+           (vector len fn (vector-ref vm 5))))
+        ;; SVC -> halt VM cleanly
+        ((eq? op 'svc)
+         (let* ((len (+ k 1))
+                (body (let join ((xs (reverse body-srcs)) (acc ""))
+                        (if (null? xs) acc (join (cdr xs) (string-append acc " " (car xs))))))
+                (src (string-append
+                       "(lambda (vm rem) "
+                       "(let ((r (vector-ref vm 1)) (zflag #f)) "
+                       body
+                       " (vector-set! (vector-ref vm 8) 4 #t)"
+                       " (cons " (number->string npc) " " (number->string len) ")))"))
+                (fn (eval src)))
+           (vector len fn (vector-ref vm 5))))
+        ;; Straight-line cap at 16 instructions
+        ((>= k 15)
+         (let* ((len (+ k 1))
+                (body (let join ((xs (reverse (cons (bbjit:emit-op-src ir) body-srcs))) (acc ""))
+                        (if (null? xs) acc (join (cdr xs) (string-append acc " " (car xs))))))
+                (src (string-append
+                       "(lambda (vm rem) "
+                       "(let ((r (vector-ref vm 1)) (zflag #f)) "
+                       body
+                       " (cons " (number->string npc) " " (number->string len) ")))"))
+                (fn (eval src)))
+           (vector len fn (vector-ref vm 5))))
+        (else
+         (scan npc (+ k 1) (cons (bbjit:emit-op-src ir) body-srcs)))))))
+
+;; Run VM using translated BB JIT closures until halted or max-steps reached
+(define (bbjit:run! vm max-steps)
+  (let ((ks (vector-ref vm 6))
+        (vs (vector-ref vm 7))
+        (st (vector-ref vm 8)))
+    (vector-set! st 4 #f)
+    (let lp ((pc (vector-ref vm 2)) (done 0))
+      (if (or (>= done max-steps) (vector-ref st 4))
+          (begin
+            (vector-set! vm 2 pc)
+            (vector-set! st 3 (+ (vector-ref st 3) done))
+            done)
+          (let* ((idx (bitwise-and (arithmetic-shift pc -2) 255))
+                 (entry (if (= (vector-ref ks idx) pc)
+                            (let ((e (vector-ref vs idx)))
+                              (if (and e (= (vector-ref e 2) (vector-ref vm 5)))
+                                  (begin (vector-set! st 0 (+ (vector-ref st 0) 1)) e)
+                                  #f))
+                            #f))
+                 (bb (if entry
+                         entry
+                         (let ((nb (bbjit:translate-bb! vm pc)))
+                           (vector-set! st 1 (+ (vector-ref st 1) 1))
+                           (vector-set! ks idx pc)
+                           (vector-set! vs idx nb)
+                           nb)))
+                 (res ((vector-ref bb 1) vm (- max-steps done))))
+            (lp (car res) (+ done (cdr res))))))))
+
+(define (bbjit:stats vm)
+  (let ((st (vector-ref vm 8)))
+    (list (cons 'bb-hits (vector-ref st 0))
+          (cons 'bb-misses (vector-ref st 1))
+          (cons 'smc-invalidations (vector-ref st 2))
+          (cons 'total-insts (vector-ref st 3)))))
