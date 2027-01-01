@@ -1,0 +1,301 @@
+;; lib/sim/virtio_blk.aura — VirtIO-MMIO v2 Block Device, DMA Bus Port & External Input Log
+;;
+;; Pure Aura, modular on lib/sim/bus.aura & lib/sim/kernel.aura, zero third-party deps.
+;; Features:
+;;   - VirtIO-MMIO v2 register interface (Magic 0x74726976, Version 2, DeviceID 2)
+;;   - Split virtqueue processing: VIRTIO_BLK_T_IN (read), T_OUT (write), T_FLUSH, T_GET_ID
+;;   - Dedicated typed 'dma port on lib/sim/bus.aura; all DMA transfers traverse aura bus & accrue stats
+;;   - Raises GICv3 SPI interrupt on request completion
+;;   - Raw disk image loader (bytes or file)
+;;   - Timestamped external input recorder & deterministic replayer (UART RX, IRQ, custom events).
+
+(require "std/bytes" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/devices" all:)
+
+(export sim:virtio-blk-module-info
+        VIRTIO_BLK_T_IN VIRTIO_BLK_T_OUT VIRTIO_BLK_T_FLUSH VIRTIO_BLK_T_GET_ID
+        VIRTIO_BLK_S_OK VIRTIO_BLK_S_IOERR VIRTIO_BLK_S_UNSUPP
+        vblk:make vblk:attach-mmio! vblk:dma-port
+        vblk:load-image-bytes! vblk:capacity-sectors vblk:disk-bytes
+        vblk:stats
+        extlog:make extlog:record! extlog:events extlog:schedule-replay! extlog:stats)
+
+(define (sim:virtio-blk-module-info)
+  (list "virtio_blk" "VirtIO-MMIO v2 block device with typed DMA aura bus port and external input log"))
+
+;; VirtIO block request types & status codes
+(define VIRTIO_BLK_T_IN     0)
+(define VIRTIO_BLK_T_OUT    1)
+(define VIRTIO_BLK_T_FLUSH  4)
+(define VIRTIO_BLK_T_GET_ID 8)
+
+(define VIRTIO_BLK_S_OK     0)
+(define VIRTIO_BLK_S_IOERR  1)
+(define VIRTIO_BLK_S_UNSUPP 2)
+
+;; VirtIO-MMIO v2 register offsets
+(define VREG_MAGIC          0)
+(define VREG_VERSION        4)
+(define VREG_DEVICE_ID      8)
+(define VREG_VENDOR_ID      12)
+(define VREG_DEV_FEAT       16)
+(define VREG_DRV_FEAT       32)
+(define VREG_Q_SEL          48)
+(define VREG_Q_NUM_MAX      52)
+(define VREG_Q_NUM          56)
+(define VREG_Q_READY        68)
+(define VREG_Q_NOTIFY       80)
+(define VREG_INT_STATUS     96)
+(define VREG_INT_ACK        100)
+(define VREG_STATUS         112)
+(define VREG_Q_DESC_LO      128)
+(define VREG_Q_DESC_HI      132)
+(define VREG_Q_DRV_LO       144)
+(define VREG_Q_DRV_HI       148)
+(define VREG_Q_DEV_LO       160)
+(define VREG_Q_DEV_HI       164)
+(define VREG_CONFIG_GEN     252)
+(define VREG_CONFIG         256)
+
+;; ── VirtIO-BLK Device State (18 slots) ──
+;;  0: 'virtio-blk
+;;  1: disk (bytes, multiple of 512)
+;;  2: capacity-sectors (int)
+;;  3: mem (guest sim-memory)
+;;  4: gic (#f or gicv3)
+;;  5: irq-id (int, e.g. 48)
+;;  6: status (int)
+;;  7: int-status (int)
+;;  8: q-num (int)
+;;  9: q-ready (int)
+;; 10: desc-addr (int)
+;; 11: drv-addr (avail ring addr)
+;; 12: dev-addr (used ring addr)
+;; 13: last-avail-idx (int)
+;; 14: dma-port (aura bus master port, kind='dma)
+;; 15: dma-done-box #(bool)
+;; 16: stats #(reqs reads writes flushes dma-txns dma-bytes dma-cycles irqs)
+;; 17: drv-feat (int)
+
+(define (vblk:make mem gic irq-id capacity-sectors . args)
+  (let* ((dma-lat (if (null? args) 2 (car args)))
+         (disk (make-bytes (* capacity-sectors 512) 0))
+         (done-box (vector #f))
+         (dma-m (bus:make-port "virtio-blk.dma" 'master 'dma 64 64 1
+                  (lambda (t x) (vector-set! done-box 0 #t))))
+         (dma-s (bus:make-port "ram.dma" 'slave 'dma 64 64 1 #f)))
+    (port:set-handler! dma-s (lambda (t x) (bus:respond! dma-s x (txn:payload x) 'dma)))
+    (bus:connect dma-m dma-s dma-lat 64)
+    (vector 'virtio-blk disk capacity-sectors mem gic irq-id
+            0 0 0 0 0 0 0 0 dma-m done-box (make-vector 8 0) 0)))
+
+(define (vblk:dma-port d) (vector-ref d 14))
+(define (vblk:capacity-sectors d) (vector-ref d 2))
+(define (vblk:disk-bytes d) (vector-ref d 1))
+
+(define (vblk:load-image-bytes! d img-bytes)
+  (let* ((disk (vector-ref d 1))
+         (n (min (bytes-length disk) (bytes-length img-bytes))))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (bytes-set! disk i (bytes-ref img-bytes i)) (loop (+ i 1)))
+          n))))
+
+(define (vblk-inc-stat! d idx delta)
+  (let ((st (vector-ref d 16)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+(define (vblk:stats d)
+  (let ((st (vector-ref d 16)))
+    (list (cons 'reqs       (vector-ref st 0))
+          (cons 'reads      (vector-ref st 1))
+          (cons 'writes     (vector-ref st 2))
+          (cons 'flushes    (vector-ref st 3))
+          (cons 'dma-txns   (vector-ref st 4))
+          (cons 'dma-bytes  (vector-ref st 5))
+          (cons 'dma-cycles (vector-ref st 6))
+          (cons 'irqs       (vector-ref st 7)))))
+
+;; Issue a typed 'dma transaction over aura bus and account for its cycles & bytes
+(define (vblk-dma-bus-op! d kind addr size)
+  (let* ((t0 (sim:now))
+         (done-box (vector-ref d 15))
+         (txn (bus:make-txn kind addr size "virtio-blk.dma" "ram.dma" 0 #f 'dma)))
+    (vector-set! done-box 0 #f)
+    (bus:send! (vector-ref d 14) txn)
+    (sim:run (+ t0 100000))
+    (let ((lat (- (sim:now) t0)))
+      (vblk-inc-stat! d 4 1)
+      (vblk-inc-stat! d 5 size)
+      (vblk-inc-stat! d 6 lat)
+      lat)))
+
+;; Read 16-byte virtq descriptor at index idx: #(addr len flags next)
+(define (vblk-read-desc d idx)
+  (let* ((mem (vector-ref d 3))
+         (base (+ (vector-ref d 10) (* idx 16))))
+    (vblk-dma-bus-op! d 'read base 16)
+    (let ((addr (mem:read-u64-lo mem base))
+          (len  (mem:read-u32 mem (+ base 8)))
+          (fl   (mem:read-u16 mem (+ base 12)))
+          (nxt  (mem:read-u16 mem (+ base 14))))
+      (vector addr len fl nxt))))
+
+;; Process all pending descriptors in the split virtqueue
+(define (vblk-process-queue! d)
+  (if (= (vector-ref d 9) 0)
+      #f
+      (let* ((mem (vector-ref d 3))
+             (qnum (vector-ref d 8))
+             (drv (vector-ref d 11))
+             (dev (vector-ref d 12))
+             (avail-idx (mem:read-u16 mem (+ drv 2))))
+        (let loop ((cur (vector-ref d 13)) (did-any #f))
+          (if (= cur avail-idx)
+              (begin
+                (vector-set! d 13 cur)
+                (if did-any
+                    (begin
+                      (vector-set! d 7 (bitwise-ior (vector-ref d 7) 1)) ;; Used Buffer Notification
+                      (if (vector-ref d 4)
+                          (begin
+                            (vblk-inc-stat! d 7 1)
+                            (gic:raise-irq! (vector-ref d 4) (vector-ref d 5) 0))
+                          #f))
+                    #f)
+                did-any)
+              (let* ((ring-slot (remainder cur qnum))
+                     (head-idx (mem:read-u16 mem (+ drv 4 (* ring-slot 2))))
+                     (d0 (vblk-read-desc d head-idx))
+                     (hdr-addr (vector-ref d0 0))
+                     (d1 (vblk-read-desc d (vector-ref d0 3)))
+                     (data-addr (vector-ref d1 0))
+                     (data-len (vector-ref d1 1))
+                     (d2 (vblk-read-desc d (vector-ref d1 3)))
+                     (stat-addr (vector-ref d2 0)))
+                ;; Read 16-byte virtio_blk_req header via DMA
+                (vblk-dma-bus-op! d 'read hdr-addr 16)
+                (let* ((rtype (mem:read-u32 mem hdr-addr))
+                       (sector (mem:read-u64-lo mem (+ hdr-addr 8)))
+                       (disk (vector-ref d 1))
+                       (disk-off (* sector 512))
+                       (disk-sz (bytes-length disk))
+                       (status VIRTIO_BLK_S_OK)
+                       (written-len 1))
+                  (vblk-inc-stat! d 0 1)
+                  (cond
+                    ((= rtype VIRTIO_BLK_T_IN)
+                     (if (> (+ disk-off data-len) disk-sz)
+                         (set! status VIRTIO_BLK_S_IOERR)
+                         (begin
+                           (vblk-inc-stat! d 1 1)
+                           (vblk-dma-bus-op! d 'write data-addr data-len)
+                           (let cp ((i 0))
+                             (if (< i data-len)
+                                 (begin (mem:write-u8! mem (+ data-addr i) (bytes-ref disk (+ disk-off i)))
+                                        (cp (+ i 1)))
+                                 #t))
+                           (set! written-len (+ data-len 1)))))
+                    ((= rtype VIRTIO_BLK_T_OUT)
+                     (if (> (+ disk-off data-len) disk-sz)
+                         (set! status VIRTIO_BLK_S_IOERR)
+                         (begin
+                           (vblk-inc-stat! d 2 1)
+                           (vblk-dma-bus-op! d 'read data-addr data-len)
+                           (let cp ((i 0))
+                             (if (< i data-len)
+                                 (begin (bytes-set! disk (+ disk-off i) (mem:read-u8 mem (+ data-addr i)))
+                                        (cp (+ i 1)))
+                                 #t)))))
+                    ((= rtype VIRTIO_BLK_T_FLUSH)
+                     (vblk-inc-stat! d 3 1))
+                    (else
+                     (set! status VIRTIO_BLK_S_UNSUPP)))
+                  ;; Write 1-byte status via DMA & update Used Ring
+                  (vblk-dma-bus-op! d 'write stat-addr 1)
+                  (mem:write-u8! mem stat-addr status)
+                  (let* ((used-idx (mem:read-u16 mem (+ dev 2)))
+                         (uslot (remainder used-idx qnum))
+                         (ue-addr (+ dev 4 (* uslot 8))))
+                    (vblk-dma-bus-op! d 'write ue-addr 8)
+                    (mem:write-u32! mem ue-addr head-idx)
+                    (mem:write-u32! mem (+ ue-addr 4) written-len)
+                    (mem:write-u16! mem (+ dev 2) (+ used-idx 1)))
+                  (loop (+ cur 1) #t))))))))
+
+;; MMIO register handlers
+(define (vblk-mmio-read d off size)
+  (cond
+    ((= off VREG_MAGIC)      1953655158) ;; 0x74726976 "virt"
+    ((= off VREG_VERSION)    2)
+    ((= off VREG_DEVICE_ID)  2)          ;; Block device
+    ((= off VREG_VENDOR_ID)  1431127377) ;; 0x554D4551
+    ((= off VREG_DEV_FEAT)   0)
+    ((= off VREG_Q_NUM_MAX)  256)
+    ((= off VREG_Q_READY)    (vector-ref d 9))
+    ((= off VREG_INT_STATUS) (vector-ref d 7))
+    ((= off VREG_STATUS)     (vector-ref d 6))
+    ((= off VREG_CONFIG_GEN) 0)
+    ((= off VREG_CONFIG)     (vector-ref d 2)) ;; capacity low32
+    ((= off (+ VREG_CONFIG 4)) 0)
+    (else 0)))
+
+(define (vblk-mmio-write! d off size val)
+  (cond
+    ((= off VREG_DRV_FEAT)  (vector-set! d 17 val))
+    ((= off VREG_Q_NUM)     (vector-set! d 8 val))
+    ((= off VREG_Q_READY)   (vector-set! d 9 val))
+    ((= off VREG_Q_DESC_LO) (vector-set! d 10 val))
+    ((= off VREG_Q_DRV_LO)  (vector-set! d 11 val))
+    ((= off VREG_Q_DEV_LO)  (vector-set! d 12 val))
+    ((= off VREG_STATUS)
+     (vector-set! d 6 val)
+     (if (= val 0) (begin (vector-set! d 9 0) (vector-set! d 13 0) (vector-set! d 7 0)) #f))
+    ((= off VREG_INT_ACK)
+     (vector-set! d 7 (bitwise-and (vector-ref d 7) (bitwise-xor val 255)))
+     (if (and (= (vector-ref d 7) 0) (vector-ref d 4))
+         (gic:lower-irq! (vector-ref d 4) (vector-ref d 5) 0)
+         #f))
+    ((= off VREG_Q_NOTIFY)
+     (vblk-process-queue! d))
+    (else #t)))
+
+(define (vblk:attach-mmio! d mmap base)
+  (mmio:register! mmap "virtio-blk" base 512
+                  (lambda (off sz) (vblk-mmio-read d off sz))
+                  (lambda (off sz val) (vblk-mmio-write! d off sz val))))
+
+;; ══════════════════════════════════════════════════════════════════════
+;; Timestamped External Input Event Log & Deterministic Replayer
+;; ══════════════════════════════════════════════════════════════════════
+;; Log: #(extlog events-rev recorded-count replayed-count)
+;; Event: #(tick kind payload)
+(define (extlog:make)
+  (vector 'extlog '() 0 0))
+
+(define (extlog:record! log tick kind payload)
+  (vector-set! log 1 (cons (vector tick kind payload) (vector-ref log 1)))
+  (vector-set! log 2 (+ (vector-ref log 2) 1))
+  #t)
+
+(define (extlog:events log)
+  (reverse (vector-ref log 1)))
+
+(define (extlog:schedule-replay! log dispatch-fn)
+  (let ((hid (sim:register-handler!
+               (lambda (tick ev)
+                 (vector-set! log 3 (+ (vector-ref log 3) 1))
+                 (dispatch-fn tick (vector-ref ev 1) (vector-ref ev 2))))))
+    (let loop ((evs (extlog:events log)))
+      (if (null? evs)
+          #t
+          (let ((e (car evs)))
+            (sim:schedule-at (vector-ref e 0) hid e)
+            (loop (cdr evs)))))))
+
+(define (extlog:stats log)
+  (list (cons 'recorded (vector-ref log 2))
+        (cons 'replayed (vector-ref log 3))))

@@ -99,8 +99,8 @@
 ;; Region: #(name base end read-fn write-fn)
 (define (mmio:make-map)
   (let* ((mport (bus:make-port "mmio.cpu" 'master 'req 64 64 1 (lambda (t x) #t)))
-         (sport (bus:make-port "mmio.fabric" 'slave 'req 64 64 1
-                  (lambda (t x) (bus:respond! sport x (txn:payload x) 'mmio)))))
+         (sport (bus:make-port "mmio.fabric" 'slave 'req 64 64 1 #f)))
+    (port:set-handler! sport (lambda (t x) (bus:respond! sport x (txn:payload x) 'mmio)))
     (bus:connect mport sport 1 64)
     (vector 'mmio-map '() 0 0 mport)))
 
