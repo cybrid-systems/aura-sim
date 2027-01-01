@@ -129,7 +129,7 @@
       ;; Bus port read/write transaction
       (bus:connect cpu-p mem-p 2 64)
       (mem:attach-bus-port! mem mem-p)
-      (port:set-handler! cpu-p (lambda (resp) (vector-set! got 0 (txn:payload resp))))
+      (port:set-handler! cpu-p (lambda (p resp) (vector-set! got 0 (txn:payload resp))))
       (bus:send! cpu-p (bus:make-txn 'write 8192 4 "cpu" "ram" 0 3735928559 '()))
       (sim:run 10)
       (test:assert-eq 3735928559 (mem:read-u32 mem 8192) "bus write landed in memory")

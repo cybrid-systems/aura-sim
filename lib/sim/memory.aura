@@ -198,7 +198,7 @@
 ;; Responds to 'read and 'write bus transactions against this address space.
 (define (mem:attach-bus-port! m port)
   (port:set-handler! port
-    (lambda (txn)
+    (lambda (p txn)
       (let ((k (txn:kind txn))
             (addr (txn:addr txn))
             (sz (txn:size txn)))
