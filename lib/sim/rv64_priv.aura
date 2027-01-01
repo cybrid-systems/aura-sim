@@ -1,0 +1,208 @@
+;; lib/sim/rv64_priv.aura — RISC-V Privileged Architecture (M/S/U, CSRs, Delegation, mret/sret),
+;; Sv39 3-Level MMU + TLB + sfence.vma, CLINT (Timer/MSIP), PLIC (External IRQ), and 16550 UART.
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/memory" all:)
+(require "lib/sim/isa_rv64" all:)
+
+(export sim:rv64-priv-module-info
+        rv64p:make rv64p:mode rv64p:set-mode!
+        rv64p:csr-read rv64p:csr-write!
+        rv64p:trap! rv64p:mret! rv64p:sret!
+        rv64p:translate-sv39 rv64p:sfence-vma! rv64p:tlb-hits rv64p:tlb-misses
+        rv64p:clint-set-mtime! rv64p:clint-set-mtimecmp! rv64p:clint-tick! rv64p:clint-timer-pending?
+        rv64p:plic-raise! rv64p:plic-claim! rv64p:plic-complete!
+        rv64p:uart-write-reg! rv64p:uart-tx-output)
+
+(define (sim:rv64-priv-module-info)
+  (list "rv64_priv" "RISC-V M/S/U privilege, CSRs, delegation, Sv39 MMU/TLB/sfence.vma, CLINT, PLIC, 16550 UART"))
+
+(define (shl a n) (arithmetic-shift a n))
+(define (shr a n) (arithmetic-shift a (- 0 n)))
+
+;; CSR addresses
+(define CSR_SSTATUS  256)  ;; 0x100
+(define CSR_SIE      260)  ;; 0x104
+(define CSR_STVEC    261)  ;; 0x105
+(define CSR_SEPC     321)  ;; 0x141
+(define CSR_SCAUSE   322)  ;; 0x142
+(define CSR_STVAL    323)  ;; 0x143
+(define CSR_SIP      324)  ;; 0x144
+(define CSR_SATP     384)  ;; 0x180
+(define CSR_MSTATUS  768)  ;; 0x300
+(define CSR_MEDELEG  770)  ;; 0x302
+(define CSR_MIDELEG  771)  ;; 0x303
+(define CSR_MIE      772)  ;; 0x304
+(define CSR_MTVEC    773)  ;; 0x305
+(define CSR_MEPC     833)  ;; 0x341
+(define CSR_MCAUSE   834)  ;; 0x342
+(define CSR_MTVAL    835)  ;; 0x343
+(define CSR_MIP      836)  ;; 0x344
+
+;; Privileged state layout:
+;;   0: 'rv64-priv
+;;   1: cpu (rv64-cpu)
+;;   2: mode (3=M, 1=S, 0=U)
+;;   3: csrs (hash addr->val)
+;;   4: tlb-vpn (vector 64 -1)
+;;   5: tlb-ppn (vector 64 0)
+;;   6: tlb-perm (vector 64 0)
+;;   7: tlb-hits (int)
+;;   8: tlb-misses (int)
+;;   9: clint (vector mtime mtimecmp msip)
+;;  10: plic (vector pending claimed)
+;;  11: uart-tx (string)
+(define (rv64p:make cpu)
+  (let ((csrs (hash)))
+    (hash-set! csrs CSR_MSTATUS 0)
+    (hash-set! csrs CSR_SATP 0)
+    (vector 'rv64-priv cpu 3 csrs
+            (make-vector 64 -1) (make-vector 64 0) (make-vector 64 0)
+            0 0
+            (vector 0 999999999 0)
+            (vector 0 0)
+            "")))
+
+(define (rv64p:mode p)          (vector-ref p 2))
+(define (rv64p:set-mode! p m)   (vector-set! p 2 m))
+(define (rv64p:csr-read p addr) (hash-ref (vector-ref p 3) addr 0))
+(define (rv64p:csr-write! p addr v) (hash-set! (vector-ref p 3) addr v))
+(define (rv64p:tlb-hits p)      (vector-ref p 7))
+(define (rv64p:tlb-misses p)    (vector-ref p 8))
+
+;; Trap entry with M->S delegation (medeleg for sync exceptions, mideleg for interrupts)
+(define (rv64p:trap! p is-irq? cause tval)
+  (let* ((cpu   (vector-ref p 1))
+         (cur-m (rv64p:mode p))
+         (deleg (if is-irq? (rv64p:csr-read p CSR_MIDELEG) (rv64p:csr-read p CSR_MEDELEG)))
+         (to-s? (and (<= cur-m 1) (not (= 0 (bitwise-and deleg (shl 1 cause))))))
+         (pc    (rv64:pc cpu))
+         (full-cause (if is-irq? (bitwise-ior (shl 1 55) cause) cause)))
+    (if to-s?
+        (begin
+          (rv64p:csr-write! p CSR_SEPC pc)
+          (rv64p:csr-write! p CSR_SCAUSE full-cause)
+          (rv64p:csr-write! p CSR_STVAL tval)
+          ;; Save SPP bit (bit 8) in sstatus
+          (let ((ss (bitwise-and (rv64p:csr-read p CSR_SSTATUS) (bitwise-not 256))))
+            (rv64p:csr-write! p CSR_SSTATUS (bitwise-ior ss (if (= cur-m 1) 256 0))))
+          (rv64p:set-mode! p 1)
+          (rv64:set-pc! cpu (rv64p:csr-read p CSR_STVEC))
+          'S)
+        (begin
+          (rv64p:csr-write! p CSR_MEPC pc)
+          (rv64p:csr-write! p CSR_MCAUSE full-cause)
+          (rv64p:csr-write! p CSR_MTVAL tval)
+          ;; Save MPP bits (bits 12:11) in mstatus
+          (let ((ms (bitwise-and (rv64p:csr-read p CSR_MSTATUS) (bitwise-not 6144))))
+            (rv64p:csr-write! p CSR_MSTATUS (bitwise-ior ms (shl cur-m 11))))
+          (rv64p:set-mode! p 3)
+          (rv64:set-pc! cpu (rv64p:csr-read p CSR_MTVEC))
+          'M))))
+
+(define (rv64p:mret! p)
+  (let* ((cpu (vector-ref p 1))
+         (ms  (rv64p:csr-read p CSR_MSTATUS))
+         (mpp (bitwise-and (shr ms 11) 3)))
+    (rv64p:set-mode! p mpp)
+    (rv64:set-pc! cpu (rv64p:csr-read p CSR_MEPC))
+    mpp))
+
+(define (rv64p:sret! p)
+  (let* ((cpu (vector-ref p 1))
+         (ss  (rv64p:csr-read p CSR_SSTATUS))
+         (spp (bitwise-and (shr ss 8) 1)))
+    (rv64p:set-mode! p spp)
+    (rv64:set-pc! cpu (rv64p:csr-read p CSR_SEPC))
+    spp))
+
+;; ── Sv39 MMU + Direct-Mapped TLB + sfence.vma ──
+;; satp layout: mode=bits[63:60] (8=Sv39, 0=Bare), ppn=bits[43:0]
+(define (rv64p:sfence-vma! p)
+  (let ((tv (vector-ref p 4)))
+    (let lp ((i 0))
+      (if (< i 64) (begin (vector-set! tv i -1) (lp (+ i 1))) #t))))
+
+(define (rv64p:translate-sv39 p va access-type)
+  (let* ((satp (rv64p:csr-read p CSR_SATP))
+         (mode (bitwise-and (shr satp 48) 15)))
+    (if (or (= mode 0) (= (rv64p:mode p) 3))
+        va ;; Bare or M-mode
+        (let* ((vpn (shr va 12))
+               (off (bitwise-and va 4095))
+               (idx (bitwise-and vpn 63))
+               (tv  (vector-ref p 4)))
+          (if (= (vector-ref tv idx) vpn)
+              (begin
+                (vector-set! p 7 (+ (vector-ref p 7) 1))
+                (bitwise-ior (shl (vector-ref (vector-ref p 5) idx) 12) off))
+              ;; 3-level Sv39 page table walk
+              (let* ((mem      (vector-ref (vector-ref p 1) 1))
+                     (root-ppn (bitwise-and satp 17592186044415)))
+                (vector-set! p 8 (+ (vector-ref p 8) 1))
+                (let walk ((lvl 2) (tbl-pa (shl root-ppn 12)))
+                  (let* ((vpn-i    (bitwise-and (shr va (+ 12 (* lvl 9))) 511))
+                         (pte-addr (+ tbl-pa (* vpn-i 8)))
+                         (pte      (mem:read-u64 mem pte-addr))
+                         (v-bit    (bitwise-and pte 1))
+                         (rwx      (bitwise-and (shr pte 1) 7))
+                         (ppn      (bitwise-and (shr pte 10) 17592186044415)))
+                    (if (= v-bit 0)
+                        #f ;; Page fault!
+                        (if (not (= rwx 0))
+                            ;; Leaf PTE found!
+                            (let ((leaf-ppn (if (= lvl 0) ppn (bitwise-ior ppn (bitwise-and vpn (- (shl 1 (* lvl 9)) 1))))))
+                              (vector-set! tv idx vpn)
+                              (vector-set! (vector-ref p 5) idx leaf-ppn)
+                              (vector-set! (vector-ref p 6) idx rwx)
+                              (bitwise-ior (shl leaf-ppn 12) off))
+                            (if (= lvl 0)
+                                #f
+                                (walk (- lvl 1) (shl ppn 12)))))))))))))
+
+;; ── CLINT (mtime, mtimecmp, msip) ──
+(define (rv64p:clint-set-mtime! p v)    (vector-set! (vector-ref p 9) 0 v))
+(define (rv64p:clint-set-mtimecmp! p v) (vector-set! (vector-ref p 9) 1 v))
+(define (rv64p:clint-timer-pending? p)
+  (>= (vector-ref (vector-ref p 9) 0) (vector-ref (vector-ref p 9) 1)))
+
+(define (rv64p:clint-tick! p delta)
+  (let* ((cl (vector-ref p 9))
+         (nt (+ (vector-ref cl 0) delta)))
+    (vector-set! cl 0 nt)
+    (if (>= nt (vector-ref cl 1))
+        ;; Set MTIP (bit 7) in mip and trigger Machine Timer Interrupt (cause=7) if MIE.MTIE enabled!
+        (begin
+          (rv64p:csr-write! p CSR_MIP (bitwise-ior (rv64p:csr-read p CSR_MIP) 128))
+          (if (not (= 0 (bitwise-and (rv64p:csr-read p CSR_MIE) 128)))
+              (begin (rv64p:trap! p #t 7 0) #t)
+              #f))
+        #f)))
+
+;; ── PLIC (External Interrupt Controller) ──
+(define (rv64p:plic-raise! p irq-id)
+  (let ((pl (vector-ref p 10)))
+    (vector-set! pl 0 (bitwise-ior (vector-ref pl 0) (shl 1 irq-id)))))
+
+(define (rv64p:plic-claim! p)
+  (let* ((pl   (vector-ref p 10))
+         (pend (vector-ref pl 0)))
+    (let lp ((id 1))
+      (if (>= id 32) 0
+          (if (not (= 0 (bitwise-and pend (shl 1 id))))
+              (begin
+                (vector-set! pl 0 (bitwise-and pend (bitwise-not (shl 1 id))))
+                (vector-set! pl 1 id)
+                id)
+              (lp (+ id 1)))))))
+
+(define (rv64p:plic-complete! p irq-id)
+  (let ((pl (vector-ref p 10)))
+    (if (= (vector-ref pl 1) irq-id) (vector-set! pl 1 0) #f)))
+
+;; ── 16550 UART (THR offset 0 TX) ──
+(define (rv64p:uart-write-reg! p off byte)
+  (if (= off 0)
+      (vector-set! p 11 (string-append (vector-ref p 11) (list->string (list (integer->char (bitwise-and byte 255))))))
+      #f))
+(define (rv64p:uart-tx-output p) (vector-ref p 11))

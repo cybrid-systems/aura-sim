@@ -1,0 +1,82 @@
+;; tests/test_rv64_priv.aura — Verify #59 RV64 M/S/U Privilege, Delegation, Sv39 MMU/TLB/sfence.vma, CLINT, PLIC, 16550 UART
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/isa_rv64" all:)
+(require "lib/sim/rv64_priv" all:)
+
+(test:begin "test_rv64_priv")
+
+(define (shl a n) (arithmetic-shift a n))
+
+;; 1. Privilege modes M -> S -> U, trap delegation (medeleg), sret/mret
+(test:case "privilege-modes-delegation-sret-mret"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (rv64:make mem))
+           (p   (rv64p:make cpu)))
+      (test:assert-eq 3 (rv64p:mode p) "Starts in M-mode (3)")
+      (rv64p:csr-write! p 773 8192)  ;; mtvec = 0x2000
+      (rv64p:csr-write! p 261 12288) ;; stvec = 0x3000
+      (rv64p:csr-write! p 770 256)   ;; medeleg bit 8 (ecall from U-mode) -> S-mode
+      (rv64p:set-mode! p 0)          ;; drop to U-mode
+      (rv64:set-pc! cpu 4096)
+      (let ((tgt (rv64p:trap! p #f 8 0)))
+        (test:assert-eq 'S tgt "U-mode ecall delegated to S-mode")
+        (test:assert-eq 1 (rv64p:mode p) "Now in S-mode")
+        (test:assert-eq 12288 (rv64:pc cpu) "PC jumped to stvec")
+        (test:assert-eq 4096 (rv64p:csr-read p 321) "sepc saved PC=4096"))
+      (rv64p:sret! p)
+      (test:assert-eq 0 (rv64p:mode p) "sret restored U-mode")
+      (test:assert-eq 4096 (rv64:pc cpu) "sret restored PC=4096"))))
+
+;; 2. Sv39 3-level page table walk, TLB hit, sfence.vma invalidation, and page fault
+(test:case "sv39-3level-walk-tlb-and-sfence-vma"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (rv64:make mem))
+           (p   (rv64p:make cpu))
+           ;; L2 root table at PA 0x10000 (PPN=16), L1 at 0x11000 (PPN=17), L0 at 0x12000 (PPN=18)
+           ;; Map VA 0x00002000 (vpn2=0, vpn1=0, vpn0=2) -> PA 0x00050000 (PPN=80)
+           (satp (bitwise-ior (shl 8 48) 16)))
+      (mem:write-u64! mem 65536 (bitwise-ior (shl 17 10) 1)) ;; L2[0] -> L1 (V=1)
+      (mem:write-u64! mem 69632 (bitwise-ior (shl 18 10) 1)) ;; L1[0] -> L0 (V=1)
+      (mem:write-u64! mem (+ 73728 (* 2 8)) (bitwise-ior (shl 80 10) 15)) ;; L0[2] -> PPN 80 (V|R|W|X)
+      (rv64p:csr-write! p 384 satp)
+      (rv64p:set-mode! p 1) ;; S-mode enables Sv39
+      (let ((pa1 (rv64p:translate-sv39 p (+ 8192 123) 'load))
+            (pa2 (rv64p:translate-sv39 p (+ 8192 456) 'load)))
+        (test:assert-eq (+ 327680 123) pa1 "Sv39 3-level walk PA1 exact")
+        (test:assert-eq (+ 327680 456) pa2 "Sv39 TLB hit PA2 exact")
+        (test:assert-eq 1 (rv64p:tlb-misses p) "1 TLB miss")
+        (test:assert-eq 1 (rv64p:tlb-hits p) "1 TLB hit")
+        ;; Unmapped VA -> page fault (#f)
+        (test:assert-true (not (rv64p:translate-sv39 p 12288 'load)) "Unmapped VA faults")
+        ;; sfence.vma invalidates TLB -> next access misses again
+        (rv64p:sfence-vma! p)
+        (rv64p:translate-sv39 p (+ 8192 123) 'load)
+        (test:assert-eq 3 (rv64p:tlb-misses p) "sfence.vma flushed TLB")))))
+
+;; 3. CLINT timer interrupt triggers mtvec trap + PLIC claim/complete + 16550 UART TX
+(test:case "clint-timer-irq-plic-and-uart16550"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (rv64:make mem))
+           (p   (rv64p:make cpu)))
+      (rv64p:csr-write! p 773 16384) ;; mtvec = 0x4000
+      (rv64p:csr-write! p 772 128)   ;; mie.MTIE = 1
+      (rv64:set-pc! cpu 4096)
+      (rv64p:clint-set-mtime! p 0)
+      (rv64p:clint-set-mtimecmp! p 100)
+      (test:assert-true (not (rv64p:clint-tick! p 50)) "No timer IRQ at mtime=50")
+      (test:assert-true (rv64p:clint-tick! p 60) "Timer IRQ fired at mtime=110 >= 100")
+      (test:assert-eq 16384 (rv64:pc cpu) "CLINT timer IRQ vectored to mtvec=0x4000")
+      ;; PLIC external IRQ 10 claim/complete
+      (rv64p:plic-raise! p 10)
+      (test:assert-eq 10 (rv64p:plic-claim! p) "PLIC claimed IRQ 10")
+      (rv64p:plic-complete! p 10)
+      (test:assert-eq 0 (rv64p:plic-claim! p) "No pending PLIC IRQs after complete")
+      ;; 16550 UART TX
+      (for-each (lambda (ch) (rv64p:uart-write-reg! p 0 (char->integer ch))) (string->list "UART16550"))
+      (test:assert-true (string=? "UART16550" (rv64p:uart-tx-output p)) "16550 UART captured TX"))))
+
+(test:finish)
