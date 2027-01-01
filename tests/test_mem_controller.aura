@@ -1,0 +1,93 @@
+;; tests/test_mem_controller.aura — M3 Memory Controller tests (mapping, watermarks, FCFS vs FR-FCFS, cache hierarchy)
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/cache" all:)
+(require "lib/sim/cache_hierarchy" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+(require "lib/sim/mem_controller" all:)
+
+;; Build an interleaved row-locality trace on the SAME bank (ch=0, rk=0, bg=0, bk=0):
+;; Row bits start at bit 6 + ch(1) + col(10) + rk(1) + bk(2) + bg(3) = bit 23 (8MB stride) for DDR5-4800 RoBaRaCoCh.
+;; Interleave: row 0 (col 0), row 1 (col 0), row 0 (col 1), row 1 (col 1), row 0 (col 2), row 1 (col 2), ...
+(define (run-locality-bench sched)
+  (sim:reset! 909)
+  (bus:reset-ids!)
+  (let* ((tbl (dram:ddr5-4800))
+         (cfg (mc:make-config 'RoBaRaCoCh 32 32 24 8 sched))
+         (mc (mc:make tbl cfg))
+         (row-stride 8388608))
+    ;; Enqueue 16 reads at tick 0 so the scheduler sees the queue and can reorder row hits!
+    (let loop ((i 0))
+      (if (< i 8)
+          (begin
+            (mc:enqueue! mc 0 #f (* i 128) 64 #f 0)                  ;; row 0, ch 0, col i
+            (mc:enqueue! mc 0 #f (+ row-stride (* i 128)) 64 #f 0)   ;; row 1, ch 0, col i
+            (loop (+ i 1)))
+          #f))
+    (sim:run 20000)
+    mc))
+
+(test:begin "mem_controller")
+
+(test:case "FR-FCFS beats FCFS on row-buffer hit rate and average read latency on interleaved row-locality workload"
+  (lambda ()
+    (let ((mc-fcfs   (run-locality-bench (mc:make-fcfs)))
+          (mc-frfcfs (run-locality-bench (mc:make-fr-fcfs))))
+      (display (list 'FCFS   'hit-rate (mc:row-hit-rate mc-fcfs)   'avg-lat (mc:avg-read-latency mc-fcfs))) (newline)
+      (display (list 'FRFCFS 'hit-rate (mc:row-hit-rate mc-frfcfs) 'avg-lat (mc:avg-read-latency mc-frfcfs))) (newline)
+      (test:assert-eq (dram-dev:violations (mc:device mc-fcfs)) 0 "FCFS 0 JEDEC violations")
+      (test:assert-eq (dram-dev:violations (mc:device mc-frfcfs)) 0 "FR-FCFS 0 JEDEC violations")
+      (test:assert-true (> (mc:row-hit-rate mc-frfcfs) (mc:row-hit-rate mc-fcfs)) "FR-FCFS row hit rate > FCFS")
+      (test:assert-true (> (mc:row-hit-rate mc-frfcfs) 0.8) "FR-FCFS achieves >80% row hits")
+      (test:assert-true (< (mc:avg-read-latency mc-frfcfs) (mc:avg-read-latency mc-fcfs)) "FR-FCFS lower avg latency"))))
+
+(test:case "cache_hierarchy misses traverse aura bus into DDR5 mem_controller and complete cleanly"
+  (lambda ()
+    (sim:reset! 910)
+    (bus:reset-ids!)
+    (let* ((tbl (dram:ddr5-4800))
+           (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 16 4 (mc:make-fr-fcfs))))
+           (l1 (cache:make (cache:make-config "L1D" 512 4 64 2 'write-back 8 (cache:make-lru) (cache:make-no-prefetch))))
+           (resps (vector 0))
+           (cpu-port (bus:make-port "cpu.mc" 'master 'req 64 64 1
+                       (lambda (tick txn) (vector-set! resps 0 (+ (vector-ref resps 0) 1))))))
+      (bus:connect cpu-port (cache:up-port l1) 1 64)
+      (bus:connect (cache:down-port l1) (mc:up-port mc) 2 64)
+      (let ((kick (sim:register-handler!
+                    (lambda (tick p)
+                      ;; Issue 6 cold misses + 2 hits to L1D -> 6 misses serviced by DDR5 mem_controller!
+                      (bus:send! cpu-port (bus:make-txn 'req 0   64 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 128 64 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 256 64 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 384 64 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 512 64 'cpu 'l1 0 #f 'load))
+                      (bus:send! cpu-port (bus:make-txn 'req 640 64 'cpu 'l1 0 #f 'load))))))
+        (sim:schedule 1 kick #f)
+        (sim:run 10000)
+        (test:assert-eq (vector-ref resps 0) 6 "all 6 cache misses completed via DDR5 mem_controller")
+        (test:assert-eq (cdr (assoc 'reads (mc:stats mc))) 6 "6 DRAM reads completed")
+        (test:assert-eq (dram-dev:violations (mc:device mc)) 0 "0 JEDEC violations")))))
+
+(test:case "write queue watermark switching drains writes and serves mixed R/W traffic cleanly"
+  (lambda ()
+    (sim:reset! 911)
+    (bus:reset-ids!)
+    (let* ((tbl (dram:ddr5-4800))
+           ;; Trigger write drain at wq-high=4, exit at wq-low=1
+           (mc (mc:make tbl (mc:make-config 'RoBaRaCoCh 32 32 4 1 (mc:make-fr-fcfs)))))
+      (let loop ((i 0))
+        (if (< i 6)
+            (begin
+              (mc:enqueue! mc 0 #t (* i 128) 64 #f 0) ;; 6 writes
+              (mc:enqueue! mc 0 #f (+ 1024 (* i 128)) 64 #f 0) ;; 6 reads
+              (loop (+ i 1)))
+            #f))
+      (sim:run 20000)
+      (let ((st (mc:stats mc)))
+        (test:assert-eq (cdr (assoc 'reads st)) 6 "all 6 reads completed")
+        (test:assert-eq (cdr (assoc 'writes st)) 6 "all 6 writes completed")
+        (test:assert-eq (cdr (assoc 'violations st)) 0 "0 timing violations")))))
+
+(test:finish)

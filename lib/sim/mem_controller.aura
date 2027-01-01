@@ -1,0 +1,355 @@
+;; lib/sim/mem_controller.aura — Cycle-accurate DRAM memory controller over aura bus
+;;
+;; Features:
+;;   - Configurable address mapping: 'RoBaRaCoCh (default), 'RoRaBaCoCh, 'ChRaBaRoCo
+;;   - Separate Read/Write queues with high/low watermark write-drain switching
+;;   - Pluggable scheduler strategy slot: FCFS, FR-FCFS (and PAR-BS / hot-swap in #30)
+;;   - Exact JEDEC command generation (PRE -> ACT -> RD/WR) via lib/sim/dram_device
+;;   - Typed aura bus up-port (slave) connecting directly below cache_hierarchy LLC
+;;   - Extensible per-tick pre-issue hook for Refresh (#26) and RowHammer RFM (#27)
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/dram_timing" all:)
+(require "lib/sim/dram_device" all:)
+
+(export sim:mc-module-info
+        mc:decode-addr
+        mc:make-fcfs mc:make-fr-fcfs
+        mc:make-config mc:make mc:controller?
+        mc:up-port mc:device mc:timing-table
+        mc:set-scheduler! mc:set-pre-tick-hook!
+        mc:enqueue! mc:tick! mc:start! mc:idle?
+        mc:stats mc:row-hit-rate mc:avg-read-latency mc:bandwidth-gbps)
+
+(define (sim:mc-module-info)
+  (list "mem_controller" "cycle-accurate DRAM memory controller with configurable mapping, watermarks and FCFS/FR-FCFS"))
+
+(define (log2-int n)
+  (let loop ((v n) (k 0))
+    (if (<= v 1) k (loop (quotient v 2) (+ k 1)))))
+
+(define (bit-slice x shift bits)
+  (if (<= bits 0)
+      0
+      (bitwise-and (arithmetic-shift x (- shift)) (- (arithmetic-shift 1 bits) 1))))
+
+;; ── Configurable Address Mapping -> #(ch rk bg bk row col) ──
+(define (mc:decode-addr tbl scheme addr)
+  (let* ((ov (dram:org-vec tbl))
+         (ch-b (log2-int (vector-ref ov 0)))
+         (rk-b (log2-int (vector-ref ov 1)))
+         (bg-b (log2-int (vector-ref ov 2)))
+         (bk-b (log2-int (vector-ref ov 3)))
+         (ro-b (log2-int (vector-ref ov 4)))
+         (co-b (log2-int (vector-ref ov 5)))
+         ;; Cache-line offset = 6 bits (64B burst)
+         (line-addr (arithmetic-shift addr -6)))
+    (cond
+      ((eq? scheme 'ChRaBaRoCo)
+       (let* ((col (bit-slice line-addr 0 co-b))
+              (s1 co-b)
+              (row (bit-slice line-addr s1 ro-b))
+              (s2 (+ s1 ro-b))
+              (bk  (bit-slice line-addr s2 bk-b))
+              (s3 (+ s2 bk-b))
+              (bg  (bit-slice line-addr s3 bg-b))
+              (s4 (+ s3 bg-b))
+              (rk  (bit-slice line-addr s4 rk-b))
+              (s5 (+ s4 rk-b))
+              (ch  (bit-slice line-addr s5 ch-b)))
+         (vector ch rk bg bk row col)))
+      ((eq? scheme 'RoRaBaCoCh)
+       (let* ((ch  (bit-slice line-addr 0 ch-b))
+              (s1 ch-b)
+              (col (bit-slice line-addr s1 co-b))
+              (s2 (+ s1 co-b))
+              (bk  (bit-slice line-addr s2 bk-b))
+              (s3 (+ s2 bk-b))
+              (bg  (bit-slice line-addr s3 bg-b))
+              (s4 (+ s3 bg-b))
+              (rk  (bit-slice line-addr s4 rk-b))
+              (s5 (+ s4 rk-b))
+              (row (bit-slice line-addr s5 ro-b)))
+         (vector ch rk bg bk row col)))
+      (else ;; 'RoBaRaCoCh (default: high bank-level parallelism & row-buffer locality)
+       (let* ((ch  (bit-slice line-addr 0 ch-b))
+              (s1 ch-b)
+              (col (bit-slice line-addr s1 co-b))
+              (s2 (+ s1 co-b))
+              (rk  (bit-slice line-addr s2 rk-b))
+              (s3 (+ s2 rk-b))
+              (bk  (bit-slice line-addr s3 bk-b))
+              (s4 (+ s3 bk-b))
+              (bg  (bit-slice line-addr s4 bg-b))
+              (s5 (+ s4 bg-b))
+              (row (bit-slice line-addr s5 ro-b)))
+         (vector ch rk bg bk row col))))))
+
+;; ── Request entry (9-slot vector) ──
+;; 0: id  1: is-write?  2: addr  3: decoded #(ch rk bg bk row col)
+;; 4: arrival-tick  5: txn (#f for direct enqueue)  6: thread-id (for PAR-BS)
+;; 7: size (bytes)  8: row-classified? (#f until first ACT/PRE/CAS records hit/miss/conflict)
+(define (make-mc-req id is-wr addr dec arr txn tid sz)
+  (vector id is-wr addr dec arr txn tid sz #f))
+
+;; Determine next DRAM command needed for req given current bank state:
+;; Returns (cons cmd ready?) where cmd is 'RD | 'WR | 'ACT | 'PRE
+(define (mc-next-cmd-for dev tick req)
+  (let* ((d (vector-ref req 3))
+         (ch (vector-ref d 0)) (rk (vector-ref d 1))
+         (bg (vector-ref d 2)) (bk (vector-ref d 3)) (row (vector-ref d 4))
+         (st (dram-dev:bank-state dev tick ch rk bg bk))
+         (orow (dram-dev:open-row dev tick ch rk bg bk))
+         (cas-cmd (if (vector-ref req 1) 'WR 'RD)))
+    (cond
+      ((and (eq? st 'active) (= orow row))
+       (cons cas-cmd (eq? (dram-dev:can-issue? dev tick cas-cmd ch rk bg bk row) #t)))
+      ((eq? st 'idle)
+       (cons 'ACT (eq? (dram-dev:can-issue? dev tick 'ACT ch rk bg bk row) #t)))
+      ((and (eq? st 'active) (not (= orow row)))
+       (cons 'PRE (eq? (dram-dev:can-issue? dev tick 'PRE ch rk bg bk row) #t)))
+      (else (cons 'WAIT #f)))))
+
+;; ── Scheduler strategy slots: #(mc-sched name pick-fn reset-fn) ──
+;; pick-fn(queue dev tick) -> (cons req cmd) or #f
+
+;; 1. FCFS: strictly checks the oldest request in queue first; if not ready, tries older-first ready
+;;    (strict in-order head-of-line for bank conflicts, no row-hit reordering!)
+(define (mc:make-fcfs)
+  (vector 'mc-sched 'fcfs
+          (lambda (q dev tick)
+            (if (null? q)
+                #f
+                (let* ((req (car q))
+                       (nc (mc-next-cmd-for dev tick req)))
+                  (if (cdr nc) (cons req (car nc)) #f))))
+          (lambda () #t)))
+
+;; 2. FR-FCFS: First-Ready, First-Come First-Served
+;;    Priority: (1) ready row-hit CAS ('RD/'WR), oldest first
+;;              (2) ready ACT or PRE, oldest first
+(define (mc:make-fr-fcfs)
+  (vector 'mc-sched 'fr-fcfs
+          (lambda (q dev tick)
+            (let loop ((xs q) (best-cas #f) (best-other #f))
+              (if (null? xs)
+                  (if best-cas best-cas best-other)
+                  (let* ((req (car xs))
+                         (nc (mc-next-cmd-for dev tick req))
+                         (cmd (car nc))
+                         (rdy (cdr nc)))
+                    (if rdy
+                        (if (or (eq? cmd 'RD) (eq? cmd 'WR))
+                            (if best-cas
+                                (loop (cdr xs) best-cas best-other)
+                                (loop (cdr xs) (cons req cmd) best-other))
+                            (if best-other
+                                (loop (cdr xs) best-cas best-other)
+                                (loop (cdr xs) best-cas (cons req cmd))))
+                        (loop (cdr xs) best-cas best-other))))))
+          (lambda () #t)))
+
+;; ── Config: #(mc-cfg mapping rq-cap wq-cap wq-high wq-low sched) ──
+(define (mc:make-config mapping rq-cap wq-cap wq-high wq-low sched)
+  (vector 'mc-cfg
+          (if mapping mapping 'RoBaRaCoCh)
+          (if (> rq-cap 0) rq-cap 32)
+          (if (> wq-cap 0) wq-cap 32)
+          (if (> wq-high 0) wq-high 24)
+          (if (>= wq-low 0) wq-low 8)
+          (if sched sched (mc:make-fr-fcfs))))
+
+;; ── Memory controller vector (16 slots) ──
+;; 0: 'sim-mc  1: dev (dram_device)  2: cfg  3: rq (list, oldest at head)
+;; 4: wq (list, oldest at head)  5: drain-writes?  6: next-req-id  7: up-port (bus slave)
+;; 8: sched  9: pre-tick-hook (#f or (lambda (mc tick) -> #t if hook issued a cmd this cycle))
+;; 10: stats-vec #(0:reads 1:writes 2:row-hits 3:row-misses 4:row-conflicts 5:rd-lat-sum 6:wr-lat-sum 7:total-bytes 8:start-tick 9:end-tick)
+;; 11: resp-handler-id  12: ticking?  13: tick-handler-id  14: on-complete-cb (#f or fn)  15: completed-count
+(define (mc-st-inc! mc idx)
+  (let ((sv (vector-ref mc 10)))
+    (vector-set! sv idx (+ (vector-ref sv idx) 1))))
+
+(define (mc-st-add! mc idx d)
+  (let ((sv (vector-ref mc 10)))
+    (vector-set! sv idx (+ (vector-ref sv idx) d))))
+
+(define (mc-remove-req q target-id)
+  (let loop ((xs q) (acc '()))
+    (if (null? xs)
+        (reverse acc)
+        (if (= (vector-ref (car xs) 0) target-id)
+            (loop (cdr xs) acc)
+            (loop (cdr xs) (cons (car xs) acc))))))
+
+(define (mc:make tbl cfg)
+  (let* ((dev (dram-dev:make tbl #t))
+         (c (if cfg cfg (mc:make-config 'RoBaRaCoCh 32 32 24 8 (mc:make-fr-fcfs))))
+         (mc (make-vector 16 #f)))
+    (vector-set! mc 0 'sim-mc)
+    (vector-set! mc 1 dev)
+    (vector-set! mc 2 c)
+    (vector-set! mc 3 '())
+    (vector-set! mc 4 '())
+    (vector-set! mc 5 #f)
+    (vector-set! mc 6 1)
+    (vector-set! mc 8 (vector-ref c 6))
+    (vector-set! mc 9 #f)
+    (vector-set! mc 10 (vector 0 0 0 0 0 0 0 0 -1 0))
+    (vector-set! mc 12 #f)
+    (vector-set! mc 14 #f)
+    (vector-set! mc 15 0)
+    ;; Delayed response handler (fires at exact RD/WR completion tick)
+    (let ((rh (sim:register-handler!
+                (lambda (tick req)
+                  (let* ((is-wr? (vector-ref req 1))
+                         (lat (- tick (vector-ref req 4)))
+                         (txn (vector-ref req 5))
+                         (cb (vector-ref mc 14)))
+                    (if is-wr?
+                        (begin (mc-st-inc! mc 1) (mc-st-add! mc 6 lat))
+                        (begin (mc-st-inc! mc 0) (mc-st-add! mc 5 lat)))
+                    (mc-st-add! mc 7 (vector-ref req 7))
+                    (vector-set! (vector-ref mc 10) 9 tick)
+                    (vector-set! mc 15 (+ (vector-ref mc 15) 1))
+                    (if (and txn (not (eq? (txn:meta txn) 'writeback)))
+                        (bus:respond! (vector-ref mc 7) txn #t (txn:meta txn))
+                        #f)
+                    (if cb (cb tick req lat) #f))))))
+      (vector-set! mc 11 rh))
+    ;; Self-rescheduling per-cycle tick handler (only ticks while queues or hooks are active)
+    (let* ((th-box (vector 0))
+           (th (sim:register-handler!
+                 (lambda (tick p)
+                   (mc:tick! mc tick)
+                   (if (or (pair? (vector-ref mc 3)) (pair? (vector-ref mc 4)) (vector-ref mc 9))
+                       (sim:schedule 1 (vector-ref th-box 0) #f)
+                       (vector-set! mc 12 #f))))))
+      (vector-set! th-box 0 th)
+      (vector-set! mc 13 th))
+    ;; Typed aura bus up-port (slave)
+    (let ((up (bus:make-port "mc.up" 'slave 'req 64 64 1
+                (lambda (tick txn)
+                  (let* ((meta (txn:meta txn))
+                         (is-wr? (or (eq? meta 'store) (eq? meta 'writeback))))
+                    (mc:enqueue! mc tick is-wr? (txn:addr txn) (txn:size txn) txn 0))))))
+      (vector-set! mc 7 up))
+    mc))
+
+(define (mc:controller? x) (and (vector? x) (= (vector-length x) 16) (eq? (vector-ref x 0) 'sim-mc)))
+(define (mc:up-port mc) (vector-ref mc 7))
+(define (mc:device mc) (vector-ref mc 1))
+(define (mc:timing-table mc) (dram-dev:timing-table (vector-ref mc 1)))
+(define (mc:set-scheduler! mc sched) (vector-set! mc 8 sched) mc)
+(define (mc:set-pre-tick-hook! mc fn) (vector-set! mc 9 fn) mc)
+(define (mc:idle? mc) (and (null? (vector-ref mc 3)) (null? (vector-ref mc 4))))
+
+(define (mc:start! mc)
+  (if (not (vector-ref mc 12))
+      (begin
+        (vector-set! mc 12 #t)
+        (sim:schedule 1 (vector-ref mc 13) #f))
+      #f))
+
+(define (mc:enqueue! mc tick is-write? addr size txn thread-id)
+  (let* ((dev (vector-ref mc 1))
+         (tbl (dram-dev:timing-table dev))
+         (cfg (vector-ref mc 2))
+         (dec (mc:decode-addr tbl (vector-ref cfg 1) addr))
+         (id (vector-ref mc 6))
+         (req (make-mc-req id is-write? addr dec tick txn thread-id (if (> size 0) size 64))))
+    (vector-set! mc 6 (+ id 1))
+    (let ((sv (vector-ref mc 10)))
+      (if (< (vector-ref sv 8) 0) (vector-set! sv 8 tick) #f))
+    (if is-write?
+        (vector-set! mc 4 (append (vector-ref mc 4) (list req)))
+        (vector-set! mc 3 (append (vector-ref mc 3) (list req))))
+    (mc:start! mc)
+    req))
+
+;; ── Single cycle controller arbitration & command issue ──
+(define (mc:tick! mc tick)
+  (let ((hook (vector-ref mc 9)))
+    ;; Give refresh / RFM hook first priority on the command bus
+    (if (and hook (hook mc tick))
+        #t
+        (let* ((cfg (vector-ref mc 2))
+               (rq (vector-ref mc 3))
+               (wq (vector-ref mc 4))
+               (wq-len (length wq))
+               (rq-len (length rq))
+               (drain? (cond
+                         ((and (not (vector-ref mc 5)) (>= wq-len (vector-ref cfg 4)))
+                          (vector-set! mc 5 #t) #t)
+                         ((and (vector-ref mc 5) (<= wq-len (vector-ref cfg 5)) (> rq-len 0))
+                          (vector-set! mc 5 #f) #f)
+                         ((= rq-len 0) (> wq-len 0))
+                         (else (vector-ref mc 5))))
+               (active-q (if drain? wq rq))
+               (dev (vector-ref mc 1))
+               (sched (vector-ref mc 8))
+               (pick (if (pair? active-q) ((vector-ref sched 2) active-q dev tick) #f)))
+          (if pick
+              (let* ((req (car pick))
+                     (cmd (cdr pick))
+                     (d (vector-ref req 3))
+                     (ch (vector-ref d 0)) (rk (vector-ref d 1))
+                     (bg (vector-ref d 2)) (bk (vector-ref d 3)) (row (vector-ref d 4)))
+                ;; Record row-buffer hit / miss / conflict on first command for this request
+                (if (not (vector-ref req 8))
+                    (begin
+                      (vector-set! req 8 #t)
+                      (cond
+                        ((or (eq? cmd 'RD) (eq? cmd 'WR)) (mc-st-inc! mc 2))
+                        ((eq? cmd 'ACT) (mc-st-inc! mc 3))
+                        ((eq? cmd 'PRE) (mc-st-inc! mc 4))))
+                    #f)
+                (let ((done-tick (dram-dev:issue! dev tick cmd ch rk bg bk row)))
+                  (if (or (eq? cmd 'RD) (eq? cmd 'WR))
+                      (begin
+                        ;; Remove from queue & schedule response at exact JEDEC completion tick
+                        (if (vector-ref req 1)
+                            (vector-set! mc 4 (mc-remove-req (vector-ref mc 4) (vector-ref req 0)))
+                            (vector-set! mc 3 (mc-remove-req (vector-ref mc 3) (vector-ref req 0))))
+                        (let ((delay (- done-tick tick)))
+                          (sim:schedule (if (> delay 0) delay 1) (vector-ref mc 11) req)))
+                      #f)
+                  #t))
+              #f)))))
+
+;; ── Stats accessors ──
+(define (mc:row-hit-rate mc)
+  (let* ((sv (vector-ref mc 10))
+         (tot (+ (vector-ref sv 2) (vector-ref sv 3) (vector-ref sv 4))))
+    (if (> tot 0) (/ (* (vector-ref sv 2) 1.0) tot) 0.0)))
+
+(define (mc:avg-read-latency mc)
+  (let* ((sv (vector-ref mc 10))
+         (rds (vector-ref sv 0)))
+    (if (> rds 0) (/ (* (vector-ref sv 5) 1.0) rds) 0.0)))
+
+(define (mc:bandwidth-gbps mc)
+  (let* ((sv (vector-ref mc 10))
+         (t0 (vector-ref sv 8))
+         (t1 (vector-ref sv 9))
+         (bytes (vector-ref sv 7))
+         (tck-ps (dram:tck-ps (mc:timing-table mc))))
+    (if (and (>= t0 0) (> t1 t0) (> bytes 0))
+        (/ (* bytes 1000.0) (* (- t1 t0) tck-ps))
+        0.0)))
+
+(define (mc:stats mc)
+  (let ((sv (vector-ref mc 10)))
+    (list (cons 'scheduler (vector-ref (vector-ref mc 8) 1))
+          (cons 'reads (vector-ref sv 0))
+          (cons 'writes (vector-ref sv 1))
+          (cons 'row-hits (vector-ref sv 2))
+          (cons 'row-misses (vector-ref sv 3))
+          (cons 'row-conflicts (vector-ref sv 4))
+          (cons 'row-hit-rate (mc:row-hit-rate mc))
+          (cons 'avg-read-latency (mc:avg-read-latency mc))
+          (cons 'bandwidth-gbps (mc:bandwidth-gbps mc))
+          (cons 'violations (dram-dev:violations (vector-ref mc 1)))
+          (cons 'cmds (dram-dev:cmd-counts (vector-ref mc 1))))))
