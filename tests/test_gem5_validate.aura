@@ -1,0 +1,32 @@
+;; tests/test_gem5_validate.aura — Verify #56 gem5 stats.txt parser, config alignment & comparison harness
+(require "lib/sim/test" all:)
+(require "lib/sim/gem5_validate" all:)
+
+(test:begin "test_gem5_validate")
+
+(define *sample-gem5-stats*
+  (string-append
+    "---------- Begin Simulation Statistics ----------\n"
+    "simInsts                                         1203\n"
+    "hostInstRate                                   250000\n"
+    "system.cpu.numCycles                              412\n"
+    "system.cpu.committedInsts                        1203\n"
+    "system.cpu.ipc                                 2.9199\n"
+    "system.cpu.dcache.overallMissRate::total       0.0042\n"
+    "system.cpu.branchPred.condIncorrect                 2\n"
+    "---------- End Simulation Statistics   ----------\n"))
+
+(test:case "gem5-stats-parser-and-comparator"
+  (lambda ()
+    (let* ((parsed (gem5:parse-stats-text *sample-gem5-stats*))
+           (suite  (gem5:run-aura-suite))
+           (ilp    (car suite))
+           (dep    (cadr suite))
+           (cmp    (gem5:compare-metrics ilp parsed)))
+      (test:assert-eq 1203 (cdr (assoc "simInsts" parsed)) "Parsed simInsts")
+      (test:assert-true (< (cdr (assq 'ipc-error-pct cmp)) 5.0) "Aligned 4-way ILP IPC within 5% of gem5 O3 model")
+      (test:assert-true (> (cdr (assq 'ipc ilp)) (cdr (assq 'ipc dep))) "ILP workload IPC > dep-chain IPC")
+      (display (list 'GEM5_SUITE 'ilp ilp 'dep dep 'cmp cmp))
+      (newline))))
+
+(test:finish)

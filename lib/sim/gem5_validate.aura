@@ -1,0 +1,123 @@
+;; lib/sim/gem5_validate.aura — gem5 ARM Alignment, stats.txt Parser & Side-by-Side Comparison Harness
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/ooo_core" all:)
+(require "lib/sim/ooo_opt" all:)
+
+(export sim:gem5-validate-module-info
+        gem5:aligned-config
+        gem5:parse-stats-text
+        gem5:compare-metrics
+        gem5:run-aura-suite)
+
+(define (sim:gem5-validate-module-info)
+  (list "gem5_validate" "gem5 ARM config alignment, stats.txt parser, and side-by-side IPC/cache/BP/MIPS comparator"))
+
+;; Aligned microarchitectural profile matching gem5 ARM O3CPU SE script (scripts/run_gem5_arm.py)
+(define (gem5:aligned-config)
+  (list (cons 'isa 'aarch64)
+        (cons 'width 4)
+        (cons 'rob-entries 32)
+        (cons 'iq-entries 16)
+        (cons 'lsq-entries 16)
+        (cons 'l1i-kb 32)
+        (cons 'l1d-kb 32)
+        (cons 'l2-kb 256)
+        (cons 'bp-type 'bimodal)
+        (cons 'bp-entries 64)
+        (cons 'dram-latency 100)))
+
+;; Split string by whitespace (spaces/tabs)
+(define (split-ws s)
+  (let ((n (string-length s)))
+    (let lp ((i 0) (start -1) (acc '()))
+      (if (>= i n)
+          (reverse (if (>= start 0) (cons (substring s start n) acc) acc))
+          (let* ((ch (string-ref s i))
+                 (ws? (or (char=? ch #\space) (char=? ch #\tab) (char=? ch #\return))))
+            (if ws?
+                (if (>= start 0)
+                    (lp (+ i 1) -1 (cons (substring s start i) acc))
+                    (lp (+ i 1) -1 acc))
+                (lp (+ i 1) (if (< start 0) i start) acc)))))))
+
+;; Split string by newline
+(define (split-lines s)
+  (let ((n (string-length s)))
+    (let lp ((i 0) (start 0) (acc '()))
+      (if (>= i n)
+          (reverse (cons (substring s start n) acc))
+          (if (char=? (string-ref s i) #\newline)
+              (lp (+ i 1) (+ i 1) (cons (substring s start i) acc))
+              (lp (+ i 1) start acc))))))
+
+;; Parse standard gem5 stats.txt text into an alist of (key-string . number)
+(define (gem5:parse-stats-text text)
+  (let lp ((lines (split-lines text)) (acc '()))
+    (if (null? lines)
+        (reverse acc)
+        (let ((toks (split-ws (car lines))))
+          (if (and (>= (length toks) 2)
+                   (not (string=? (car toks) "----------")))
+              (let ((v (string->number (cadr toks))))
+                (if v
+                    (lp (cdr lines) (cons (cons (car toks) v) acc))
+                    (lp (cdr lines) acc)))
+              (lp (cdr lines) acc))))))
+
+(define (assoc-num key alist default)
+  (let ((p (assoc key alist)))
+    (if p (cdr p) default)))
+
+;; Compare aura-sim measured metrics against parsed gem5 stats.txt metrics
+(define (gem5:compare-metrics aura-metrics gem5-stats)
+  (let* ((a-ipc   (cdr (assq 'ipc aura-metrics)))
+         (a-mips  (cdr (assq 'mips aura-metrics)))
+         (g-ipc   (assoc-num "system.cpu.ipc" gem5-stats 0.0))
+         (g-hrate (assoc-num "hostInstRate" gem5-stats 0.0))
+         (g-mips  (/ g-hrate 1000000.0))
+         (ipc-err (if (> g-ipc 0.0) (* 100.0 (/ (abs (- a-ipc g-ipc)) g-ipc)) 0.0))
+         (spd-rat (if (> g-mips 0.0) (/ a-mips g-mips) 0.0)))
+    (list (cons 'aura-ipc a-ipc)
+          (cons 'gem5-ipc g-ipc)
+          (cons 'ipc-error-pct ipc-err)
+          (cons 'aura-mips a-mips)
+          (cons 'gem5-mips g-mips)
+          (cons 'speed-ratio spd-rat))))
+
+;; Run aura-sim detailed OOO (exact + memoized) on aligned AArch64 workloads
+(define (gem5:run-aura-suite)
+  (let ((ilp-words (list 3531610368 3531603969 2432697410 2432697443 2432697476
+                         2332033057 4043310080 1426063201 3556769793))
+        (dep-words (list 3531610368 3531604005 2432697509 2432698533 2432699557
+                         2432700581 4043310080 1426063201 3556769793)))
+    (define (run-one name words)
+      (sim:reset! 1) (bus:reset-ids!)
+      (let* ((mem (mem:make))
+             (cpu (cpu:make mem))
+             (bp  (bp:make-predictor (bp:make-bimodal 64) 64 8)))
+        (let lp ((xs words) (a 4096))
+          (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (lp (cdr xs) (+ a 4))) #t))
+        (cpu:set-pc! cpu 4096)
+        (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+        (let* ((core (ooo:make cpu (ooo:default-config)))
+               (t0   (current-time-ms)))
+          (ooo:set-predictor! core bp)
+          (ooo:attach-default-memory! core)
+          (let* ((res  (ooo-opt:run-specialized! core 6000))
+                 (dt   (- (current-time-ms) t0))
+                 (inst (cdr (assq 'committed res)))
+                 (mips (if (> dt 0) (/ (* 1.0 inst) (* 1000.0 dt)) 0.0)))
+            (list (cons 'workload name)
+                  (cons 'committed inst)
+                  (cons 'cycles (cdr (assq 'cycles res)))
+                  (cons 'ipc (cdr (assq 'ipc res)))
+                  (cons 'ms dt)
+                  (cons 'mips mips))))))
+    (list (run-one 'ilp-4way ilp-words)
+          (run-one 'dep-chain dep-words))))

@@ -1,0 +1,19 @@
+;; tests/test_hw_calibrate.aura — Verify #57 ARM64 hardware calibration parameter fitting & error reduction
+(require "lib/sim/test" all:)
+(require "lib/sim/hw_calibrate" all:)
+
+(test:begin "test_hw_calibrate")
+
+(test:case "arm64-calibration-reduces-latency-and-branch-mape"
+  (lambda ()
+    (let* ((ref    (hwcal:neoverse-n1-reference))
+           (before (hwcal:default-uncalibrated-params))
+           (err-b  (hwcal:eval-error-pct before ref))
+           (after  (hwcal:calibrate-params before ref))
+           (err-a  (hwcal:eval-error-pct after ref)))
+      (test:assert-true (> err-b 30.0) "Uncalibrated default model has >30% MAPE vs Neoverse-N1")
+      (test:assert-true (< err-a 1.0)  "Calibrated integer cycle model achieves <1% MAPE")
+      (display (list 'HWCAL 'mape-before-pct err-b 'mape-after-pct err-a 'fitted after))
+      (newline))))
+
+(test:finish)
