@@ -1,0 +1,394 @@
+;; lib/sim/mmu.aura — ARMv8-A Stage-1 MMU, ITLB/DTLB & Cache-Backed Page Table Walker (4KB granule)
+;;
+;; Implements:
+;;   - Stage-1 4KB granule, 4-level translation (L0 -> L1 -> L2 -> L3)
+;;   - Supports 1GB L1 blocks, 2MB L2 blocks, and 4KB L3 pages
+;;   - Separate ITLB and DTLB with LRU replacement, ASID, and global (nG=0) support
+;;   - Page Table Walker (PTW) connected via lib/sim/bus.aura to cache_hierarchy (or direct mem)
+;;   - Permission checks (AP[2:1], UXN, PXN), Access Flag (AF), MAIR_EL1 attribute lookup
+;;   - Translation / Access Flag / Permission faults populating FAR_EL1 & ESR_EL1
+;;   - TLBI maintenance (VMALLE1, VAE1, ASIDE1, VAAE1, VALE1) + DSB/ISB integration
+;;   - Detailed TLB hit/miss and PTW cycle timing statistics.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/a64_sys" all:)
+
+(export sim:mmu-module-info
+        ;; Descriptor builders (for OS / tests)
+        mmu:make-table-desc mmu:make-page-desc mmu:make-block-desc
+        ;; MMU lifecycle & bus wiring
+        mmu:make mmu:attach! mmu:connect-ptw-bus! mmu:ptw-port
+        ;; Translation & TLB maintenance
+        mmu:translate! mmu:translate-or-trap!
+        mmu:tlbi-all! mmu:tlbi-va! mmu:tlbi-asid!
+        ;; Stats & inspection
+        mmu:stats mmu:reset-stats!)
+
+(define (sim:mmu-module-info)
+  (list "mmu" "ARMv8-A stage-1 4KB-granule 4-level MMU, ITLB/DTLB, and cache-backed PTW over aura bus"))
+
+;; ── VMSAv8-64 Descriptor helpers ──
+;; Table descriptor (L0..L2): next-table-pa[47:12] | 0b11
+(define (mmu:make-table-desc next-table-pa)
+  (+ (bitwise-and next-table-pa -4096) 3))
+
+;; Page descriptor (L3) or Block descriptor (L1/L2):
+;;   pa-base: 4KB / 2MB / 1GB aligned
+;;   ap: 0..3 (0=EL1 RW, 1=EL0/1 RW, 2=EL1 RO, 3=EL0/1 RO)
+;;   af: 0 or 1 (Access Flag)
+;;   attr-idx: 0..7 (MAIR_EL1 index)
+;;   uxn: 0 or 1, pxn: 0 or 1, ng: 0 (global) or 1 (non-global)
+;; Returns #(lo hi) 64-bit descriptor pair for mem:write-u64-lohi!
+(define (mmu-encode-leaf-desc pa-base type-bits ap af attr-idx uxn pxn ng)
+  (let* ((pa-lo (u64:u32 pa-base))
+         (pa-hi (u64:u32 (arithmetic-shift pa-base -32)))
+         (lo (+ (bitwise-and pa-lo 4294963200) ;; clear [11:0]
+                (arithmetic-shift (bitwise-and ng 1) 11)
+                (arithmetic-shift (bitwise-and af 1) 10)
+                (arithmetic-shift (bitwise-and ap 3) 6)
+                (arithmetic-shift (bitwise-and attr-idx 7) 2)
+                (bitwise-and type-bits 3)))
+         ;; Upper attrs in hi32: PXN = bit 53 (hi bit 21), UXN = bit 54 (hi bit 22)
+         (hi (+ (bitwise-and pa-hi 65535)
+                (arithmetic-shift (bitwise-and pxn 1) 21)
+                (arithmetic-shift (bitwise-and uxn 1) 22))))
+    (vector (u64:u32 lo) (u64:u32 hi))))
+
+(define (mmu:make-page-desc pa ap af attr-idx uxn pxn ng)
+  (mmu-encode-leaf-desc pa 3 ap af attr-idx uxn pxn ng))
+
+(define (mmu:make-block-desc pa ap af attr-idx uxn pxn ng)
+  (mmu-encode-leaf-desc pa 1 ap af attr-idx uxn pxn ng))
+
+;; ── TLB implementation (vector of entries + monotonic LRU clock) ──
+;; Each TLB entry: #(valid vpn-base page-size pa-base ap uxn pxn attr-idx asid ng lru-stamp)
+(define (tlb-make cap)
+  (let ((entries (make-vector cap #f)))
+    (let loop ((i 0))
+      (if (< i cap)
+          (begin
+            (vector-set! entries i (vector #f 0 4096 0 0 0 0 0 0 0 0))
+            (loop (+ i 1)))
+          (vector 'sim-tlb cap entries 0)))))
+
+(define (tlb-lookup tlb va asid)
+  (let ((cap (vector-ref tlb 1))
+        (entries (vector-ref tlb 2))
+        (clk (+ (vector-ref tlb 3) 1)))
+    (vector-set! tlb 3 clk)
+    (let loop ((i 0))
+      (if (>= i cap)
+          #f
+          (let ((e (vector-ref entries i)))
+            (if (and (vector-ref e 0)
+                     (or (= (vector-ref e 9) 0) (= (vector-ref e 8) asid))
+                     (let ((ps (vector-ref e 2))
+                           (vb (vector-ref e 1)))
+                       (and (>= va vb) (< va (+ vb ps)))))
+                (begin
+                  (vector-set! e 10 clk)
+                  e)
+                (loop (+ i 1))))))))
+
+(define (tlb-insert! tlb vpn-base page-size pa-base ap uxn pxn attr-idx asid ng)
+  (let ((cap (vector-ref tlb 1))
+        (entries (vector-ref tlb 2))
+        (clk (+ (vector-ref tlb 3) 1)))
+    (vector-set! tlb 3 clk)
+    ;; Pick first invalid entry, else oldest LRU
+    (let loop ((i 0) (vic 0) (min-lru 999999999999))
+      (if (>= i cap)
+          (let ((e (vector-ref entries vic)))
+            (vector-set! e 0 #t)
+            (vector-set! e 1 vpn-base)
+            (vector-set! e 2 page-size)
+            (vector-set! e 3 pa-base)
+            (vector-set! e 4 ap)
+            (vector-set! e 5 uxn)
+            (vector-set! e 6 pxn)
+            (vector-set! e 7 attr-idx)
+            (vector-set! e 8 asid)
+            (vector-set! e 9 ng)
+            (vector-set! e 10 clk)
+            e)
+          (let ((e (vector-ref entries i)))
+            (if (not (vector-ref e 0))
+                (loop cap i -1)
+                (let ((st (vector-ref e 10)))
+                  (if (< st min-lru)
+                      (loop (+ i 1) i st)
+                      (loop (+ i 1) vic min-lru)))))))))
+
+(define (tlb-flush-all! tlb)
+  (let ((cap (vector-ref tlb 1))
+        (entries (vector-ref tlb 2)))
+    (let loop ((i 0))
+      (if (< i cap)
+          (begin (vector-set! (vector-ref entries i) 0 #f) (loop (+ i 1)))
+          #t))))
+
+(define (tlb-flush-va! tlb va)
+  (let ((cap (vector-ref tlb 1))
+        (entries (vector-ref tlb 2)))
+    (let loop ((i 0))
+      (if (< i cap)
+          (let ((e (vector-ref entries i)))
+            (if (and (vector-ref e 0)
+                     (let ((vb (vector-ref e 1)) (ps (vector-ref e 2)))
+                       (and (>= va vb) (< va (+ vb ps)))))
+                (vector-set! e 0 #f)
+                #f)
+            (loop (+ i 1)))
+          #t))))
+
+(define (tlb-flush-asid! tlb asid)
+  (let ((cap (vector-ref tlb 1))
+        (entries (vector-ref tlb 2)))
+    (let loop ((i 0))
+      (if (< i cap)
+          (let ((e (vector-ref entries i)))
+            (if (and (vector-ref e 0) (= (vector-ref e 9) 1) (= (vector-ref e 8) asid))
+                (vector-set! e 0 #f)
+                #f)
+            (loop (+ i 1)))
+          #t))))
+
+;; ── MMU state vector (10 slots) ──
+;; 0: 'a64-mmu
+;; 1: itlb
+;; 2: dtlb
+;; 3: ptw-port (#f or aura bus master port)
+;; 4: ptw-resp-done (box/vector #(done))
+;; 5: default-walk-lat (cycles per level when ptw-port not connected)
+;; 6: stats #(itlb-hit itlb-miss dtlb-hit dtlb-miss ptw-walks ptw-reads ptw-cycles faults tlbi)
+;; 7: bus-connected? (#f or #t)
+
+(define (mmu:make . args)
+  (let* ((itlb-cap (if (>= (length args) 1) (car args) 32))
+         (dtlb-cap (if (>= (length args) 2) (cadr args) 64))
+         (def-lat  (if (>= (length args) 3) (caddr args) 4))
+         (done-box (vector #f))
+         (ptw-port (bus:make-port "mmu.ptw" 'master 'req 64 64 1
+                     (lambda (tick txn) (vector-set! done-box 0 #t)))))
+    (vector 'a64-mmu
+            (tlb-make itlb-cap)
+            (tlb-make dtlb-cap)
+            ptw-port
+            done-box
+            def-lat
+            (make-vector 9 0)
+            #f)))
+
+(define (mmu:ptw-port m) (vector-ref m 3))
+
+(define (mmu:connect-ptw-bus! m target-slave-port link-lat bw)
+  (bus:connect (vector-ref m 3) target-slave-port link-lat bw)
+  (vector-set! m 7 #t)
+  m)
+
+(define (mmu:attach! c s m)
+  (sys:set-mmu! s m)
+  (sys:set-tlbi-handler! s
+    (lambda (cpu sys op1 crn crm op2 lo hi)
+      ;; CRm=7: VMALLE1 (op2=0), VAE1 (op2=1), ASIDE1 (op2=2), VAAE1 (op2=3), VALE1 (op2=5)
+      ;; CRm=3: Inner Shareable equivalents (VMALLE1IS, VAE1IS, ASIDE1IS, ...)
+      (cond
+        ((= op2 0) (mmu:tlbi-all! m))
+        ((or (= op2 1) (= op2 3) (= op2 5))
+         (let ((va (arithmetic-shift (bitwise-and lo 1048575) 12)))
+           (mmu:tlbi-va! m va)))
+        ((= op2 2)
+         (let ((asid (bitwise-and (arithmetic-shift hi -16) 65535)))
+           (mmu:tlbi-asid! m asid)))
+        (else (mmu:tlbi-all! m)))))
+  m)
+
+(define (mmu-inc-stat! m idx delta)
+  (let ((st (vector-ref m 6)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+(define (mmu:reset-stats! m)
+  (let ((st (vector-ref m 6)))
+    (let loop ((i 0))
+      (if (< i 9) (begin (vector-set! st i 0) (loop (+ i 1))) #t))))
+
+(define (mmu:stats m)
+  (let ((st (vector-ref m 6)))
+    (list (cons 'itlb-hits   (vector-ref st 0))
+          (cons 'itlb-misses (vector-ref st 1))
+          (cons 'dtlb-hits   (vector-ref st 2))
+          (cons 'dtlb-misses (vector-ref st 3))
+          (cons 'ptw-walks   (vector-ref st 4))
+          (cons 'ptw-reads   (vector-ref st 5))
+          (cons 'ptw-cycles  (vector-ref st 6))
+          (cons 'faults      (vector-ref st 7))
+          (cons 'tlbi        (vector-ref st 8)))))
+
+(define (mmu:tlbi-all! m)
+  (tlb-flush-all! (vector-ref m 1))
+  (tlb-flush-all! (vector-ref m 2))
+  (mmu-inc-stat! m 8 1)
+  #t)
+
+(define (mmu:tlbi-va! m va)
+  (tlb-flush-va! (vector-ref m 1) va)
+  (tlb-flush-va! (vector-ref m 2) va)
+  (mmu-inc-stat! m 8 1)
+  #t)
+
+(define (mmu:tlbi-asid! m asid)
+  (tlb-flush-asid! (vector-ref m 1) asid)
+  (tlb-flush-asid! (vector-ref m 2) asid)
+  (mmu-inc-stat! m 8 1)
+  #t)
+
+;; ── Permission check (AP[2:1], UXN, PXN) ──
+;; access: 'fetch, 'read, 'write
+(define (mmu-perm-ok? el access ap uxn pxn)
+  (cond
+    ((eq? access 'fetch)
+     (if (= el 0)
+         (and (= uxn 0) (or (= ap 1) (= ap 3)))
+         (and (= pxn 0) (not (= ap 1))))) ;; EL1 cannot execute EL0-writable pages (implicit PXN)
+    ((eq? access 'read)
+     (if (= el 0) (or (= ap 1) (= ap 3)) #t))
+    ((eq? access 'write)
+     (if (= el 0) (= ap 1) (or (= ap 0) (= ap 1))))
+    (else #f)))
+
+;; Extract MAIR_EL1 attribute byte for attr-idx (0..7)
+(define (mmu-mair-attr c s attr-idx)
+  (let* ((mv (sys:read-reg c s SYSREG_MAIR_EL1))
+         (word (if (< attr-idx 4) (vector-ref mv 0) (vector-ref mv 1)))
+         (sh (* (bitwise-and attr-idx 3) 8)))
+    (bitwise-and (arithmetic-shift word (- sh)) 255)))
+
+;; Read 64-bit descriptor from mem (and issue timing txn through cache bus if connected)
+(define (mmu-read-desc! m mem desc-addr)
+  (mmu-inc-stat! m 5 1)
+  (let ((lat (if (vector-ref m 7)
+                 (let* ((t0 (sim:now))
+                        (done-box (vector-ref m 4))
+                        (txn (bus:make-txn 'read desc-addr 8 "mmu.ptw" "cache" 0 #f 'ptw)))
+                   (vector-set! done-box 0 #f)
+                   (bus:send! (vector-ref m 3) txn)
+                   (sim:run (+ t0 100000))
+                   (- (sim:now) t0))
+                 (vector-ref m 5))))
+    (mmu-inc-stat! m 6 lat)
+    (vector (mem:read-u64-lo mem desc-addr)
+            (mem:read-u64-hi mem desc-addr)
+            lat)))
+
+;; ── Stage-1 4-level page table walk (4KB granule) ──
+;; Returns:
+;;   #(ok pa mair-attr walk-cycles tlb-hit?)
+;;   or #(fault kind level dfsc va walk-cycles)
+(define (mmu:translate! m c s mem va access)
+  (let* ((sctlr (sys:read-reg-int c s SYSREG_SCTLR_EL1))
+         (mmu-on? (not (= (bitwise-and sctlr 1) 0))))
+    (if (not mmu-on?)
+        ;; MMU disabled: identity map, Device-nGnRnE / Normal NC, 0 cycles
+        (vector 'ok va 0 0 #t)
+        (let* ((el (sys:el s))
+               (fetch? (eq? access 'fetch))
+               (tlb (if fetch? (vector-ref m 1) (vector-ref m 2)))
+               ;; Select TTBR0 vs TTBR1 by bit 48+ (va >= 2^48 or negative)
+               (use-ttbr1? (or (< va 0) (>= va 281474976710656)))
+               (ttbr-vec (sys:read-reg c s (if use-ttbr1? SYSREG_TTBR1_EL1 SYSREG_TTBR0_EL1)))
+               (ttbr-lo (vector-ref ttbr-vec 0))
+               (ttbr-hi (vector-ref ttbr-vec 1))
+               (asid (bitwise-and (arithmetic-shift ttbr-hi -16) 65535))
+               (ttbr-pa (+ (bitwise-and ttbr-lo 4294963200)
+                           (arithmetic-shift (bitwise-and ttbr-hi 65535) 32)))
+               (hit (tlb-lookup tlb va asid)))
+          (if hit
+              (begin
+                (mmu-inc-stat! m (if fetch? 0 2) 1)
+                (let ((ap (vector-ref hit 4))
+                      (uxn (vector-ref hit 5))
+                      (pxn (vector-ref hit 6))
+                      (aidx (vector-ref hit 7))
+                      (ps (vector-ref hit 2))
+                      (pa-base (vector-ref hit 3)))
+                  (if (mmu-perm-ok? el access ap uxn pxn)
+                      (let ((pa (+ pa-base (bitwise-and va (- ps 1)))))
+                        (vector 'ok pa (mmu-mair-attr c s aidx) 0 #t))
+                      (begin
+                        (mmu-inc-stat! m 7 1)
+                        ;; Permission fault at L3 (DFSC = 15)
+                        (vector 'fault 'permission 3 15 va 0)))))
+              ;; TLB miss -> 4-level page table walk (L0 -> L1 -> L2 -> L3)
+              (begin
+                (mmu-inc-stat! m (if fetch? 1 3) 1)
+                (mmu-inc-stat! m 4 1)
+                (let walk ((lvl 0) (tbl-pa ttbr-pa) (cycles 0))
+                  (let* ((sh (- 39 (* lvl 9)))
+                         (idx (bitwise-and (arithmetic-shift va (- sh)) 511))
+                         (desc-addr (+ tbl-pa (arithmetic-shift idx 3)))
+                         (dr (mmu-read-desc! m mem desc-addr))
+                         (dlo (vector-ref dr 0))
+                         (dhi (vector-ref dr 1))
+                         (tot-cyc (+ cycles (vector-ref dr 2)))
+                         (dtype (bitwise-and dlo 3)))
+                    (cond
+                      ;; Invalid descriptor -> Translation fault (DFSC = 4 + lvl)
+                      ((or (= dtype 0) (= dtype 2))
+                       (mmu-inc-stat! m 7 1)
+                       (vector 'fault 'translation lvl (+ 4 lvl) va tot-cyc))
+                      ;; Table descriptor (L0..L2, dtype == 3)
+                      ((and (< lvl 3) (= dtype 3))
+                       (let ((next-pa (+ (bitwise-and dlo 4294963200)
+                                         (arithmetic-shift (bitwise-and dhi 65535) 32))))
+                         (walk (+ lvl 1) next-pa tot-cyc)))
+                      ;; Block descriptor at L0 is invalid
+                      ((and (= lvl 0) (= dtype 1))
+                       (mmu-inc-stat! m 7 1)
+                       (vector 'fault 'translation 0 4 va tot-cyc))
+                      ;; Leaf: Block (L1=1GB, L2=2MB) or Page (L3=4KB)
+                      (else
+                       (let* ((af   (bitwise-and (arithmetic-shift dlo -10) 1))
+                              (ap   (bitwise-and (arithmetic-shift dlo -6) 3))
+                              (aidx (bitwise-and (arithmetic-shift dlo -2) 7))
+                              (ng   (bitwise-and (arithmetic-shift dlo -11) 1))
+                              (pxn  (bitwise-and (arithmetic-shift dhi -21) 1))
+                              (uxn  (bitwise-and (arithmetic-shift dhi -22) 1))
+                              (ps   (cond ((= lvl 1) 1073741824)
+                                          ((= lvl 2) 2097152)
+                                          (else 4096)))
+                              (pa-mask (- 0 ps))
+                              (raw-pa (+ (bitwise-and dlo 4294963200)
+                                         (arithmetic-shift (bitwise-and dhi 65535) 32)))
+                              (pa-base (bitwise-and raw-pa pa-mask))
+                              (va-base (bitwise-and va pa-mask)))
+                         (cond
+                           ;; Access Flag fault (AF == 0, DFSC = 8 + lvl)
+                           ((= af 0)
+                            (mmu-inc-stat! m 7 1)
+                            (vector 'fault 'access-flag lvl (+ 8 lvl) va tot-cyc))
+                           ;; Permission fault (DFSC = 12 + lvl)
+                           ((not (mmu-perm-ok? el access ap uxn pxn))
+                            (mmu-inc-stat! m 7 1)
+                            (vector 'fault 'permission lvl (+ 12 lvl) va tot-cyc))
+                           ;; Success: insert into TLB & return PA
+                           (else
+                            (tlb-insert! tlb va-base ps pa-base ap uxn pxn aidx asid ng)
+                            (let ((pa (+ pa-base (bitwise-and va (- ps 1)))))
+                              (vector 'ok pa (mmu-mair-attr c s aidx) tot-cyc #f)))))))))))))))
+
+;; Translate and, on fault, deliver architectural Data/Instruction Abort to EL1
+(define (mmu:translate-or-trap! m c s mem va access fault-pc)
+  (let ((res (mmu:translate! m c s mem va access)))
+    (if (eq? (vector-ref res 0) 'ok)
+        res
+        (let* ((el (sys:el s))
+               (dfsc (vector-ref res 3))
+               (wnr (if (eq? access 'write) 64 0))
+               (ec (if (eq? access 'fetch)
+                       (if (= el 0) EC_IABT_LOW EC_IABT_CUR)
+                       (if (= el 0) EC_DABT_LOW EC_DABT_CUR))))
+          (sys:take-sync-exception! c s fault-pc ec (+ wnr dfsc) va)
+          res))))
