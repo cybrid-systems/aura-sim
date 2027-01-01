@@ -1,0 +1,100 @@
+;; tests/test_pdes.aura — Verify #53 PDES on native Aura fibers & channels:
+;;   1. Byte-exact equivalence between parallel fiber/channel PDES and serial reference
+;;   2. Deterministic (tick, src-lp, seq) tie-breaking when multiple LPs hit the same tick
+;;   3. Multi-LP throughput across 1, 2, 4, 8 LPs
+(require "lib/sim/test" all:)
+(require "lib/sim/pdes" all:)
+
+(test:begin "test_pdes")
+
+;; Deterministic compute kernel per event (simulates microarchitectural node work)
+(define (mix-work state payload work-iters)
+  (let lp ((i 0) (acc state))
+    (if (>= i work-iters)
+        acc
+        (lp (+ i 1) (remainder (+ (* acc 1103515245) payload i 12345) 2147483647)))))
+
+(define (build-ring-sim num-lps lookahead max-tick work-iters)
+  (let ((sim (pdes:make-sim num-lps lookahead)))
+    (let lp ((i 0))
+      (if (< i num-lps)
+          (begin
+            (pdes:add-lp! sim i (+ 1000 (* i 37))
+              (lambda (self s tick src payload)
+                (let* ((st (mix-work (pdes:lp-state self) (+ payload tick (* src 7)) work-iters))
+                       (nxt (remainder (+ (vector-ref self 1) 1) num-lps))
+                       (next-tick (+ tick lookahead)))
+                  (if (< next-tick max-tick)
+                      (pdes:send-msg! s self nxt next-tick (remainder (+ payload 13) 997))
+                      #f)
+                  st)))
+            (pdes:schedule-initial! sim i 0 (+ 10 i))
+            (lp (+ i 1)))
+          sim))))
+
+;; 1. Byte-exact equivalence: 4-LP ring, serial vs parallel fibers+channels
+(test:case "parallel-pdes-byte-exact-vs-serial-4lp"
+  (lambda ()
+    (let* ((s-ser (build-ring-sim 4 10 200 10))
+           (s-par (build-ring-sim 4 10 200 10))
+           (r-ser (pdes:run-serial! s-ser 200))
+           (r-par (pdes:run-parallel! s-par 200)))
+      (let lp ((i 0))
+        (if (< i 4)
+            (let ((l-ser (vector-ref (vector-ref s-ser 2) i))
+                  (l-par (vector-ref (vector-ref s-par 2) i)))
+              (test:assert-eq (pdes:lp-state l-ser)  (pdes:lp-state l-par)  "LP state byte-exact")
+              (test:assert-eq (pdes:lp-events l-ser) (pdes:lp-events l-par) "LP event count exact")
+              (test:assert-true (equal? (pdes:lp-trace l-ser) (pdes:lp-trace l-par)) "LP full trace byte-exact")
+              (lp (+ i 1)))
+            #t)))))
+
+;; 2. Deterministic tie-breaking: LPs 1, 2, 3 all send to LP 0 at the EXACT same tick=10
+(test:case "deterministic-tie-breaking-same-tick"
+  (lambda ()
+    (define (build-fanin)
+      (let ((sim (pdes:make-sim 4 10)))
+        (pdes:add-lp! sim 0 0
+          (lambda (self s tick src payload)
+            (+ (* (pdes:lp-state self) 100) (* (+ src 1) 10) payload)))
+        (let lp ((i 1))
+          (if (< i 4)
+              (begin
+                (pdes:add-lp! sim i i
+                  (lambda (self s tick src payload)
+                    (pdes:send-msg! s self 0 (+ tick 10) i)
+                    i))
+                (pdes:schedule-initial! sim i 0 i)
+                (lp (+ i 1)))
+              sim))))
+    (let* ((s-ser (build-fanin))
+           (s-par (build-fanin)))
+      (pdes:run-serial! s-ser 30)
+      (pdes:run-parallel! s-par 30)
+      (let ((l0-ser (vector-ref (vector-ref s-ser 2) 0))
+            (l0-par (vector-ref (vector-ref s-par 2) 0)))
+        ;; Must process in exact src order 1 -> 2 -> 3 => state = 21 -> 2132 -> 213243
+        (test:assert-eq (pdes:lp-state l0-ser) (pdes:lp-state l0-par) "Fan-in tie-break state identical")
+        (test:assert-true (equal? (pdes:lp-trace l0-ser) (pdes:lp-trace l0-par)) "Fan-in trace order identical")))))
+
+;; 3. Scaling benchmark across 1, 2, 4, 8 LPs (compute-heavy events)
+(test:case "pdes-scaling-1-2-4-8-lps"
+  (lambda ()
+    (let ((results
+           (map (lambda (n)
+                  (let* ((s-ser (build-ring-sim n 50 500 800))
+                         (s-par (build-ring-sim n 50 500 800))
+                         (r-ser (pdes:run-serial! s-ser 500))
+                         (r-par (pdes:run-parallel! s-par 500))
+                         (ms-s  (cdr (assq 'ms r-ser)))
+                         (ms-p  (cdr (assq 'ms r-par))))
+                    ;; Verify exact match on LP 0
+                    (test:assert-eq (pdes:lp-state (vector-ref (vector-ref s-ser 2) 0))
+                                    (pdes:lp-state (vector-ref (vector-ref s-par 2) 0))
+                                    "Scaling LP0 state exact")
+                    (list n 'serial-ms ms-s 'parallel-ms ms-p)))
+                (list 1 2 4 8))))
+      (display (cons 'BENCH_PDES results))
+      (newline))))
+
+(test:finish)

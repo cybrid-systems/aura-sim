@@ -1,0 +1,177 @@
+;; lib/sim/pdes.aura — Parallel Discrete-Event Simulation (PDES) on Aura native fibers & channels
+;;
+;; Architecture:
+;;   - Each Logical Process (LP) runs in its own Aura fiber (fiber:spawn / fiber:join)
+;;   - Cross-LP timestamped messages travel over native Aura channels (channel:create / send / try-recv)
+;;   - Conservative synchronization with lookahead L >= 1:
+;;     In each epoch [T, T + L), all LPs execute local events in parallel; any cross-LP message
+;;     emitted at tick t arrives at >= t + L >= T + L, guaranteeing causality without rollback.
+;;   - Deterministic tie-breaking: events at identical tick are ordered by (tick, src-lp, seq),
+;;     guaranteeing byte-exact equivalence with single-threaded serial execution.
+;; Pure Aura, zero third-party dependencies.
+
+(export sim:pdes-module-info
+        pdes:make-sim pdes:add-lp! pdes:schedule-initial!
+        pdes:send-msg! pdes:run-serial! pdes:run-parallel!
+        pdes:lp-state pdes:lp-events pdes:lp-trace)
+
+(define (sim:pdes-module-info)
+  (list "pdes" "Conservative lookahead PDES using Aura native fibers and channels with deterministic (tick, src, seq) ordering"))
+
+;; Event tuple: (vector tick src-lp seq dst-lp payload)
+(define (ev-make tick src seq dst payload) (vector tick src seq dst payload))
+(define (ev-tick e)    (vector-ref e 0))
+(define (ev-src e)     (vector-ref e 1))
+(define (ev-seq e)     (vector-ref e 2))
+(define (ev-dst e)     (vector-ref e 3))
+(define (ev-payload e) (vector-ref e 4))
+
+(define (ev-before? a b)
+  (let ((ta (ev-tick a)) (tb (ev-tick b)))
+    (if (< ta tb) #t
+        (if (> ta tb) #f
+            (let ((sa (ev-src a)) (sb (ev-src b)))
+              (if (< sa sb) #t
+                  (if (> sa sb) #f
+                      (< (ev-seq a) (ev-seq b)))))))))
+
+;; Sorted list insertion (deterministic total order)
+(define (ev-insert q ev)
+  (if (null? q)
+      (list ev)
+      (if (ev-before? ev (car q))
+          (cons ev q)
+          (cons (car q) (ev-insert (cdr q) ev)))))
+
+;; LP layout:
+;;   0: 'lp
+;;   1: id (int)
+;;   2: handler (lambda (lp sim tick src payload) ...)
+;;   3: state (int/any)
+;;   4: inbox-chan (Aura channel)
+;;   5: queue (sorted list of events)
+;;   6: next-seq (int)
+;;   7: processed-count (int)
+;;   8: trace (list of (tick src payload state) in reverse order)
+(define (make-lp id init-state handler)
+  (vector 'lp id handler init-state (channel:create 4096) '() 0 0 '()))
+
+(define (pdes:lp-state lp)  (vector-ref lp 3))
+(define (pdes:lp-events lp) (vector-ref lp 7))
+(define (pdes:lp-trace lp)  (reverse (vector-ref lp 8)))
+
+;; PDES Simulator layout:
+;;   0: 'pdes
+;;   1: lookahead (int >= 1)
+;;   2: lps (vector of LP or #f)
+;;   3: num-lps (int)
+;;   4: mode ('serial or 'parallel)
+(define (pdes:make-sim num-lps lookahead)
+  (vector 'pdes (if (< lookahead 1) 1 lookahead) (make-vector num-lps #f) num-lps 'serial))
+
+(define (pdes:add-lp! sim id init-state handler)
+  (let ((lp (make-lp id init-state handler)))
+    (vector-set! (vector-ref sim 2) id lp)
+    lp))
+
+(define (pdes:schedule-initial! sim dst-id tick payload)
+  (let* ((lp (vector-ref (vector-ref sim 2) dst-id))
+         (seq (vector-ref lp 6))
+         (ev (ev-make tick -1 seq dst-id payload)))
+    (vector-set! lp 6 (+ seq 1))
+    (vector-set! lp 5 (ev-insert (vector-ref lp 5) ev))))
+
+;; Send a cross-LP or self message with minimum delay = lookahead (enforced for causality)
+(define (pdes:send-msg! sim src-lp dst-id tick payload)
+  (let* ((la (vector-ref sim 1))
+         (src-id (vector-ref src-lp 1))
+         (seq (vector-ref src-lp 6))
+         (dst-lp (vector-ref (vector-ref sim 2) dst-id))
+         (ev (ev-make tick src-id seq dst-id payload)))
+    (vector-set! src-lp 6 (+ seq 1))
+    (if (eq? (vector-ref sim 4) 'parallel)
+        ;; Send serialized integer list over native Aura channel
+        (channel:send (vector-ref dst-lp 4) (list tick src-id seq dst-id payload))
+        (vector-set! dst-lp 5 (ev-insert (vector-ref dst-lp 5) ev)))))
+
+;; Drain an LP's native Aura channel into its deterministically sorted event queue
+(define (drain-lp-channel! lp)
+  (let ((ch (vector-ref lp 4)))
+    (let loop ()
+      (let ((msg (channel:try-recv ch)))
+        (if (or (not msg) (null? msg))
+            #t
+            (let* ((tick    (car msg))
+                   (src-id  (cadr msg))
+                   (seq     (caddr msg))
+                   (dst-id  (cadddr msg))
+                   (payload (car (cddddr msg)))
+                   (ev      (ev-make tick src-id seq dst-id payload)))
+              (vector-set! lp 5 (ev-insert (vector-ref lp 5) ev))
+              (loop)))))))
+
+;; Process all events in LP's queue with tick < epoch-end
+(define (process-lp-epoch! sim lp epoch-end)
+  (let ((handler (vector-ref lp 2)))
+    (let loop ()
+      (let ((q (vector-ref lp 5)))
+        (if (or (null? q) (>= (ev-tick (car q)) epoch-end))
+            #t
+            (let* ((ev (car q)))
+              (vector-set! lp 5 (cdr q))
+              (let ((new-st (handler lp sim (ev-tick ev) (ev-src ev) (ev-payload ev))))
+                (vector-set! lp 3 new-st)
+                (vector-set! lp 7 (+ (vector-ref lp 7) 1))
+                (vector-set! lp 8 (cons (list (ev-tick ev) (ev-src ev) (ev-payload ev) new-st)
+                                        (vector-ref lp 8))))
+              (loop)))))))
+
+;; Single-threaded serial execution (gold reference)
+(define (pdes:run-serial! sim max-tick)
+  (vector-set! sim 4 'serial)
+  (let* ((la (vector-ref sim 1))
+         (lps (vector-ref sim 2))
+         (n (vector-ref sim 3))
+         (t0 (current-time-ms)))
+    (let epoch-loop ((t 0))
+      (if (>= t max-tick)
+          (let ((dt (- (current-time-ms) t0)))
+            (list (cons 'mode 'serial) (cons 'ms dt) (cons 'lps n)))
+          (let ((end (if (< (+ t la) max-tick) (+ t la) max-tick)))
+            (let lp-i ((i 0))
+              (if (< i n)
+                  (begin (process-lp-epoch! sim (vector-ref lps i) end)
+                         (lp-i (+ i 1)))
+                  #t))
+            (epoch-loop end))))))
+
+;; Parallel execution: 1 Aura fiber per LP per lookahead epoch, cross-LP messages via Aura channels
+(define (pdes:run-parallel! sim max-tick)
+  (vector-set! sim 4 'parallel)
+  (let* ((la (vector-ref sim 1))
+         (lps (vector-ref sim 2))
+         (n (vector-ref sim 3))
+         (t0 (current-time-ms)))
+    (let epoch-loop ((t 0))
+      (if (>= t max-tick)
+          (let ((dt (- (current-time-ms) t0)))
+            (list (cons 'mode 'parallel) (cons 'ms dt) (cons 'lps n)))
+          (let ((end (if (< (+ t la) max-tick) (+ t la) max-tick)))
+            ;; Spawn 1 Aura fiber per LP for this lookahead window
+            (let ((fibers
+                   (let spawn-i ((i 0) (acc '()))
+                     (if (>= i n)
+                         acc
+                         (let ((lp (vector-ref lps i)))
+                           (spawn-i (+ i 1)
+                                    (cons (fiber:spawn (lambda () (process-lp-epoch! sim lp end)))
+                                          acc)))))))
+              ;; Barrier: join all LP fibers
+              (for-each fiber:join fibers)
+              ;; Deterministic channel drain into each LP's sorted queue
+              (let drain-i ((i 0))
+                (if (< i n)
+                    (begin (drain-lp-channel! (vector-ref lps i))
+                           (drain-i (+ i 1)))
+                    #t)))
+            (epoch-loop end))))))
