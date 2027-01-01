@@ -345,7 +345,9 @@
     (vector-set! lnk nf-slot wire-done)
     (vector-set! lnk 9 (+ (vector-ref lnk 9) 1))
     (vector-set! lnk 11 (+ (vector-ref lnk 11) (- arrive-tick now)))
-    (sim:schedule-at-prio arrive-tick prio handler-id txn)
+    (if (= prio 0)
+        (sim:schedule (- arrive-tick now) handler-id txn)
+        (sim:schedule-at-prio arrive-tick prio handler-id txn))
     arrive-tick))
 
 ;; Enable credit + retry backpressure on both directions of a link.
