@@ -131,10 +131,10 @@
       (mem:attach-bus-port! mem mem-p)
       (port:set-handler! cpu-p (lambda (resp) (vector-set! got 0 (txn:payload resp))))
       (bus:send! cpu-p (bus:make-txn 'write 8192 4 "cpu" "ram" 0 3735928559 '()))
-      (sim:run-until 10)
+      (sim:run 10)
       (test:assert-eq 3735928559 (mem:read-u32 mem 8192) "bus write landed in memory")
       (bus:send! cpu-p (bus:make-txn 'read 8192 4 "cpu" "ram" 0 #f '()))
-      (sim:run-until 20)
+      (sim:run 20)
       (test:assert-eq 3735928559 (bytes-ref (vector-ref got 0) 0 'u32le) "bus read returned bytes"))))
 
 (test:finish)
