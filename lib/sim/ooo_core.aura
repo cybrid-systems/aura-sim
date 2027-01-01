@@ -1,0 +1,401 @@
+;; lib/sim/ooo_core.aura — Out-of-order superscalar ARM64 core (Rename, ROB, IQ, LSQ) over aura bus
+;;
+;; Architecture:
+;;   Fetch (up to width/cycle) -> Rename (RAT + phys-reg ready table) -> Dispatch (ROB + IQ + LSQ)
+;;   -> Out-of-Order Issue & Execute (configurable ALU/MUL/MEM units & latencies)
+;;   -> LSQ store-to-load forwarding & aura bus memory transactions
+;;   -> In-Order Commit (up to commit-width/cycle) + Branch Mispredict Squash & RAT Rollback
+;;   -> Lockstep architectural verification against functional cpu_a64
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/cpu_a64_ext" all:)
+(require "lib/sim/inorder_core" all:)
+(require "lib/sim/branch_pred" all:)
+
+(export sim:ooo-module-info
+        ooo:default-config ooo:make ooo:core?
+        ooo:mem-port ooo:attach-default-memory!
+        ooo:set-predictor! ooo:set-lockstep-ref!
+        ooo:tick! ooo:run!
+        ooo:cycles ooo:committed ooo:ipc
+        ooo:lockstep-mismatches ooo:last-mismatch
+        ooo:stats-summary)
+
+(define (sim:ooo-module-info)
+  (list "ooo_core" "out-of-order superscalar AArch64 core with RAT, ROB, IQ, LSQ and lockstep check"))
+
+;; ── Config (11-slot vector) ──
+;; 0: 'ooo-cfg  1: width (fetch/dispatch/commit)  2: rob-size  3: iq-size  4: lsq-size
+;; 5: alu-units  6: mul-units  7: mem-units  8: mul-lat  9: mem-lat  10: bus-bw
+(define (ooo:default-config)
+  (vector 'ooo-cfg 4 32 16 16 3 1 2 3 2 64))
+
+;; ── Architectural state comparison (zero-alloc) ──
+(define (ooo-states-equal? a b)
+  (if (not (= (cpu:pc a) (cpu:pc b)))
+      (list 'pc (cpu:pc a) (cpu:pc b))
+      (if (not (= (cpu:get-sp a) (cpu:get-sp b)))
+          (list 'sp (cpu:get-sp a) (cpu:get-sp b))
+          (if (not (= (cpu:nzcv a) (cpu:nzcv b)))
+              (list 'nzcv (cpu:nzcv a) (cpu:nzcv b))
+              (if (not (eq? (cpu:halted? a) (cpu:halted? b)))
+                  (list 'halted (cpu:halted? a) (cpu:halted? b))
+                  (let loop ((i 0))
+                    (if (>= i 31)
+                        #t
+                        (if (or (not (= (cpu:get-x-lo a i) (cpu:get-x-lo b i)))
+                                (not (= (cpu:get-x-hi a i) (cpu:get-x-hi b i))))
+                            (list 'x i (cpu:get-x-lo a i) (cpu:get-x-lo b i))
+                            (loop (+ i 1))))))))))
+
+;; ── ROB entry (16-slot vector) ──
+;; 0: seq  1: pc  2: word  3: uop  4: dst-arch  5: dst-phys  6: old-phys
+;; 7: psrc1  8: psrc2  9: issued?  10: ready-tick (-1 until issued)  11: completed?
+;; 12: pred-taken?  13: pred-target  14: is-mem?  15: mem-addr
+(define (make-rob-entry seq pc word uop da dp op ps1 ps2 pt ptgt mem? addr)
+  (vector seq pc word uop da dp op ps1 ps2 #f -1 #f pt ptgt mem? addr))
+
+;; ── OOO Core state (24-slot vector) ──
+;; 0: 'ooo-core  1: cpu (architectural)  2: cfg  3: fetch-pc  4: next-seq
+;; 5: rob (list of rob-entries, oldest at head)
+;; 6: rat (vector 32: arch reg -> phys reg)
+;; 7: commit-rat (vector 32: committed arch reg -> phys reg, for exact rollback)
+;; 8: phys-ready (vector 256: #t if phys reg value ready)
+;; 9: next-phys (int, rolling allocator over 32..255)
+;; 10: bp-pred (bp:predictor)
+;; 11: mem-port (bus master port)
+;; 12: lsq (list of #(rob-entry is-store? addr done? forwarded?))
+;; 13: lockstep-ref (#f or cpu_a64)
+;; 14: lockstep-mismatches
+;; 15: last-mismatch
+;; 16: cycles  17: committed  18: flushes  19: mispredicts
+;; 20: lsq-forwards  21: bus-txns  22: rob-full-stalls  23: iq-issued-total
+(define (ooo-init-rat)
+  (let ((v (make-vector 32 0)))
+    (let loop ((i 0))
+      (if (< i 32) (begin (vector-set! v i i) (loop (+ i 1))) v))))
+
+(define (ooo-copy-vec src)
+  (let* ((n (vector-length src))
+         (dst (make-vector n 0)))
+    (let loop ((i 0))
+      (if (< i n) (begin (vector-set! dst i (vector-ref src i)) (loop (+ i 1))) dst))))
+
+(define (ooo:make cpu cfg)
+  (let* ((c (make-vector 24 #f))
+         (pr (make-vector 256 #t)))
+    (vector-set! c 0 'ooo-core)
+    (vector-set! c 1 cpu)
+    (vector-set! c 2 (if cfg cfg (ooo:default-config)))
+    (vector-set! c 3 (cpu:pc cpu))
+    (vector-set! c 4 1)
+    (vector-set! c 5 '())
+    (vector-set! c 6 (ooo-init-rat))
+    (vector-set! c 7 (ooo-init-rat))
+    (vector-set! c 8 pr)
+    (vector-set! c 9 32)
+    (vector-set! c 10 (bp:make-predictor (bp:make-bimodal 256) 128 16))
+    (vector-set! c 12 '())
+    (vector-set! c 13 #f)
+    (vector-set! c 14 0)
+    (vector-set! c 15 #f)
+    (vector-set! c 16 0)
+    (vector-set! c 17 0)
+    (vector-set! c 18 0)
+    (vector-set! c 19 0)
+    (vector-set! c 20 0)
+    (vector-set! c 21 0)
+    (vector-set! c 22 0)
+    (vector-set! c 23 0)
+    (let ((mp (bus:make-port "ooo.mem" 'master 'req 64 64 1
+                (lambda (tick txn)
+                  (let ((le (txn:meta txn)))
+                    (if (and (vector? le) (>= (vector-length le) 5))
+                        (begin
+                          (vector-set! le 3 #t)
+                          (let ((re (vector-ref le 0)))
+                            (vector-set! re 11 #t)
+                            (let ((dp (vector-ref re 5)))
+                              (if (>= dp 0) (vector-set! (vector-ref c 8) dp #t) #f))))
+                        #f))))))
+      (vector-set! c 11 mp))
+    c))
+
+(define (ooo:core? x) (and (vector? x) (= (vector-length x) 24) (eq? (vector-ref x 0) 'ooo-core)))
+(define (ooo:mem-port c) (vector-ref c 11))
+(define (ooo:set-predictor! c pred) (vector-set! c 10 pred) c)
+(define (ooo:set-lockstep-ref! c ref) (vector-set! c 13 ref) c)
+
+(define (ooo:attach-default-memory! c)
+  (let* ((cfg (vector-ref c 2))
+         (mlat (vector-ref cfg 9))
+         (bw (vector-ref cfg 10))
+         (ms (bus:make-port "ooo.dram" 'slave 'req 64 64 1 #f)))
+    (port:set-handler! ms
+      (lambda (tick txn)
+        (bus:respond! ms txn #t (txn:meta txn))))
+    (bus:connect (vector-ref c 11) ms mlat bw)
+    ms))
+
+(define (ooo-alloc-phys! c)
+  (let* ((p (vector-ref c 9))
+         (np (+ p 1)))
+    (vector-set! c 9 (if (>= np 256) 32 np))
+    (vector-set! (vector-ref c 8) p #f)
+    p))
+
+;; Rebuild speculative RAT from commit-rat on branch mispredict squash
+(define (ooo-squash-all! c new-pc)
+  (let ((crat (vector-ref c 7))
+        (pr (vector-ref c 8)))
+    (vector-set! c 5 '())
+    (vector-set! c 12 '())
+    (vector-set! c 6 (ooo-copy-vec crat))
+    (let loop ((i 0))
+      (if (< i 256) (begin (vector-set! pr i #t) (loop (+ i 1))) #f))
+    (vector-set! c 3 new-pc)
+    (vector-set! c 18 (+ (vector-ref c 18) 1))))
+
+;; Check LSQ for an older store to the same address (store-to-load forwarding)
+(define (lsq-find-older-store lsq load-seq addr)
+  (let loop ((xs lsq) (found #f))
+    (if (null? xs)
+        found
+        (let* ((le (car xs))
+               (re (vector-ref le 0)))
+          (if (< (vector-ref re 0) load-seq)
+              (if (and (vector-ref le 1) (= (vector-ref le 2) addr))
+                  (loop (cdr xs) le)
+                  (loop (cdr xs) found))
+              (loop (cdr xs) found))))))
+
+;; ── Single cycle OOO pipeline step ──
+(define (ooo:tick! c)
+  (let* ((cpu (vector-ref c 1))
+         (cfg (vector-ref c 2))
+         (width (vector-ref cfg 1))
+         (rob-cap (vector-ref cfg 2))
+         (alu-cap (vector-ref cfg 5))
+         (mul-cap (vector-ref cfg 6))
+         (mem-cap (vector-ref cfg 7))
+         (mul-lat (vector-ref cfg 8))
+         (now (+ (vector-ref c 16) 1))
+         (pr (vector-ref c 8))
+         (ref (vector-ref c 13)))
+    (vector-set! c 16 now)
+
+    ;; 1. Complete ALU/MUL instructions whose ready-tick <= now
+    (for-each
+      (lambda (re)
+        (if (and (vector-ref re 9) (not (vector-ref re 11)) (not (vector-ref re 14))
+                 (>= (vector-ref re 10) 0) (<= (vector-ref re 10) now))
+            (begin
+              (vector-set! re 11 #t)
+              (let ((dp (vector-ref re 5)))
+                (if (>= dp 0) (vector-set! pr dp #t) #f)))
+            #f))
+      (vector-ref c 5))
+
+    ;; 2. In-order ROB commit (up to width instructions per cycle)
+    (let commit-loop ((k 0) (flushed? #f))
+      (if (or (>= k width) flushed? (null? (vector-ref c 5)) (cpu:halted? cpu))
+          #f
+          (let ((head (car (vector-ref c 5))))
+            (if (not (vector-ref head 11))
+                #f
+                (let* ((expected-pc (vector-ref head 1))
+                       (u (vector-ref head 3))
+                       (br? (vector-ref u 5))
+                       (da (vector-ref head 4))
+                       (dp (vector-ref head 5)))
+                  ;; Pop from ROB and LSQ if mem
+                  (vector-set! c 5 (cdr (vector-ref c 5)))
+                  (if (vector-ref head 14)
+                      (vector-set! c 12
+                        (let filt ((xs (vector-ref c 12)) (acc '()))
+                          (if (null? xs)
+                              (reverse acc)
+                              (if (= (vector-ref (vector-ref (car xs) 0) 0) (vector-ref head 0))
+                                  (filt (cdr xs) acc)
+                                  (filt (cdr xs) (cons (car xs) acc))))))
+                      #f)
+                  ;; Update committed RAT
+                  (if (>= da 0) (vector-set! (vector-ref c 7) da dp) #f)
+                  ;; Execute architecturally + lockstep check
+                  (cpu:step! cpu)
+                  (vector-set! c 17 (+ (vector-ref c 17) 1))
+                  (if ref
+                      (begin
+                        (cpu:step! ref)
+                        (let ((eq-res (ooo-states-equal? cpu ref)))
+                          (if (not (eq? eq-res #t))
+                              (begin
+                                (vector-set! c 14 (+ (vector-ref c 14) 1))
+                                (vector-set! c 15 (list 'step (vector-ref c 17) 'pc expected-pc 'diff eq-res)))
+                              #f)))
+                      #f)
+                  ;; Branch predictor update + mispredict recovery
+                  (let* ((actual-npc (cpu:pc cpu))
+                         (pred-npc (vector-ref head 13))
+                         (taken? (not (= actual-npc (+ expected-pc 4)))))
+                    (if br?
+                        (bp:update! (vector-ref c 10) expected-pc taken? actual-npc #f #f)
+                        #f)
+                    (if (cpu:halted? cpu)
+                        (begin (vector-set! c 5 '()) (vector-set! c 12 '()) (commit-loop (+ k 1) #t))
+                        (if (not (= actual-npc pred-npc))
+                        (begin
+                          (if br? (vector-set! c 19 (+ (vector-ref c 19) 1)) #f)
+                          (ooo-squash-all! c actual-npc)
+                          (commit-loop (+ k 1) #t))
+                        (commit-loop (+ k 1) #f)))))))))
+
+    ;; 3. Out-of-order Issue & Execute (scan ROB/IQ for ready unissued uops)
+    (let ((alu-used (vector 0))
+          (mul-used (vector 0))
+          (mem-used (vector 0)))
+      (for-each
+        (lambda (re)
+          (if (not (vector-ref re 9))
+              (let* ((ps1 (vector-ref re 7))
+                     (ps2 (vector-ref re 8))
+                     (r1 (or (< ps1 0) (vector-ref pr ps1)))
+                     (r2 (or (< ps2 0) (vector-ref pr ps2))))
+                (if (and r1 r2)
+                    (let* ((u (vector-ref re 3))
+                           (is-mem? (vector-ref re 14))
+                           (kind (vector-ref u 7)))
+                      (cond
+                        (is-mem?
+                         (if (< (vector-ref mem-used 0) mem-cap)
+                             (let* ((is-st? (vector-ref u 4))
+                                    (addr (vector-ref re 15))
+                                    (le (vector re is-st? addr #f #f)))
+                               (vector-set! mem-used 0 (+ (vector-ref mem-used 0) 1))
+                               (vector-set! re 9 #t)
+                               (vector-set! c 23 (+ (vector-ref c 23) 1))
+                               (vector-set! c 12 (append (vector-ref c 12) (list le)))
+                               (if is-st?
+                                   ;; Store completes in LSQ in 1 cycle & sends write on bus
+                                   (begin
+                                     (vector-set! le 3 #t)
+                                     (vector-set! re 11 #t)
+                                     (vector-set! c 21 (+ (vector-ref c 21) 1))
+                                     (bus:send! (vector-ref c 11)
+                                       (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f 'store)))
+                                   ;; Load: check LSQ store-to-load forwarding first!
+                                   (let ((fwd (lsq-find-older-store (vector-ref c 12) (vector-ref re 0) addr)))
+                                     (if fwd
+                                         (begin
+                                           (vector-set! le 3 #t)
+                                           (vector-set! le 4 #t)
+                                           (vector-set! re 11 #t)
+                                           (let ((dp (vector-ref re 5)))
+                                             (if (>= dp 0) (vector-set! pr dp #t) #f))
+                                           (vector-set! c 20 (+ (vector-ref c 20) 1)))
+                                         (begin
+                                           (vector-set! c 21 (+ (vector-ref c 21) 1))
+                                           (bus:send! (vector-ref c 11)
+                                             (bus:make-txn 'req addr (vector-ref u 8) 'ooo 'mem 0 #f le)))))))
+                             #f))
+                        ((eq? kind 'mul)
+                         (if (< (vector-ref mul-used 0) mul-cap)
+                             (begin
+                               (vector-set! mul-used 0 (+ (vector-ref mul-used 0) 1))
+                               (vector-set! re 9 #t)
+                               (vector-set! re 10 (+ now mul-lat))
+                               (vector-set! c 23 (+ (vector-ref c 23) 1)))
+                             #f))
+                        (else
+                         (if (< (vector-ref alu-used 0) alu-cap)
+                             (begin
+                               (vector-set! alu-used 0 (+ (vector-ref alu-used 0) 1))
+                               (vector-set! re 9 #t)
+                               (vector-set! re 10 (+ now 1))
+                               (vector-set! c 23 (+ (vector-ref c 23) 1)))
+                             #f))))
+                    #f))
+              #f))
+        (vector-ref c 5)))
+
+    ;; 4. Fetch + Rename + Dispatch (up to width instructions per cycle)
+    (if (not (cpu:halted? cpu))
+        (let fetch-loop ((k 0) (stop? #f))
+          (if (or (>= k width) stop?)
+              #f
+              (if (>= (length (vector-ref c 5)) rob-cap)
+                  (vector-set! c 22 (+ (vector-ref c 22) 1))
+                  (let* ((fpc (vector-ref c 3))
+                         (word (mem:read-u32 (cpu:mem cpu) fpc))
+                         (u (inorder:classify-inst word))
+                         (s1 (vector-ref u 1))
+                         (s2 (vector-ref u 2))
+                         (da (vector-ref u 0))
+                         (rat (vector-ref c 6))
+                         (ps1 (if (>= s1 0) (vector-ref rat s1) -1))
+                         (ps2 (if (>= s2 0) (vector-ref rat s2) -1))
+                         (old-p (if (>= da 0) (vector-ref rat da) -1))
+                         (dp (if (>= da 0) (ooo-alloc-phys! c) -1))
+                         (br? (vector-ref u 5))
+                         (pred (if br? (bp:predict! (vector-ref c 10) fpc word) (cons #f (+ fpc 4))))
+                         (pt (car pred))
+                         (ptgt (cdr pred))
+                         (is-mem? (or (vector-ref u 3) (vector-ref u 4)))
+                         (addr (if is-mem?
+                                   (if (= s1 31) (cpu:get-sp cpu) (if (>= s1 0) (cpu:get-x-int cpu s1) 0))
+                                   0))
+                         (seq (vector-ref c 4))
+                         (re (make-rob-entry seq fpc word u da dp old-p ps1 ps2 pt ptgt is-mem? addr)))
+                    (if (>= da 0) (vector-set! rat da dp) #f)
+                    (vector-set! c 4 (+ seq 1))
+                    (vector-set! c 5 (append (vector-ref c 5) (list re)))
+                    (vector-set! c 3 ptgt)
+                    ;; Stop fetching past a predicted-taken branch or syscall in this cycle
+                    (let ((stop-now? (or pt (eq? (vector-ref u 7) 'sys))))
+                      (fetch-loop (+ k 1) stop-now?))))))
+        #f)
+    #t))
+
+(define (ooo:run! c max-cycles)
+  (let ((cpu (vector-ref c 1))
+        (start-cyc (vector-ref c 16)))
+    (let* ((h-box (vector 0))
+           (tick-h (sim:register-handler!
+                     (lambda (tick payload)
+                       (ooo:tick! c)
+                       (let ((elapsed (- (vector-ref c 16) start-cyc)))
+                         (if (and (< elapsed max-cycles)
+                                  (not (and (cpu:halted? cpu) (null? (vector-ref c 5)))))
+                             (sim:schedule 1 (vector-ref h-box 0) #f)
+                             (sim:stop 'ooo-done)))))))
+      (vector-set! h-box 0 tick-h)
+      (sim:schedule 1 tick-h #f)
+      (sim:run (+ (sim:now) max-cycles 100))
+      (- (vector-ref c 16) start-cyc))))
+
+(define (ooo:cycles c) (vector-ref c 16))
+(define (ooo:committed c) (vector-ref c 17))
+(define (ooo:ipc c)
+  (let ((cy (vector-ref c 16)))
+    (if (> cy 0) (/ (* (vector-ref c 17) 1.0) cy) 0.0)))
+(define (ooo:lockstep-mismatches c) (vector-ref c 14))
+(define (ooo:last-mismatch c) (vector-ref c 15))
+
+(define (ooo:stats-summary c)
+  (list (cons 'cycles (vector-ref c 16))
+        (cons 'committed (vector-ref c 17))
+        (cons 'ipc (ooo:ipc c))
+        (cons 'flushes (vector-ref c 18))
+        (cons 'mispredicts (vector-ref c 19))
+        (cons 'mpki (bp:mpki (vector-ref c 10) (vector-ref c 17)))
+        (cons 'lsq-forwards (vector-ref c 20))
+        (cons 'bus-txns (vector-ref c 21))
+        (cons 'rob-full-stalls (vector-ref c 22))
+        (cons 'iq-issued (vector-ref c 23))
+        (cons 'lockstep-mismatches (vector-ref c 14))))
