@@ -118,3 +118,20 @@ Tier 3: Aura --jit / --emit-binary 全模块原生编译
 | **Iter 2** | **#81** | 宏/Quasiquote 配置特化 OOO 与 Cache 模型生成器 | 与通用模型 **0.00% 周期误差**；详细精确 OOO 吞吐在 Iter 1 基础上再提升 **≥1.3–2.0x** |
 | **Iter 3** | **#82** | `std/proposer` + `std/gate` + `std/evo-core`/`meta`/`lifecycle` + `std/hot-strategy` RSI 闭环 | 训练集与留出集 0 锁步差异、CoreMark CRC 精确；留出集实测正向 MIPS 增益 |
 | **Iter 4** | **#83** | `lib/contrib/aura-evo-algos` 全栈集成（`surrogate`/`pso`/`abc`/`fss`/`hyper-heuristic`/`moead`+`pareto`/`qd`/`algo-select`/`portfolio`/`negative`） | 逐算法量化实测收益（代理筛减评估次数、群体旋钮 MIPS 增益、Hypervolume 提升、MAP-Elites 覆盖率、异常拦截率），全量通过 `std/gate` 留出集验证 |
+
+## Real End-to-End ELF Benchmarks vs Microkernel Figures (#84, #85)
+
+> **Labeling note**: Earlier M7.5 numbers (`1,293.1 MIPS` and `52.51 M decodes/s`) in `tests/test_csub_ffi.aura` (#79/#80) are **isolated 6-instruction ILP loop microkernel / synthetic decode-buffer measurements**, not end-to-end real ELF runs.
+
+### Real End-to-End Static AArch64 ELF Measurements (Same Host as `gem5.fast` v24.1.0.1)
+
+| Workload | Mode | aura-sim csub End-to-End MIPS | Same-Host gem5 MIPS | Speedup vs gem5 | IPC (aura-sim vs gem5 O3) | Lockstep / Output |
+|---|---|---:|---:|---:|---|---|
+| `ilp_200k.elf` (1,200,009 insts) | Functional (`arm64_csub_se`) | **96.39 MIPS** | 2.040 (Atomic) | **47.2x** | — | exit=0 |
+| `coremark_se.elf` (19,012 insts) | Functional (`arm64_csub_se`) | **77.60 MIPS** | 1.357 (Atomic) | **57.2x** | — | 0-diff vs interp, `COREMARK_CRC=0xa745` |
+| `hello_libc.elf` (4,020 insts) | Functional (`arm64_csub_se`) | **47.86 MIPS** | 0.257 (Atomic) | **186.2x** | — | 0-diff vs interp, `hello_libc aarch64 se ok` |
+| `ilp_200k.elf` (1,200,009 insts) | Detailed OOO (`ooo_csub_runner`) | **58.82 MIPS** | 0.644 (O3) | **91.3x** | 1.500 vs 1.200 (25.00% err) | exit=0 |
+| `coremark_se.elf` (19,012 insts) | Detailed OOO (`ooo_csub_runner`) | **47.53 MIPS** | 0.339 (O3) | **140.2x** | 1.723 vs 1.680 (**2.58% err**) | `COREMARK_CRC=0xa745` |
+| `hello_libc.elf` (4,020 insts) | Detailed OOO (`ooo_csub_runner`) | **30.92 MIPS** | 0.0896 (O3) | **345.1x** | 0.890 vs 1.034 (13.97% err) | `hello_libc aarch64 se ok` |
+| `ilp_loop.elf` (1,207 insts) | Detailed OOO (`ooo_csub_runner`) | **24.16 MIPS** | 0.0567 (O3) | **426.1x** | 1.459 vs 1.722 (15.28% err) | exit=0 |
+| **4-Workload OOO Mean IPC MAPE** | — | — | — | **91x–426x** | **14.21% MAPE** (down from +73–88%) | — |

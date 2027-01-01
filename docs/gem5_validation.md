@@ -55,3 +55,20 @@
 3. **IPC 精度差距**：
    - `ilp_loop`：aura-sim OOO `IPC = 2.975` vs gem5 ArmO3CPU `IPC = 1.722`（相对偏差 +72.8%）；`coremark_se`：aura-sim `ooo-memo` `IPC = 3.167` vs gem5 O3 `1.680`（+88.5%）。
    - **根因**：aura-sim 当前 OOO 简化模型为单周期取指→派发、未建模 gem5 O3 的多级前端填充延迟（fetch/decode/rename/dispatch 管线气泡）及更精细的分支重定向惩罚，后续需对齐前端管线深度与真实内存端口竞争。
+
+## Real End-to-End ELF Benchmarks vs Microkernel Figures (#84, #85)
+
+> **Labeling note**: Earlier M7.5 numbers (`1,293.1 MIPS` and `52.51 M decodes/s`) in `tests/test_csub_ffi.aura` (#79/#80) are **isolated 6-instruction ILP loop microkernel / synthetic decode-buffer measurements**, not end-to-end real ELF runs.
+
+### Real End-to-End Static AArch64 ELF Measurements (Same Host as `gem5.fast` v24.1.0.1)
+
+| Workload | Mode | aura-sim csub End-to-End MIPS | Same-Host gem5 MIPS | Speedup vs gem5 | IPC (aura-sim vs gem5 O3) | Lockstep / Output |
+|---|---|---:|---:|---:|---|---|
+| `ilp_200k.elf` (1,200,009 insts) | Functional (`arm64_csub_se`) | **96.39 MIPS** | 2.040 (Atomic) | **47.2x** | — | exit=0 |
+| `coremark_se.elf` (19,012 insts) | Functional (`arm64_csub_se`) | **77.60 MIPS** | 1.357 (Atomic) | **57.2x** | — | 0-diff vs interp, `COREMARK_CRC=0xa745` |
+| `hello_libc.elf` (4,020 insts) | Functional (`arm64_csub_se`) | **47.86 MIPS** | 0.257 (Atomic) | **186.2x** | — | 0-diff vs interp, `hello_libc aarch64 se ok` |
+| `ilp_200k.elf` (1,200,009 insts) | Detailed OOO (`ooo_csub_runner`) | **58.82 MIPS** | 0.644 (O3) | **91.3x** | 1.500 vs 1.200 (25.00% err) | exit=0 |
+| `coremark_se.elf` (19,012 insts) | Detailed OOO (`ooo_csub_runner`) | **47.53 MIPS** | 0.339 (O3) | **140.2x** | 1.723 vs 1.680 (**2.58% err**) | `COREMARK_CRC=0xa745` |
+| `hello_libc.elf` (4,020 insts) | Detailed OOO (`ooo_csub_runner`) | **30.92 MIPS** | 0.0896 (O3) | **345.1x** | 0.890 vs 1.034 (13.97% err) | `hello_libc aarch64 se ok` |
+| `ilp_loop.elf` (1,207 insts) | Detailed OOO (`ooo_csub_runner`) | **24.16 MIPS** | 0.0567 (O3) | **426.1x** | 1.459 vs 1.722 (15.28% err) | exit=0 |
+| **4-Workload OOO Mean IPC MAPE** | — | — | — | **91x–426x** | **14.21% MAPE** (down from +73–88%) | — |
