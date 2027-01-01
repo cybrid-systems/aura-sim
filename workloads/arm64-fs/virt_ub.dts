@@ -1,0 +1,84 @@
+/dts-v1/;
+
+/ {
+    compatible = "linux,dummy-virt";
+    model = "arm64-virt,aura-sim";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    ub-controller@a000000 {
+        compatible = "huawei,ub-urma", "aura-sim,ub-urma";
+        reg = <0x0 0x0a000000 0x0 0x1000>;
+        interrupts = <0 48 4>;
+        ub,remote-base = <0x0 0x60000000>;
+        ub,remote-size = <0x0 0x00004000>;
+    };
+
+    ub-remote-mem@60000000 {
+        compatible = "huawei,ub-remote-mem", "mmio-sram";
+        reg = <0x0 0x60000000 0x0 0x4000>;
+    };
+
+    chosen {
+        bootargs = "console=ttyAMA0,115200 earlycon=pl011,0x09000000 nokaslr iomem=relaxed";
+        stdout-path = "/pl011@9000000";
+        linux,initrd-start = <0x0 0x48100000>;
+        linux,initrd-end = <0x0 0x48100e6c>;
+    };
+
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x0 0x40000000 0x0 0x10000000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a57";
+            reg = <0x0>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-0.2", "arm,psci";
+        method = "hvc";
+    };
+
+    apb_pclk: apb-pclk {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <24000000>;
+        clock-output-names = "clk24mhz";
+    };
+
+    gic: intc@8000000 {
+        compatible = "arm,gic-v3";
+        #interrupt-cells = <3>;
+        #address-cells = <2>;
+        #size-cells = <2>;
+        interrupt-controller;
+        reg = <0x0 0x08000000 0x0 0x00010000>,
+              <0x0 0x080a0000 0x0 0x00f60000>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        always-on;
+        interrupts = <1 13 0x04>,
+                     <1 14 0x04>,
+                     <1 11 0x04>,
+                     <1 10 0x04>;
+    };
+
+    pl011@9000000 {
+        compatible = "arm,pl011", "arm,primecell";
+        reg = <0x0 0x09000000 0x0 0x1000>;
+        interrupts = <0 1 4>;
+        clocks = <&apb_pclk>, <&apb_pclk>;
+        clock-names = "uartclk", "apb_pclk";
+    };
+};

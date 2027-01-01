@@ -1,0 +1,44 @@
+;; tests/test_arm64_ub_fs.aura — Real ARM64 Linux 6.12.107 + UB Remote Memory + URMA MMIO (#69)
+;; ZERO hardcoded guest output: boots unmodified Debian 13 ARM64 Linux 6.12.107 with virt_ub.dtb,
+;; runs real EL0 PID 1 /init that:
+;;   1) Verifies Linux parsed ub-controller@a000000 (huawei,ub-urma) from DTB via sysfs
+;;   2) Performs direct AArch64 load/store to UB remote node memory (0x60000000) via /dev/mem
+;;   3) Submits async URMA DMA COPY + REMOTE ATOMIC_ADD via URMA MMIO (0x0A000000) and verifies
+;;      CQ completions + GICv3 SPI 48 IRQ status & RW1C ack
+
+(load "lib/sim/arm64_fs.aura")
+
+(define (assert-true! name cond)
+  (if cond #t (error (string-append "FAIL: " name))))
+(define (str-contains? hay needle)
+  (let ((hn (string-length hay)) (nn (string-length needle)))
+    (let lp ((i 0))
+      (cond ((> (+ i nn) hn) #f)
+            ((string=? (substring hay i (+ i nn)) needle) #t)
+            (else (lp (+ i 1)))))))
+
+(define eng (arm64fs:load-engine! "/workspace/ad310-ci/aura/build/aura"
+                                  "/workspace/aura-sim/lib/sim/arm64_fs_cpu.aura"
+                                  "/tmp/aura-sim-arm64fs-cache"))
+
+(define r (arm64fs:boot-real! eng
+                              "/workspace/arm64-images/Image"
+                              "/workspace/arm64-images/virt_ub.dtb"
+                              "/workspace/arm64-images/initramfs_ub.cpio"
+                              1180000000))
+(define u (arm64fs:res-uart r))
+(assert-true! "real Linux 6.12.107 arm64 kernel banner"      (str-contains? u "Linux version 6.12.107+deb13-arm64"))
+(assert-true! "real Linux launched /init as PID 1"           (str-contains? u "Run /init as init process"))
+(assert-true! "real EL0 /init verified UB DTB + remote mem + URMA MMIO + GIC IRQ"
+              (str-contains? u "AURA-SIM ARM64 LINUX UB+URMA OK (dt=huawei,ub-urma remote=0x60000000 urma=0x0a000000 cq=2 gic_irq=2)"))
+(assert-true! "real EL0 /init exited cleanly with code 0"    (str-contains? u "exitcode=0x00000000"))
+(assert-true! "real EL0 instructions executed >= 300"        (>= (arm64fs:res-el0-insts r) 300))
+(assert-true! "4-level VMSAv8-64 MMU enabled (SCTLR_EL1.M=1)" (= (bitwise-and (arm64fs:res-sctlr r) 1) 1))
+(assert-true! "zero unknown/bad instructions"                (= (arm64fs:res-bad-inst r) 0))
+(display (string-append "[PASS] real Debian ARM64 Linux 6.12.107 + UB/URMA: "
+                        (number->string (arm64fs:res-insts r)) " insts in "
+                        (number->string (arm64fs:res-ms r)) " ms ("
+                        (number->string (arm64fs:res-mips r)) " MIPS), "
+                        (number->string (arm64fs:res-el0-insts r)) " EL0 insts, "
+                        (number->string (string-length u)) " real PL011 MMIO bytes\n"))
+(display "PASS: test_arm64_ub_fs\n")

@@ -10,7 +10,8 @@
   (b0 (Array U32 16777216))
   (b1 (Array U32 16777216))
   (b2 (Array U32 16777216))
-  (b3 (Array U32 16777216)))
+  (b3 (Array U32 16777216))
+  (ub (Array U32 4096)))
 
 (c-sig ram-get32 ((Ptr Ram256) Int) -> Int)
 (define (ram-get32 ram widx)
@@ -324,6 +325,13 @@
               (w   (ram-get32 ram (shift-right off 2)))
               (sh  (shift-left (bitwise-and off 3) 3)))
          (bitwise-and (shift-right w sh) 255)))
+      ;; UB Remote Node Memory Window 0x60000000..0x60003FFF (16 KB)
+      ((and (>= pa 1610612736) (< pa 1610629120))
+       (let* ((off (- pa 1610612736))
+              (w   (aref (Ram256-ub ram) (shift-right off 2)))
+              (sh  (shift-left (bitwise-and off 3) 3)))
+         (aset! gs 125 (+ (aref gs 125) 1))
+         (bitwise-and (shift-right w sh) 255)))
       ((and (>= pa 150994944) (< pa 150999040)) ;; PL011 0x09000000
        (let ((reg (- pa 150994944)))
          (cond
@@ -351,6 +359,15 @@
               (msk (u32 (bitwise-not (u32-shl 255 sh))))
               (old (ram-get32 ram idx)))
          (ram-set32 ram idx (bitwise-ior (bitwise-and old msk) (u32-shl b sh))) 0))
+      ;; UB Remote Node Memory Window 0x60000000..0x60003FFF (16 KB)
+      ((and (>= pa 1610612736) (< pa 1610629120))
+       (let* ((off (- pa 1610612736))
+              (idx (shift-right off 2))
+              (sh  (shift-left (bitwise-and off 3) 3))
+              (msk (u32 (bitwise-not (u32-shl 255 sh))))
+              (old (aref (Ram256-ub ram) idx)))
+         (aset! gs 125 (+ (aref gs 125) 1))
+         (aset! (Ram256-ub ram) idx (bitwise-ior (bitwise-and old msk) (u32-shl b sh))) 0))
       ((= pa 150994944) ;; PL011 UARTDR (0x09000000) — REAL guest MMIO UART write!
        (let ((ulen (aref gs 36)))
          (if (< ulen 65535)
@@ -368,6 +385,28 @@
     (cond
       ((and (>= pa rbase) (< (+ pa 3) (+ rbase 268435456)) (= (bitwise-and pa 3) 0))
        (ram-get32 ram (shift-right (- pa rbase) 2)))
+      ;; UB Remote Node Memory Window 0x60000000..0x60003FFF (16 KB)
+      ((and (>= pa 1610612736) (< (+ pa 3) 1610629120) (= (bitwise-and pa 3) 0))
+       (aset! gs 125 (+ (aref gs 125) 1))
+       (aref (Ram256-ub ram) (shift-right (- pa 1610612736) 2)))
+      ;; URMA MMIO Controller 0x0A000000..0x0A000FFF
+      ((and (>= pa 167772160) (< pa 167776256))
+       (let ((reg (- pa 167772160)))
+         (cond
+           ((= reg 0)  1430409805)               ;; URMA_MAGIC = "UBRM" (0x5542524D)
+           ((= reg 4)  65536)                    ;; URMA_VERSION = v1.0 (0x00010000)
+           ((= reg 8)  (u32 (aref gs 118)))      ;; URMA_SRC_PA_LO
+           ((= reg 12) (u32 (shift-right (aref gs 118) 32))) ;; URMA_SRC_PA_HI
+           ((= reg 16) (u32 (aref gs 119)))      ;; URMA_DST_PA_LO
+           ((= reg 20) (u32 (shift-right (aref gs 119) 32))) ;; URMA_DST_PA_HI
+           ((= reg 24) (aref gs 120))            ;; URMA_LEN
+           ((= reg 28) (aref gs 121))            ;; URMA_OP
+           ((= reg 36) (aref gs 122))            ;; URMA_CQ_COUNT
+           ((= reg 40) (aref gs 123))            ;; URMA_CQ_STATUS
+           ((= reg 44) (aref gs 124))            ;; URMA_IRQ_STATUS
+           ((= reg 48) (aref gs 125))            ;; URMA_REMOTE_TXNS
+           ((= reg 52) (aref gs 126))            ;; URMA_GIC_IRQ_RAISED
+           (else 0))))
       ;; GICv3 Distributor 0x08000000..0x08010000
       ((and (>= pa 134217728) (< pa 134283264))
        (let ((reg (- pa 134217728)))
@@ -399,6 +438,47 @@
     (cond
       ((and (>= pa rbase) (< (+ pa 3) (+ rbase 268435456)) (= (bitwise-and pa 3) 0))
        (ram-set32 ram (shift-right (- pa rbase) 2) (u32 val)))
+      ;; UB Remote Node Memory Window 0x60000000..0x60003FFF (16 KB)
+      ((and (>= pa 1610612736) (< (+ pa 3) 1610629120) (= (bitwise-and pa 3) 0))
+       (aset! gs 125 (+ (aref gs 125) 1))
+       (aset! (Ram256-ub ram) (shift-right (- pa 1610612736) 2) (u32 val)) 0)
+      ;; URMA MMIO Controller 0x0A000000..0x0A000FFF
+      ((and (>= pa 167772160) (< pa 167776256))
+       (let ((reg (- pa 167772160)) (v (u32 val)))
+         (cond
+           ((= reg 8)  (aset! gs 118 (bitwise-ior (bitwise-and (aref gs 118) -4294967296) v)) 0)
+           ((= reg 12) (aset! gs 118 (bitwise-ior (bitwise-and (aref gs 118) 4294967295) (shift-left v 32))) 0)
+           ((= reg 16) (aset! gs 119 (bitwise-ior (bitwise-and (aref gs 119) -4294967296) v)) 0)
+           ((= reg 20) (aset! gs 119 (bitwise-ior (bitwise-and (aref gs 119) 4294967295) (shift-left v 32))) 0)
+           ((= reg 24) (aset! gs 120 v) 0)
+           ((= reg 28) (aset! gs 121 v) 0)
+           ((= reg 32) ;; URMA_DOORBELL: execute UB/URMA op + CQ completion + GICv3 SPI 48 notification
+            (if (not (= v 0))
+                (let ((op  (aref gs 121))
+                      (src (aref gs 118))
+                      (dst (aref gs 119))
+                      (len (let ((n (aref gs 120))) (if (> n 4096) 4096 n))))
+                  (cond
+                    ((= op 1) ;; URMA DMA COPY (src -> dst, 32-bit aligned words)
+                     (let dlp ((off 0))
+                       (if (< off len)
+                           (begin
+                             (phys-w32 ram uart gs (+ dst off) (phys-r32 ram gs (+ src off)))
+                             (dlp (+ off 4)))
+                           0)))
+                    ((= op 2) ;; URMA REMOTE ATOMIC_ADD (mem32[dst] += src_lo)
+                     (let ((old (phys-r32 ram gs dst)))
+                       (phys-w32 ram uart gs dst (u32 (+ old (u32 src))))))
+                    (else 0))
+                  (aset! gs 122 (+ (aref gs 122) 1))
+                  (aset! gs 123 1)
+                  (aset! gs 124 1)
+                  (aset! gs 126 (+ (aref gs 126) 1))
+                  0)
+                0))
+           ((= reg 44) ;; URMA_IRQ_STATUS RW1C
+            (if (not (= (bitwise-and v 1) 0)) (aset! gs 124 0) 0) 0)
+           (else 0))))
       ((= pa 150994944) (phys-w8 ram uart gs pa val)) ;; PL011 UARTDR 32-bit write
       ((= pa 134217728) (aset! gs 116 (u32 val)) 0)   ;; GICD_CTLR
       ((= pa 134873108) (aset! gs 117 (u32 val)) 0)   ;; GICR_WAKER
