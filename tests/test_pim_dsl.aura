@@ -1,0 +1,52 @@
+;; tests/test_pim_dsl.aura — Unit tests & decode throughput benchmark for defpim-cmd DSL
+(require "lib/sim/test" all:)
+(require "lib/sim/pim_dsl" all:)
+
+(test:begin "test_pim_dsl")
+
+;; 1. Encode/decode round-trip + constraint & scope validation on baseline commands
+(test:case "Baseline PIM commands encode, decode, constraint check, and scope validation" (lambda ()
+  (let* ((w (pim-dsl:encode 'pim-vmac '((bank . 3) (dst . 1) (src1 . 2) (src2 . 4) (len . 16))))
+         (d (pim-dsl:decode w)))
+    (test:assert-eq (pim-dsl:decoded-name d) 'pim-vmac "decoded pim-vmac")
+    (test:assert-eq (pim-dsl:operand d 'bank) 3 "bank=3")
+    (test:assert-eq (pim-dsl:operand d 'len) 16 "len=16")
+    (test:assert-eq (pim-dsl:validate d 'bank) #t "valid on bank PIM")
+    (test:assert-eq (pim-dsl:validate d 'channel) #t "valid on channel PIM"))
+  ;; Constraint failure: len=0 must fail decode
+  (let ((w-bad (pim-dsl:encode 'pim-vmac '((bank . 0) (dst . 0) (src1 . 0) (src2 . 0) (len . 0)))))
+    (test:assert-eq (pim-dsl:decode w-bad) #f "len=0 rejected by constraint"))
+  ;; Scope validation: pim-wram-mac is channel-only
+  (let* ((w-ch (pim-dsl:encode 'pim-wram-mac '((ch . 1) (a . 0) (b . 32) (len . 64))))
+         (d-ch (pim-dsl:decode w-ch)))
+    (test:assert-eq (pim-dsl:validate d-ch 'channel) #t "wram-mac valid on channel")
+    (test:assert-eq (pim-dsl:validate d-ch 'bank) #f "wram-mac rejected on bank"))))
+
+;; 2. Adding a brand-new PIM command requires ONLY a declarative (defpim-cmd ...) form
+(test:case "Adding a new PIM command (pim-saxpy) via defpim-cmd alone + overlap rejection" (lambda ()
+  (defpim-cmd pim-saxpy ((63 6) (bank 4) (alpha 6) (dst 3) (src 3) (len 10)) 'bank 5 pim-exec-saxpy
+    (lambda (ops) (> (cdr (assq 'len ops)) 0)))
+  (let* ((w (pim-dsl:encode 'pim-saxpy '((bank . 5) (alpha . 7) (dst . 2) (src . 1) (len . 32))))
+         (d (pim-dsl:decode w)))
+    (test:assert-eq (pim-dsl:decoded-name d) 'pim-saxpy "new pim-saxpy decoded")
+    (test:assert-eq (pim-dsl:operand d 'alpha) 7 "alpha=7")
+    (test:assert-eq (pim-dsl:operand d 'len) 32 "len=32")
+    (test:assert-eq (pim-dsl:decoded-latency d) 5 "latency=5"))
+  ;; Overlapping encoding must be rejected at registration time
+  (test:assert-error "overlapping opcode rejected"
+    (lambda ()
+      (pim-dsl:register! 'pim-collide '((63 6) (0 26)) 'bank 1 'bad)))))
+
+;; 3. Decode throughput micro-benchmark (1,000 decodes)
+(test:case "PIM DSL decode throughput micro-benchmark" (lambda ()
+  (let* ((w (pim-dsl:encode 'pim-vmac '((bank . 2) (dst . 0) (src1 . 1) (src2 . 2) (len . 16))))
+         (t0 (current-time-ms)))
+    (let loop ((i 0))
+      (if (< i 1000)
+          (begin (pim-dsl:decode w) (loop (+ i 1)))
+          (let* ((dt (max 1 (- (current-time-ms) t0)))
+                 (ops-s (quotient (* 1000 1000) dt)))
+            (display (list 'BENCH_PIM_DSL 'cmds (length (pim-dsl:list-cmds)) 'decodes 1000 'ms dt 'decodes/s ops-s))
+            (newline)))))))
+
+(test:finish)

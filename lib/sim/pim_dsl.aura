@@ -1,0 +1,168 @@
+;; lib/sim/pim_dsl.aura — Declarative PIM Command & Instruction DSL (defpim-cmd)
+;;
+;; Shares the bit-field encoding, mask/pattern compilation, precomputed field extractors,
+;; and constraint checking design with lib/sim/isa.aura (AArch64 ISA DSL).
+;; Adding a new PIM command requires only a declarative (defpim-cmd ...) form.
+;; Pure Aura, zero third-party deps.
+
+(require "lib/sim/isa" all:)
+
+(export sim:pim-dsl-module-info
+        defpim-cmd
+        pim-dsl:register! pim-dsl:reset! pim-dsl:list-cmds pim-dsl:lookup
+        pim-dsl:encode pim-dsl:decode pim-dsl:validate
+        pim-dsl:decoded-name pim-dsl:decoded-scope pim-dsl:decoded-latency
+        pim-dsl:decoded-semantics pim-dsl:decoded-operands pim-dsl:operand)
+
+(define (sim:pim-dsl-module-info)
+  (list "pim_dsl" "declarative PIM command & instruction DSL (defpim-cmd) sharing ISA encoding mechanism"))
+
+;; Registry: list of #(name mask pattern fields-vec scope latency semantics constraint-fn)
+(define *pim-cmd-table* '())
+(define *pim-cmd-by-name* (make-hash))
+
+(define (pim-dsl:reset!)
+  (set! *pim-cmd-table* '())
+  (set! *pim-cmd-by-name* (make-hash))
+  #t)
+
+(define (pim-dsl:list-cmds)
+  (map (lambda (e) (vector-ref e 0)) *pim-cmd-table*))
+
+(define (pim-dsl:lookup name)
+  (hash-ref *pim-cmd-by-name* name #f))
+
+;; Compile encoding spec list ((bitstr-or-sym width) ...) into #(mask pattern fields-vec)
+;; Enforces exact 32-bit total width.
+(define (compile-pim-encoding enc-spec)
+  (let loop ((xs enc-spec) (bit-pos 32) (mask 0) (pat 0) (fields '()))
+    (if (null? xs)
+        (if (not (= bit-pos 0))
+            (error (string-append "defpim-cmd: encoding width must equal 32 bits (remaining "
+                                  (number->string bit-pos) ")"))
+            (vector mask pat (list->vector (reverse fields))))
+        (let* ((item (car xs))
+               (tok (car item))
+               (w (cadr item))
+               (shift (- bit-pos w))
+               (fmask (- (arithmetic-shift 1 w) 1)))
+          (if (< shift 0)
+              (error "defpim-cmd: encoding exceeds 32 bits")
+              (if (number? tok)
+                  ;; Fixed bit literal (passed as integer value for w bits)
+                  (loop (cdr xs) shift
+                        (bitwise-ior mask (arithmetic-shift fmask shift))
+                        (bitwise-ior pat  (arithmetic-shift (bitwise-and tok fmask) shift))
+                        fields)
+                  ;; Named operand field: #(name neg-shift fmask shift width)
+                  (loop (cdr xs) shift mask pat
+                        (cons (vector tok (- shift) fmask shift w) fields))))))))
+
+;; Check for ambiguous encoding overlap between two fixed (mask, pat) pairs
+(define (encodings-overlap? m1 p1 m2 p2)
+  (let ((common (bitwise-and m1 m2)))
+    (= (bitwise-and p1 common) (bitwise-and p2 common))))
+
+(define (pim-dsl:register! name enc-spec scope latency semantics . args)
+  (let* ((cfn (if (null? args) #f (car args)))
+         (comp (compile-pim-encoding enc-spec))
+         (mask (vector-ref comp 0))
+         (pat  (vector-ref comp 1))
+         (fvec (vector-ref comp 2)))
+    ;; Reject duplicate name or overlapping bit encoding
+    (if (hash-has-key? *pim-cmd-by-name* name)
+        (error (string-append "defpim-cmd: duplicate command " (symbol->string name)))
+        #t)
+    (let chk ((xs *pim-cmd-table*))
+      (if (null? xs)
+          #t
+          (let ((e (car xs)))
+            (if (encodings-overlap? mask pat (vector-ref e 1) (vector-ref e 2))
+                (error (string-append "defpim-cmd: encoding overlap between "
+                                      (symbol->string name) " and " (symbol->string (vector-ref e 0))))
+                (chk (cdr xs))))))
+    (let ((entry (vector name mask pat fvec scope latency semantics cfn)))
+      (set! *pim-cmd-table* (append *pim-cmd-table* (list entry)))
+      (hash-set! *pim-cmd-by-name* name entry)
+      entry)))
+
+;; Declarative macro form:
+;;   (defpim-cmd name enc-list scope latency semantics [constraint-fn])
+(defmacro (defpim-cmd name enc scope lat sem . rest)
+  (if (null? rest)
+      (list 'pim-dsl:register! (list 'quote name) (list 'quote enc) scope lat (list 'quote sem))
+      (list 'pim-dsl:register! (list 'quote name) (list 'quote enc) scope lat (list 'quote sem) (car rest))))
+
+;; Encode a named PIM command + operand alist into a 32-bit command word
+(define (pim-dsl:encode name operands)
+  (let ((e (hash-ref *pim-cmd-by-name* name #f)))
+    (if (not e)
+        (error (string-append "pim-dsl:encode: unknown command " (symbol->string name)))
+        (let* ((pat (vector-ref e 2))
+               (fvec (vector-ref e 3))
+               (n (vector-length fvec)))
+          (let loop ((i 0) (w pat))
+            (if (>= i n)
+                w
+                (let* ((f (vector-ref fvec i))
+                       (fname (vector-ref f 0))
+                       (fmask (vector-ref f 2))
+                       (sh    (vector-ref f 3))
+                       (p     (assq fname operands))
+                       (val   (if p (cdr p) 0)))
+                  (if (or (< val 0) (> val fmask))
+                      (error (string-append "pim-dsl:encode: operand out of range: " (symbol->string fname)))
+                      (loop (+ i 1) (bitwise-ior w (arithmetic-shift val sh)))))))))))
+
+;; Decode a 32-bit command word into #(name scope latency semantics operands-alist) or #f
+(define (pim-dsl:decode word)
+  (let loop ((xs *pim-cmd-table*))
+    (if (null? xs)
+        #f
+        (let* ((e (car xs))
+               (m (vector-ref e 1))
+               (p (vector-ref e 2)))
+          (if (= (bitwise-and word m) p)
+              (let* ((fvec (vector-ref e 3))
+                     (n (vector-length fvec))
+                     (ops (let ex ((i (- n 1)) (acc '()))
+                            (if (< i 0) acc
+                                (let* ((f (vector-ref fvec i))
+                                       (v (bitwise-and (arithmetic-shift word (vector-ref f 1)) (vector-ref f 2))))
+                                  (ex (- i 1) (cons (cons (vector-ref f 0) v) acc))))))
+                     (cfn (vector-ref e 7)))
+                (if (and cfn (not (cfn ops)))
+                    #f
+                    (vector (vector-ref e 0) (vector-ref e 4) (vector-ref e 5) (vector-ref e 6) ops)))
+              (loop (cdr xs)))))))
+
+(define (pim-dsl:decoded-name d)      (vector-ref d 0))
+(define (pim-dsl:decoded-scope d)     (vector-ref d 1))
+(define (pim-dsl:decoded-latency d)   (vector-ref d 2))
+(define (pim-dsl:decoded-semantics d) (vector-ref d 3))
+(define (pim-dsl:decoded-operands d)  (vector-ref d 4))
+(define (pim-dsl:operand d k)
+  (let ((p (assq k (vector-ref d 4))))
+    (if p (cdr p) #f)))
+
+;; Validate decoded command against target PIM unit scope ('bank or 'channel)
+(define (pim-dsl:validate decoded unit-kind)
+  (if (not decoded)
+      #f
+      (let ((sc (pim-dsl:decoded-scope decoded)))
+        (or (eq? sc 'both) (eq? sc unit-kind)))))
+
+;; ── Baseline PIM Command Set (opcode[31:26] = 0x38..0x3E in custom space) ──
+;; Format: [op6:6][bank:4][dst:4][src1:4][src2:4][len:10]
+(defpim-cmd pim-nop      ((56 6) (0 26))                                       'both    1 pim-exec-nop)
+(defpim-cmd pim-reset    ((57 6) (bank 4) (0 22))                              'both    1 pim-exec-reset)
+(defpim-cmd pim-vadd     ((58 6) (bank 4) (dst 4) (src1 4) (src2 4) (len 10))  'both    4 pim-exec-vadd
+  (lambda (ops) (> (cdr (assq 'len ops)) 0)))
+(defpim-cmd pim-vmul     ((59 6) (bank 4) (dst 4) (src1 4) (src2 4) (len 10))  'both    4 pim-exec-vmul
+  (lambda (ops) (> (cdr (assq 'len ops)) 0)))
+(defpim-cmd pim-vmac     ((60 6) (bank 4) (dst 4) (src1 4) (src2 4) (len 10))  'both    4 pim-exec-vmac
+  (lambda (ops) (> (cdr (assq 'len ops)) 0)))
+(defpim-cmd pim-vrelu    ((61 6) (bank 4) (dst 4) (src1 4) (0 4)    (len 10))  'both    3 pim-exec-vrelu
+  (lambda (ops) (> (cdr (assq 'len ops)) 0)))
+(defpim-cmd pim-wram-mac ((62 6) (ch 4)   (a 6)   (b 6)             (len 10))  'channel 6 pim-exec-wram-mac
+  (lambda (ops) (> (cdr (assq 'len ops)) 0)))
