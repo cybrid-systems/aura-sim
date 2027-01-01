@@ -1,5 +1,218 @@
-;; lib/sim/pim.aura — PIM units and command interface
-(export sim:pim-module-info)
+;; lib/sim/pim.aura — PIM Unit Component Model (Bank-Level HBM-PIM & Channel-Level UPMEM) over aura bus
+;;
+;; Pure Aura, modular on lib/sim/bus.aura & lib/sim/kernel.aura, zero third-party deps.
+;; Features:
+;;   - Bank-level PIM unit (HBM-PIM style): attached to a DRAM bank, local GRF/SRF vector regs,
+;;     mutual exclusion & timing conflict arbitration with normal DRAM accesses on the same bank
+;;   - Channel-level PIM unit (UPMEM DPU style): attached to a DRAM channel with local WRAM scratchpad
+;;     and vector/MAC compute pipeline
+;;   - Typed 'cmd slave port on lib/sim/bus.aura (bus:make-port ... 'cmd)
+;;   - Detailed timing, conflict stall, op count, and internal data-movement statistics.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+
+(export sim:pim-module-info
+        pim:make-bank-unit pim:make-channel-unit
+        pim:kind pim:id pim:bank-id pim:channel-id pim:cmd-port
+        pim:state pim:busy-until pim:wram pim:grf-a pim:grf-b pim:acc
+        pim:set-grf-a! pim:set-grf-b! pim:wram-write! pim:wram-read
+        pim:register-normal-mem-access! pim:normal-access-ready-tick
+        pim:submit-cmd! pim:stats)
 
 (define (sim:pim-module-info)
-  (list "pim" "PIM units and command interface"))
+  (list "pim" "bank-level (HBM-PIM) and channel-level (UPMEM) PIM unit models over aura bus"))
+
+;; ── PIM Unit Vector (16 slots) ──
+;;  0: 'pim-unit
+;;  1: kind ('bank | 'channel)
+;;  2: id (int)
+;;  3: channel-id (int)
+;;  4: bank-id (int, -1 for channel-level)
+;;  5: cmd-port (aura bus slave port, kind='cmd)
+;;  6: grf-a (vector of floats/ints, len 16)
+;;  7: grf-b (vector of floats/ints, len 16)
+;;  8: acc (number, scalar accumulator / SRF)
+;;  9: wram (vector of numbers for channel-level local SRAM, #f for bank-level)
+;; 10: busy-until (tick int)
+;; 11: bank-normal-busy-until (tick int: latest normal DRAM access completion on same bank/channel)
+;; 12: op-lat (base cycles per PIM command)
+;; 13: stats #(cmds mac-ops busy-cycles conflict-stalls internal-bytes local-bytes normal-stalls)
+;; 14: last-result (number or vector)
+;; 15: custom-exec-fn (#f or (lambda (unit op args) -> (cons lat result)))
+
+(define (pim-inc-stat! u idx delta)
+  (let ((st (vector-ref u 13)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+(define (pim-exec-builtin! u cmd)
+  ;; cmd = (op . args)
+  ;; Builtin ops:
+  ;;   '(vadd len)           -> elementwise grf-a[i] + grf-b[i] into grf-a
+  ;;   '(vmul len)           -> elementwise grf-a[i] * grf-b[i] into grf-a
+  ;;   '(vmac len)           -> dot product sum(grf-a[i] * grf-b[i]) added to acc
+  ;;   '(vrelu len)          -> max(0, grf-a[i])
+  ;;   '(wram-mac a b len)   -> dot product over channel WRAM slices [a..a+len) * [b..b+len)
+  ;;   '(reset-acc)          -> acc = 0
+  (let* ((op (car cmd))
+         (args (cdr cmd))
+         (ga (vector-ref u 6))
+         (gb (vector-ref u 7))
+         (base-lat (vector-ref u 12)))
+    (cond
+      ((eq? op 'reset-acc)
+       (vector-set! u 8 0)
+       (cons 1 0))
+      ((eq? op 'vadd)
+       (let ((n (min (vector-length ga) (car args))))
+         (let loop ((i 0))
+           (if (< i n)
+               (begin (vector-set! ga i (+ (vector-ref ga i) (vector-ref gb i))) (loop (+ i 1)))
+               (begin
+                 (pim-inc-stat! u 1 n)
+                 (pim-inc-stat! u 4 (* n 12)) ;; 2 reads + 1 write of 4B internal
+                 (cons (+ base-lat (quotient (+ n 3) 4)) (vector-ref ga 0)))))))
+      ((eq? op 'vmul)
+       (let ((n (min (vector-length ga) (car args))))
+         (let loop ((i 0))
+           (if (< i n)
+               (begin (vector-set! ga i (* (vector-ref ga i) (vector-ref gb i))) (loop (+ i 1)))
+               (begin
+                 (pim-inc-stat! u 1 n)
+                 (pim-inc-stat! u 4 (* n 12))
+                 (cons (+ base-lat (quotient (+ n 3) 4)) (vector-ref ga 0)))))))
+      ((eq? op 'vmac)
+       (let ((n (min (vector-length ga) (car args))))
+         (let loop ((i 0) (acc (vector-ref u 8)))
+           (if (< i n)
+               (loop (+ i 1) (+ acc (* (vector-ref ga i) (vector-ref gb i))))
+               (begin
+                 (vector-set! u 8 acc)
+                 (pim-inc-stat! u 1 n)
+                 (pim-inc-stat! u 4 (* n 8))
+                 (cons (+ base-lat (quotient (+ n 3) 4)) acc))))))
+      ((eq? op 'vrelu)
+       (let ((n (min (vector-length ga) (car args))))
+         (let loop ((i 0))
+           (if (< i n)
+               (let ((v (vector-ref ga i)))
+                 (if (< v 0) (vector-set! ga i 0) #f)
+                 (loop (+ i 1)))
+               (begin
+                 (pim-inc-stat! u 1 n)
+                 (pim-inc-stat! u 4 (* n 8))
+                 (cons (+ base-lat 1) (vector-ref ga 0)))))))
+      ((eq? op 'wram-mac)
+       (let ((wram (vector-ref u 9))
+             (a (car args)) (b (cadr args)) (n (caddr args)))
+         (if (not wram)
+             (error "pim: wram-mac requires a channel-level PIM unit with local WRAM")
+             (let loop ((i 0) (acc (vector-ref u 8)))
+               (if (< i n)
+                   (loop (+ i 1) (+ acc (* (vector-ref wram (+ a i)) (vector-ref wram (+ b i)))))
+                   (begin
+                     (vector-set! u 8 acc)
+                     (pim-inc-stat! u 1 n)
+                     (pim-inc-stat! u 5 (* n 8))
+                     (cons (+ base-lat (quotient (+ n 7) 8)) acc)))))))
+      (else
+       (let ((cfn (vector-ref u 15)))
+         (if cfn
+             (cfn u op args)
+             (error (string-append "pim: unknown command " (symbol->string op)))))))))
+
+(define (pim-make-common kind id ch-id bank-id vec-len wram-words op-lat)
+  (let* ((name (string-append "pim." (symbol->string kind) "." (number->string id)))
+         (port (bus:make-port name 'slave 'cmd 64 64 1 #f))
+         (u (vector 'pim-unit kind id ch-id bank-id port
+                    (make-vector vec-len 0)
+                    (make-vector vec-len 0)
+                    0
+                    (if (> wram-words 0) (make-vector wram-words 0) #f)
+                    0 0 op-lat (make-vector 7 0) 0 #f)))
+    ;; Install typed 'cmd port handler on aura bus
+    (port:set-handler! port
+      (lambda (tick txn)
+        (let* ((cmd (txn:payload txn))
+               (unit-free (vector-ref u 10))
+               (norm-free (vector-ref u 11))
+               (start-tick (max tick (max unit-free norm-free)))
+               (conflict-stall (max 0 (- norm-free (max tick unit-free))))
+               (res-pair (pim-exec-builtin! u cmd))
+               (lat (car res-pair))
+               (val (cdr res-pair))
+               (done-tick (+ start-tick lat)))
+          (vector-set! u 10 done-tick)
+          (vector-set! u 14 val)
+          (pim-inc-stat! u 0 1)
+          (pim-inc-stat! u 2 lat)
+          (if (> conflict-stall 0) (pim-inc-stat! u 3 conflict-stall) #f)
+          ;; Schedule response at exact completion tick
+          (let ((delay (max 1 (- done-tick tick)))
+                (hid (sim:register-handler!
+                       (lambda (t ev)
+                         (bus:respond! port txn (vector 'pim-done val done-tick conflict-stall) 'pim-resp)))))
+            (sim:schedule delay hid #t)))))
+    u))
+
+;; Bank-level PIM (HBM-PIM style: 16-lane GRF, fast bank-internal 4-cycle base op)
+(define (pim:make-bank-unit id ch-id bank-id . args)
+  (let ((vec-len (if (>= (length args) 1) (car args) 16))
+        (op-lat  (if (>= (length args) 2) (cadr args) 4)))
+    (pim-make-common 'bank id ch-id bank-id vec-len 0 op-lat)))
+
+;; Channel-level PIM (UPMEM style: local WRAM scratchpad + MAC pipeline)
+(define (pim:make-channel-unit id ch-id . args)
+  (let ((wram-words (if (>= (length args) 1) (car args) 1024))
+        (op-lat     (if (>= (length args) 2) (cadr args) 6)))
+    (pim-make-common 'channel id ch-id -1 16 wram-words op-lat)))
+
+(define (pim:kind u)       (vector-ref u 1))
+(define (pim:id u)         (vector-ref u 2))
+(define (pim:channel-id u) (vector-ref u 3))
+(define (pim:bank-id u)    (vector-ref u 4))
+(define (pim:cmd-port u)   (vector-ref u 5))
+(define (pim:grf-a u)      (vector-ref u 6))
+(define (pim:grf-b u)      (vector-ref u 7))
+(define (pim:acc u)        (vector-ref u 8))
+(define (pim:wram u)       (vector-ref u 9))
+(define (pim:busy-until u) (vector-ref u 10))
+(define (pim:state u)      (if (< (sim:now) (vector-ref u 10)) 'busy 'idle))
+
+(define (pim:set-grf-a! u idx val) (vector-set! (vector-ref u 6) idx val))
+(define (pim:set-grf-b! u idx val) (vector-set! (vector-ref u 7) idx val))
+(define (pim:wram-write! u idx val) (vector-set! (vector-ref u 9) idx val))
+(define (pim:wram-read u idx)       (vector-ref (vector-ref u 9) idx))
+
+;; Bank/channel timing arbitration with normal DRAM accesses:
+;; 1) Record a normal DRAM access finishing at end-tick (stalls subsequent PIM ops if overlapping)
+(define (pim:register-normal-mem-access! u start-tick dur)
+  (let* ((pim-busy (vector-ref u 10))
+         (actual-start (max start-tick pim-busy))
+         (stall (- actual-start start-tick))
+         (end-tick (+ actual-start dur)))
+    (if (> stall 0) (pim-inc-stat! u 6 stall) #f)
+    (if (> end-tick (vector-ref u 11)) (vector-set! u 11 end-tick) #f)
+    (vector actual-start end-tick stall)))
+
+(define (pim:normal-access-ready-tick u req-tick)
+  (max req-tick (vector-ref u 10)))
+
+;; Convenience helper: send a command from a master 'cmd port over aura bus and wait for response
+(define (pim:submit-cmd! master-port unit cmd)
+  (let ((txn (bus:make-txn 'pim-cmd 0 8 "host" (port:name (pim:cmd-port unit)) 0 cmd 'pim)))
+    (bus:send! master-port txn)
+    txn))
+
+(define (pim:stats u)
+  (let ((st (vector-ref u 13)))
+    (list (cons 'kind             (vector-ref u 1))
+          (cons 'id               (vector-ref u 2))
+          (cons 'cmds             (vector-ref st 0))
+          (cons 'mac-ops          (vector-ref st 1))
+          (cons 'busy-cycles      (vector-ref st 2))
+          (cons 'conflict-stalls  (vector-ref st 3))
+          (cons 'internal-bytes   (vector-ref st 4))
+          (cons 'local-bytes      (vector-ref st 5))
+          (cons 'normal-stalls    (vector-ref st 6))
+          (cons 'acc              (vector-ref u 8)))))

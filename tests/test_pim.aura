@@ -1,0 +1,62 @@
+;; tests/test_pim.aura — Tests & timing benchmarks for bank-level (HBM-PIM) and channel-level (UPMEM) PIM units
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/pim" all:)
+
+(test:begin "test_pim")
+
+;; 1. Bank-level PIM (HBM-PIM): vmac over typed 'cmd aura bus port + bank conflict arbitration with normal DRAM access
+(test:case "Bank-level PIM (HBM-PIM) vmac over aura bus and bank-conflict timing arbitration" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((bank-pim (pim:make-bank-unit 0 0 0 16 4))
+         (resp-box (vector #f))
+         (host-cmd (bus:make-port "host.cmd0" 'master 'cmd 64 64 1
+                     (lambda (t x) (vector-set! resp-box 0 (txn:payload x))))))
+    (bus:connect host-cmd (pim:cmd-port bank-pim) 2 64)
+    ;; Load GRF-A = [1..16], GRF-B = [2,2,...,2] -> dot product = 2 * (16*17/2) = 272
+    (let loop ((i 0))
+      (if (< i 16)
+          (begin (pim:set-grf-a! bank-pim i (+ i 1))
+                 (pim:set-grf-b! bank-pim i 2)
+                 (loop (+ i 1)))
+          #t))
+    ;; Register a normal DRAM access occupying bank 0 from tick 0..20
+    (let ((na0 (pim:register-normal-mem-access! bank-pim 0 20)))
+      (test:assert-eq (vector-ref na0 2) 0 "normal access 0 uncontested"))
+    ;; Submit PIM vmac at tick 0 -> arrives at tick 2, must stall until tick 20 (conflict stall = 18)!
+    (pim:submit-cmd! host-cmd bank-pim '(vmac 16))
+    (sim:run 100)
+    (let ((r (vector-ref resp-box 0)))
+      (test:assert-eq (vector-ref r 0) 'pim-done "PIM completed")
+      (test:assert-eq (vector-ref r 1) 272 "dot product = 272")
+      (test:assert-eq (vector-ref r 2) 28 "done at tick 20 + 8 = 28")
+      (test:assert-eq (vector-ref r 3) 17 "stalled 17 cycles for normal DRAM access (arrived at tick 3)"))
+    ;; Normal DRAM access arriving at tick 22 while PIM is busy until 28 must stall 6 cycles!
+    (let ((na1 (pim:register-normal-mem-access! bank-pim 22 10)))
+      (test:assert-eq (vector-ref na1 0) 28 "normal access delayed to tick 28")
+      (test:assert-eq (vector-ref na1 2) 6 "normal access stalled 6 cycles behind PIM"))
+    (display (list 'BENCH_PIM_BANK (pim:stats bank-pim))) (newline))))
+
+;; 2. Channel-level PIM (UPMEM): local WRAM dot product across 64 elements
+(test:case "Channel-level PIM (UPMEM) local WRAM dot product over aura bus" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((ch-pim (pim:make-channel-unit 0 0 256 6))
+         (resp-box (vector #f))
+         (host-cmd (bus:make-port "host.cmd1" 'master 'cmd 64 64 1
+                     (lambda (t x) (vector-set! resp-box 0 (txn:payload x))))))
+    (bus:connect host-cmd (pim:cmd-port ch-pim) 3 64)
+    ;; WRAM[0..63] = 3, WRAM[64..127] = 5 -> dot product = 64 * 15 = 960
+    (let loop ((i 0))
+      (if (< i 64)
+          (begin (pim:wram-write! ch-pim i 3)
+                 (pim:wram-write! ch-pim (+ 64 i) 5)
+                 (loop (+ i 1)))
+          #t))
+    (pim:submit-cmd! host-cmd ch-pim '(wram-mac 0 64 64))
+    (sim:run 100)
+    (let ((r (vector-ref resp-box 0)))
+      (test:assert-eq (vector-ref r 1) 960 "WRAM 64-elem MAC = 960")
+      (display (list 'BENCH_PIM_CHANNEL (pim:stats ch-pim))) (newline)))))
+
+(test:finish)
