@@ -1,0 +1,30 @@
+;; tests/test_rsi_opt.aura — Verify #82 Stdlib RSI Self-Optimization Stack with Held-Out Validation
+(require "lib/sim/test" all:)
+(require "lib/sim/rsi_opt" all:)
+
+(test:begin "test_rsi_opt")
+
+(test:case "rsi-proposer-gate-lifecycle-hotswap-and-holdout"
+  (lambda ()
+    (let* ((n 12000)
+           (train-addrs   (make-vector n 0))
+           (holdout-addrs (make-vector n 0)))
+      (let lp ((i 0))
+        (if (< i n)
+            (begin
+              (vector-set! train-addrs   i (* (remainder (* i 17) 96) 64))
+              (vector-set! holdout-addrs i (* (remainder (* i 31) 112) 64))
+              (lp (+ i 1)))
+            #t))
+      (let ((r (rsi:run-loop! train-addrs holdout-addrs n)))
+        (test:assert-true (cdr (assq 'disjoint r)) "Train and holdout tasks strictly disjoint")
+        (test:assert-true (cdr (assq 'boundary-safe r)) "Evaluator and holdout boundary protected")
+        (test:assert-true (cdr (assq 'bad-rejected r)) "Broken candidate rejected (ROLLBACK) by std/gate")
+        (test:assert-true (cdr (assq 'fast-kept-train r)) "Fast unrolled candidate KEPT on train by std/gate")
+        (test:assert-true (cdr (assq 'fast-kept-holdout r)) "Fast unrolled candidate KEPT on held-out workload by std/gate")
+        (test:assert-true (cdr (assq 'holdout-lockstep-exact r)) "Held-out lockstep exact (0 mismatches)")
+        (test:assert-true (cdr (assq 'holdout-crc-exact r)) "Held-out CoreMark CRC16 exact")
+        (display (cons 'BENCH_RSI_OPT r))
+        (newline)))))
+
+(test:finish)
