@@ -1,51 +1,112 @@
-;; tests/test_isa.aura — A64 指令描述 DSL 与生成译码器
+;; tests/test_isa.aura — AArch64 ISA description DSL & generated decoder tests
 (require "lib/sim/test" all:)
 (require "lib/sim/isa" all:)
 
-(test:begin "isa")
-
-(define (decode-name w)
-  (let ((d (isa:decode w)))
+(define (decode-name word)
+  (let ((d (isa:decode word)))
     (if d (isa:decoded-name d) 'none)))
 
-(test:case "descriptions-generate-decoder"
+(test:begin "isa")
+
+(test:case "isa:baseline-count"
   (lambda ()
-    (test:assert-true (> (isa:instruction-count) 30) "A64 descriptions registered")
+    (test:assert-true (>= (isa:instruction-count) 200) "baseline A64 has >= 200 descriptions")
     (test:assert-eq 'a64 (isa:current-isa) "default ISA is a64")))
 
-(test:case "decode-known-encodings"
+(test:case "isa:decode-integer-and-branch"
   (lambda ()
-    ;; Encodings assembled by clang -target aarch64 and checked with capstone.
+    ;; add x0, x1, x2 (0x8b020020)
     (test:assert-eq 'add-shifted-reg (decode-name 2332164128) "add x0, x1, x2")
+    ;; sub x0, x1, x2 (0xcb020020)
     (test:assert-eq 'sub-shifted-reg (decode-name 3405905952) "sub x0, x1, x2")
-    (test:assert-eq 'orr-shifted-reg (decode-name 2852193248) "mov x0, x1 is orr alias")
+    ;; orr x0, xzr, x1 / mov x0, x1 (0xaa0103e0)
+    (test:assert-eq 'orr-shifted-reg (decode-name 2852193248) "orr/mov x0, x1")
+    ;; add x0, x1, #5 (0x91001420)
     (test:assert-eq 'add-imm (decode-name 2432701472) "add x0, x1, #5")
+    ;; movz x0, #0x1234 (0xd2824680)
     (test:assert-eq 'movz (decode-name 3531753088) "movz x0, #0x1234")
-    (test:assert-eq 'b (decode-name 335544324) "b")
-    (test:assert-eq 'bl (decode-name 2483027976) "bl")
-    (test:assert-eq 'b-cond (decode-name 1409286208) "b.eq")
+    ;; adr x0, #0 (0x10000000)
+    (test:assert-eq 'adr (decode-name 268435456) "adr x0, #0")
+    ;; adrp x1, #0 (0x90000001)
+    (test:assert-eq 'adrp (decode-name 2415919105) "adrp x1, #0")
+    ;; b +16 (0x14000004)
+    (test:assert-eq 'b (decode-name 335544324) "b +16")
+    ;; bl +32 (0x94000008)
+    (test:assert-eq 'bl (decode-name 2483027976) "bl +32")
+    ;; b.eq +8 (0x54000040)
+    (test:assert-eq 'b-cond (decode-name 1409286208) "b.eq +8")
+    ;; ret (0xd65f03c0)
     (test:assert-eq 'ret (decode-name 3596551104) "ret")
-    (test:assert-eq 'ldr-imm-uoff (decode-name 4181721120) "ldr x0, [x1]")
-    (test:assert-eq 'ldp-signed (decode-name 2839611360) "ldp x0, x1, [sp, #16]")
-    (test:assert-eq 'stp-pre (decode-name 2847898621) "stp x29, x30, [sp, #-16]!")
-    (test:assert-eq 'madd (decode-name 2600631328) "mul x0, x1, x2")
+    ;; mul x0, x1, x2 (madd x0, x1, x2, xzr = 0x9b027c20)
+    (test:assert-eq 'madd (decode-name 2600631328) "mul/madd")
+    ;; svc #0 (0xd4000001)
     (test:assert-eq 'svc (decode-name 3556769793) "svc #0")
-    (test:assert-eq 'nop (decode-name 3573751839) "nop")
-    (test:assert-eq 'adr (decode-name 268435456) "adr x0")
-    (test:assert-eq 'adrp (decode-name 2415919105) "adrp x1")))
+    ;; nop (0xd503201f)
+    (test:assert-eq 'nop (decode-name 3573751839) "nop")))
 
-(test:case "decode-operands"
+(test:case "isa:decode-load-store-atomic-fp"
   (lambda ()
+    ;; ldr x0, [x1] (0xf9400020)
+    (test:assert-eq 'ldr-imm-uoff (decode-name 4181721120) "ldr x0, [x1]")
+    ;; ldp x0, x1, [sp, #16] (0xa94107e0)
+    (test:assert-eq 'ldp-signed (decode-name 2839611360) "ldp x0, x1, [sp, #16]")
+    ;; stp x29, x30, [sp, #-16]! (0xa9bf7bfd)
+    (test:assert-eq 'stp-pre (decode-name 2847898621) "stp x29, x30, [sp, #-16]!")
+    ;; ldxr x0, [x1] (0xc85f7c20)
+    (test:assert-eq 'ldxr (decode-name 3361700896) "ldxr x0, [x1]")
+    ;; cas x0, x1, [x2] (0xc8a07c41)
+    (test:assert-eq 'cas (decode-name 3365960769) "cas x0, x1, [x2]")
+    ;; ldadd x0, x1, [x2] (0xf8200041)
+    (test:assert-eq 'ldadd (decode-name 4162846785) "ldadd x0, x1, [x2]")
+    ;; fadd d0, d1, d2 (0x1e622820)
+    (test:assert-eq 'fadd (decode-name 509749280) "fadd d0, d1, d2")
+    ;; fmul s0, s1, s2 (0x1e220820)
+    (test:assert-eq 'fmul (decode-name 505546784) "fmul s0, s1, s2")
+    ;; add v0.4s, v1.4s, v2.4s (0x4ea28420)
+    (test:assert-eq 'add-vec (decode-name 1319273504) "add v0.4s, v1.4s, v2.4s")))
+
+(test:case "isa:decode-operands"
+  (lambda ()
+    ;; add x0, x1, x2 (0x8b020020): sf=1 shift=0 rm=2 imm6=0 rn=1 rd=0
     (let ((d (isa:decode 2332164128)))
+      (test:assert-eq 'alu (isa:decoded-class d) "class")
       (test:assert-eq 1 (isa:operand d 'sf) "sf")
       (test:assert-eq 2 (isa:operand d 'rm) "rm")
       (test:assert-eq 1 (isa:operand d 'rn) "rn")
-      (test:assert-eq 0 (isa:operand d 'rd) "rd")
-      (test:assert-eq 'alu (isa:decoded-class d) "class"))))
+      (test:assert-eq 0 (isa:operand d 'rd) "rd"))))
 
-(test:case "reserved-shifted-register-rejected"
+(test:case "isa:reserved-encodings-rejected"
   (lambda ()
-    ;; 0x0b52bbf7: 32-bit ADD shifted register with imm6 bit 5 set, unallocated.
-    (test:assert-eq 'none (decode-name 189971447) "reserved imm6 rejected")))
+    ;; all-zeros (0x00000000) is unallocated
+    (test:assert-eq 'none (decode-name 0) "0x00000000 rejected")
+    ;; shifted-reg with sf=0 and imm6[5]=1 (0x0b52bbf7)
+    (test:assert-eq 'none (decode-name 189971447) "reserved imm6 rejected")
+    ;; stp pre with opc=01 (0x699b2264) — unallocated
+    (test:assert-eq 'none (decode-name 1771774564) "stp opc=01 rejected")
+    ;; ldp pre with rt == rn != 31 (0x29fcd1ef) — constrained unpredictable
+    (test:assert-eq 'none (decode-name 704434671) "ldp-pre rt==rn rejected")
+    ;; ldp signed with rt == rt2 (0xa94103e0: rt=0, rt2=0)
+    (test:assert-eq 'none (decode-name 2839610336) "ldp rt==rt2 rejected")
+    ;; add-ext-reg with imm3=5 (0x8b227420)
+    (test:assert-eq 'none (decode-name 2334290976) "add-ext-reg imm3>4 rejected")
+    ;; ldr-pre with rt == rn != 31 (0xf8408c42: rt=2, rn=2)
+    (test:assert-eq 'none (decode-name 4164979778) "ldr-pre rt==rn rejected")))
+
+(test:case "isa:plugin-isolation-and-extensibility"
+  (lambda ()
+    ;; Register a synthetic plugin ISA and add a single instruction via definst.
+    (test:assert-true (isa:register-isa! 'toy-isa) "register new ISA plugin")
+    (definst (toy-isa toy-nop)
+      (encoding (11110000 8) (00000000 8) (imm16 16))
+      (asm "tnop") (class system) (semantics toy-nop))
+    (test:assert-true (isa:use-isa! 'toy-isa) "switch to toy-isa")
+    (test:assert-eq 1 (isa:instruction-count) "toy-isa has 1 instruction")
+    (let ((d (isa:decode 4026531882))) ;; 0xf000002a
+      (test:assert-eq 'toy-nop (isa:decoded-name d) "toy-nop decoded")
+      (test:assert-eq 42 (isa:operand d 'imm16) "toy-nop imm16=42"))
+    (test:assert-eq 'none (decode-name 2332164128) "a64 word not in toy-isa")
+    ;; Switch back to a64
+    (test:assert-true (isa:use-isa! 'a64) "switch back to a64")
+    (test:assert-eq 'add-shifted-reg (decode-name 2332164128) "a64 still intact")))
 
 (test:finish)

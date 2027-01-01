@@ -6,24 +6,25 @@
 ;;     (encoding (sf 1) (0 1) (0 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
 ;;     (asm "add")
 ;;     (class alu)
-;;     (semantics a64-add-shifted-reg))
+;;     (semantics a64-add-shifted-reg)
+;;     (constraint sf0-imm6-clear shift-not-reserved))
 ;;
 ;; Encoding fields are listed from bit 31 down to bit 0. A field is either a
-;; fixed bit pattern written as binary digits, such as (01011 5) — the first
-;; element is the bits, the second is the width — or an operand field (name width). The decoder (mask/match tables and operand
-;; extraction) is generated from these descriptions; adding an instruction only
-;; requires adding a definst.
+;; fixed bit pattern written as binary digits, such as (01011 5), or an operand
+;; field (name width). The decoder (64-bucket dispatch table, mask/match tables,
+;; and operand extraction) is generated automatically from these descriptions;
+;; adding an instruction only requires adding a definst.
 ;;
 ;; Decoded instructions are vectors:
 ;;   #(name class asm semantics operands)
 ;; where operands is a list of (operand-name . value) pairs in encoding order.
-;; isa:decode returns #f for encodings that match no description.
+;; isa:decode returns #f for encodings that match no description or fail a constraint.
 
 (define (sim:isa-module-info)
   (list "isa" "ISA interface (ARM64 first, RV64GC later)"))
 
-(export sim:isa-module-info definst isa-define-inst! isa:decode isa:instruction-count isa:instruction-names isa:decoded-name
-        isa:decoded-class isa:decoded-asm isa:decoded-semantics isa:decoded-operands
+(export sim:isa-module-info definst isa-define-inst! isa:decode isa:instruction-count isa:instruction-names
+        isa:decoded-name isa:decoded-class isa:decoded-asm isa:decoded-semantics isa:decoded-operands
         isa:operand isa:register-isa! isa:use-isa! isa:current-isa isa:isa-names)
 
 ;; ── Bit helpers ──
@@ -34,7 +35,7 @@
   (bitwise-and (arithmetic-shift word (- w (+ hi 1))) (isa-bit-width-mask w)))
 
 ;; A fixed pattern is written with digits 0/1 only. Returns the numeric value,
-;; or -1 if the symbol contains another digit.
+;; or -1 if the number contains another digit.
 (define (isa-bits-value lit)
   (let ((s (number->string lit)))
     (let loop ((i 0) (n (string-length s)) (acc 0))
@@ -48,33 +49,38 @@
 (define (isa-fixed-field? f)
   (number? (car f)))
 
-;; ── Description registry ──
-;; Each ISA plugin owns a list of descriptors:
-;;   (name mask match fields asm class semantics)
+;; ── Description registry with generated 64-bucket dispatch table ──
+;; Each ISA plugin owns a vector: #(descriptor-list dispatch-table-64)
+;; Dispatch table is indexed by bits [28:23] (6 bits -> 64 buckets).
+;; Each descriptor is a flat vector:
+;;   #(name mask match fields asm class semantics constraints)
 ;; fields: list of (name hi width) for operand fields, high to low.
-(define *isa-plugins* (make-vector 1 '()))   ;; list of (isa-name . descriptor-list-cell)
-(define *isa-current* (make-vector 1 '()))    ;; descriptor list of the active ISA
+(define *isa-plugins* (make-vector 1 '()))
+(define *isa-current* (make-vector 1 #f))
 (define *isa-current-name* (make-vector 1 'a64))
 
-(define (isa-plugin-cell name plugins)
+(define (isa-make-plugin)
+  (vector '() (make-vector 64 '())))
+
+(define (isa-plugin-state name plugins)
   (if (null? plugins)
       #f
       (if (eq? (car (car plugins)) name)
           (cdr (car plugins))
-          (isa-plugin-cell name (cdr plugins)))))
+          (isa-plugin-state name (cdr plugins)))))
 
 (define (isa:register-isa! name)
-  (if (isa-plugin-cell name (vector-ref *isa-plugins* 0))
+  (if (isa-plugin-state name (vector-ref *isa-plugins* 0))
       #f
       (begin
-        (vector-set! *isa-plugins* 0 (cons (cons name (make-vector 1 '())) (vector-ref *isa-plugins* 0)))
+        (vector-set! *isa-plugins* 0 (cons (cons name (isa-make-plugin)) (vector-ref *isa-plugins* 0)))
         #t)))
 
 (define (isa:use-isa! name)
-  (let ((cell (isa-plugin-cell name (vector-ref *isa-plugins* 0))))
-    (if cell
+  (let ((st (isa-plugin-state name (vector-ref *isa-plugins* 0))))
+    (if st
         (begin
-          (vector-set! *isa-current* 0 cell)
+          (vector-set! *isa-current* 0 st)
           (vector-set! *isa-current-name* 0 name)
           #t)
         #f)))
@@ -90,6 +96,19 @@
 
 (isa:register-isa! 'a64)
 (isa:use-isa! 'a64)
+
+;; Insert descriptor into all matching buckets of the 64-entry table (bits 28..23).
+(define (isa-table-insert! tbl mask match desc)
+  (let ((bmask (bitwise-and (arithmetic-shift mask -23) 63))
+        (bmatch (bitwise-and (arithmetic-shift match -23) 63)))
+    (let loop ((i 0))
+      (if (< i 64)
+          (begin
+            (if (= (bitwise-and i bmask) bmatch)
+                (vector-set! tbl i (append (vector-ref tbl i) (list desc)))
+                #f)
+            (loop (+ i 1)))
+          #t))))
 
 ;; Compile encoding fields into (mask match operand-fields).
 (define (isa-compile-fields fields bit acc-mask acc-match acc-ops)
@@ -112,7 +131,7 @@
                         (bitwise-ior acc-match (arithmetic-shift v lo))
                         acc-ops)))
                 (isa-compile-fields (cdr fields) (- lo 1) acc-mask acc-match
-                  (append acc-ops (list (list (car f) hi w)))))))))
+                  (cons (list (car f) hi w) acc-ops)))))))
 
 (define (isa-clause-rest clauses key default)
   (if (null? clauses)
@@ -133,17 +152,21 @@
 
 ;; Called by the definst macro at load time.
 (define (isa-define-inst! isa-name name clauses)
-  (let ((cell (isa-plugin-cell isa-name (vector-ref *isa-plugins* 0))))
-    (if (not cell)
+  (let ((st (isa-plugin-state isa-name (vector-ref *isa-plugins* 0))))
+    (if (not st)
         (error "definst: unknown ISA" isa-name)
         (let* ((enc (isa-clause-list clauses 'encoding))
                (compiled (isa-compile-fields enc 31 0 0 '()))
-               (desc (list name (car compiled) (car (cdr compiled)) (car (cdr (cdr compiled)))
-                           (isa-clause-value clauses 'asm "")
-                           (isa-clause-value clauses 'class 'other)
-                           (isa-clause-value clauses 'semantics #f)
-                           (isa-clause-list clauses 'constraint))))
-          (vector-set! cell 0 (append (vector-ref cell 0) (list desc)))
+               (mask (car compiled))
+               (match (car (cdr compiled)))
+               (fields (car (cdr (cdr compiled))))
+               (desc (vector name mask match fields
+                             (isa-clause-value clauses 'asm "")
+                             (isa-clause-value clauses 'class 'other)
+                             (isa-clause-value clauses 'semantics #f)
+                             (isa-clause-list clauses 'constraint))))
+          (vector-set! st 0 (append (vector-ref st 0) (list desc)))
+          (isa-table-insert! (vector-ref st 1) mask match desc)
           name))))
 
 ;; (definst name clause...)            — A64 description
@@ -153,10 +176,29 @@
       (list 'isa-define-inst! (list 'quote (car head)) (list 'quote (car (cdr head))) (list 'quote clauses))
       (list 'isa-define-inst! (list 'quote 'a64) (list 'quote head) (list 'quote clauses))))
 
-
-;; Optional decode constraints reject reserved encodings that still match
-;; the mask. A failed constraint means the encoding is unallocated.
+;; ── Architectural decode constraints ──
+;; Reject unallocated / constrained-unpredictable encodings per ARMv8-A ARM.
 (define (isa-sf word) (isa-extract word 31 1))
+
+;; ARMv8-A DecodeBitMasks validity check for logical immediate (N, imms).
+(define (isa-logimm-valid? word)
+  (let ((sf (isa-sf word))
+        (n  (isa-extract word 22 1))
+        (imms (isa-extract word 15 6)))
+    (if (and (= sf 0) (= n 1))
+        #f
+        (if (= n 1)
+            ;; 64-bit element: imms must not be 63 (all ones)
+            (< imms 63)
+            ;; N=0: highest zero bit of imms[5:0] determines element size
+            (cond
+              ((= (bitwise-and imms 32) 0) (< (bitwise-and imms 31) 31))
+              ((= (bitwise-and imms 16) 0) (< (bitwise-and imms 15) 15))
+              ((= (bitwise-and imms 8) 0)  (< (bitwise-and imms 7) 7))
+              ((= (bitwise-and imms 4) 0)  (< (bitwise-and imms 3) 3))
+              ((= (bitwise-and imms 2) 0)  (< (bitwise-and imms 1) 1))
+              (else #f))))))
+
 (define (isa-constraint-ok? word c)
   (cond
     ((eq? c 'sf0-imm6-clear)
@@ -165,9 +207,95 @@
      (not (= (isa-extract word 23 2) 3)))
     ((eq? c 'sf0-hw-low)
      (if (= (isa-sf word) 0) (= (isa-extract word 22 1) 0) #t))
+    ((eq? c 'logimm-valid)
+     (isa-logimm-valid? word))
+    ((eq? c 'bfm-valid)
+     (let ((sf (isa-sf word))
+           (n (isa-extract word 22 1)))
+       (and (= n sf)
+            (if (= sf 0)
+                (and (= (isa-extract word 21 1) 0)
+                     (= (isa-extract word 15 1) 0))
+                #t))))
+    ((eq? c 'extr-valid)
+     (let ((sf (isa-sf word))
+           (n (isa-extract word 22 1)))
+       (and (= n sf)
+            (if (= sf 0) (= (isa-extract word 15 1) 0) #t))))
+    ((eq? c 'ext-imm3-le4)
+     (<= (isa-extract word 12 3) 4))
+    ((eq? c 'reg-opt-valid)
+     (= (bitwise-and (isa-extract word 15 3) 2) 2))
+    ((eq? c 'ldr-wb-no-overlap)
+     (let ((rn (isa-extract word 9 5))
+           (rt (isa-extract word 4 5)))
+       (or (= rn 31) (not (= rt rn)))))
     ((eq? c 'pair-opc-valid)
      (not (= (isa-extract word 31 2) 3)))
+    ((eq? c 'pair-rt-distinct)
+     (not (= (isa-extract word 4 5) (isa-extract word 14 5))))
+    ((eq? c 'pair-wb-no-overlap)
+     (let ((rn (isa-extract word 9 5))
+           (rt (isa-extract word 4 5))
+           (rt2 (isa-extract word 14 5)))
+       (or (= rn 31) (and (not (= rt rn)) (not (= rt2 rn))))))
+    ((eq? c 'fp-type-sd)
+     (let ((ftype (isa-extract word 23 2)))
+       (or (= ftype 0) (= ftype 1))))
+    ((eq? c 'fp-type-sdh)
+     (not (= (isa-extract word 23 2) 2)))
+    ((eq? c 'fcvt-diff-type)
+     (let ((ftype (isa-extract word 23 2))
+           (opc (isa-extract word 16 2)))
+       (and (not (= ftype 2))
+            (not (= opc 2))
+            (not (= ftype opc)))))
+    ((eq? c 'fmov-gp-valid)
+     (let ((sf (isa-sf word))
+           (ftype (isa-extract word 23 2)))
+       (or (and (= sf 0) (= ftype 0))
+           (and (= sf 1) (= ftype 1)))))
+    ((eq? c 'fp-pair-opc-valid)
+     (not (= (isa-extract word 31 2) 3)))
+    ((eq? c 'fp-uoff-valid)
+     ;; For V=1 load/store: (size, opc[1]) != (00, 1) except 128-bit Q (size=00, opc[1]=1 is 128-bit valid!)
+     ;; All (size 00..11, opc[1]=0) are B/H/S/D; (size=00, opc[1]=1) is Q; others (size!=00, opc[1]=1) are unallocated.
+     (let ((sz (isa-extract word 31 2))
+           (opc1 (isa-extract word 23 1)))
+       (or (= opc1 0) (= sz 0))))
+    ((eq? c 'casp-even)
+     (and (= (bitwise-and (isa-extract word 20 5) 1) 0)
+          (= (bitwise-and (isa-extract word 4 5) 1) 0)))
+    ((eq? c 'ldxp-distinct)
+     (not (= (isa-extract word 4 5) (isa-extract word 14 5))))
+    ((eq? c 'vec-size-not-3)
+     (not (= (isa-extract word 23 2) 3)))
+    ((eq? c 'vec-addsub-valid)
+     (let ((q (isa-extract word 30 1))
+           (sz (isa-extract word 23 2)))
+       (not (and (= q 0) (= sz 3)))))
+    ((eq? c 'vec-fp-valid)
+     (let ((q (isa-extract word 30 1))
+           (sz (isa-extract word 22 1)))
+       (not (and (= q 0) (= sz 1)))))
+    ((eq? c 'dup-imm5-valid)
+     (let ((q (isa-extract word 30 1))
+           (imm5 (isa-extract word 20 5)))
+       (and (not (= imm5 0))
+            (not (and (= q 0) (= (bitwise-and imm5 15) 8))))))
+    ((eq? c 'umov-imm5-valid)
+     (let ((q (isa-extract word 30 1))
+           (imm5 (isa-extract word 20 5)))
+       (if (= q 1)
+           (= (bitwise-and imm5 15) 8)
+           (or (= (bitwise-and imm5 1) 1)
+               (= (bitwise-and imm5 3) 2)
+               (= (bitwise-and imm5 7) 4)))))
+    ((eq? c 'ins-imm5-valid)
+     (let ((imm5 (isa-extract word 20 5)))
+       (not (= (bitwise-and imm5 15) 0))))
     (else #t)))
+
 (define (isa-constraints-ok? word cs)
   (if (null? cs)
       #t
@@ -181,31 +309,34 @@
       acc
       (let ((f (car fields)))
         (isa-extract-operands word (cdr fields)
-          (append acc (list (cons (car f) (isa-extract word (car (cdr f)) (car (cdr (cdr f)))))))))))
+          (cons (cons (car f) (isa-extract word (car (cdr f)) (car (cdr (cdr f))))) acc)))))
 
 (define (isa-match-loop word descs)
   (if (null? descs)
       #f
       (let ((d (car descs)))
-        (if (= (bitwise-and word (car (cdr d))) (car (cdr (cdr d))))
-            (if (isa-constraints-ok? word (list-ref d 7))
-                (let ((fields (car (cdr (cdr (cdr d))))))
-                  (vector (car d)
-                          (car (cdr (cdr (cdr (cdr (cdr d))))))
-                          (car (cdr (cdr (cdr (cdr d)))))
-                          (car (cdr (cdr (cdr (cdr (cdr (cdr d)))))))
-                          (isa-extract-operands word fields '())))
-                #f)
+        (if (= (bitwise-and word (vector-ref d 1)) (vector-ref d 2))
+            (if (isa-constraints-ok? word (vector-ref d 7))
+                (vector (vector-ref d 0)
+                        (vector-ref d 5)
+                        (vector-ref d 4)
+                        (vector-ref d 6)
+                        (isa-extract-operands word (vector-ref d 3) '()))
+                (isa-match-loop word (cdr descs)))
             (isa-match-loop word (cdr descs))))))
 
 (define (isa:decode word)
-  (isa-match-loop (bitwise-and word 4294967295) (vector-ref (vector-ref *isa-current* 0) 0)))
+  (let* ((w (bitwise-and word 4294967295))
+         (st (vector-ref *isa-current* 0))
+         (tbl (vector-ref st 1))
+         (bucket (bitwise-and (arithmetic-shift w -23) 63)))
+    (isa-match-loop w (vector-ref tbl bucket))))
 
 (define (isa:instruction-count)
   (length (vector-ref (vector-ref *isa-current* 0) 0)))
 
 (define (isa-names-of descs acc)
-  (if (null? descs) acc (isa-names-of (cdr descs) (append acc (list (car (car descs)))))))
+  (if (null? descs) acc (isa-names-of (cdr descs) (append acc (list (vector-ref (car descs) 0))))))
 
 (define (isa:instruction-names)
   (isa-names-of (vector-ref (vector-ref *isa-current* 0) 0) '()))
@@ -226,10 +357,164 @@
 (define (isa:operand d name)
   (isa-operand-lookup (vector-ref d 4) name))
 
-;; ── AArch64 A64 descriptions ──
+;; ══════════════════════════════════════════════════════════════════════
+;; AArch64 A64 Baseline Descriptions (ARMv8.0-A + ARMv8.1-A LSE)
 ;; Field order is bit 31 down to bit 0. Fixed patterns are binary digits.
+;; ══════════════════════════════════════════════════════════════════════
 
-;; Data processing -- shifted register
+;; ── 1. Data processing — Immediate ──
+(definst adr
+  (encoding (0 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
+  (asm "adr") (class alu) (semantics a64-adr))
+(definst adrp
+  (encoding (1 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
+  (asm "adrp") (class alu) (semantics a64-adrp))
+
+(definst add-imm
+  (encoding (sf 1) (0 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "add") (class alu) (semantics a64-add-imm))
+(definst adds-imm
+  (encoding (sf 1) (0 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "adds") (class alu) (semantics a64-adds-imm))
+(definst sub-imm
+  (encoding (sf 1) (1 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "sub") (class alu) (semantics a64-sub-imm))
+(definst subs-imm
+  (encoding (sf 1) (1 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
+  (asm "subs") (class alu) (semantics a64-subs-imm))
+
+(definst and-imm
+  (encoding (sf 1) (00 2) (100100 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "and") (class alu) (semantics a64-and-imm)
+  (constraint logimm-valid))
+(definst orr-imm
+  (encoding (sf 1) (01 2) (100100 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "orr") (class alu) (semantics a64-orr-imm)
+  (constraint logimm-valid))
+(definst eor-imm
+  (encoding (sf 1) (10 2) (100100 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "eor") (class alu) (semantics a64-eor-imm)
+  (constraint logimm-valid))
+(definst ands-imm
+  (encoding (sf 1) (11 2) (100100 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "ands") (class alu) (semantics a64-ands-imm)
+  (constraint logimm-valid))
+
+(definst movn
+  (encoding (sf 1) (00 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movn") (class alu) (semantics a64-movn)
+  (constraint sf0-hw-low))
+(definst movz
+  (encoding (sf 1) (10 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movz") (class alu) (semantics a64-movz)
+  (constraint sf0-hw-low))
+(definst movk
+  (encoding (sf 1) (11 2) (100101 6) (hw 2) (imm16 16) (rd 5))
+  (asm "movk") (class alu) (semantics a64-movk)
+  (constraint sf0-hw-low))
+
+(definst sbfm
+  (encoding (sf 1) (00 2) (100110 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "sbfm") (class alu) (semantics a64-sbfm)
+  (constraint bfm-valid))
+(definst bfm
+  (encoding (sf 1) (01 2) (100110 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "bfm") (class alu) (semantics a64-bfm)
+  (constraint bfm-valid))
+(definst ubfm
+  (encoding (sf 1) (10 2) (100110 6) (n 1) (immr 6) (imms 6) (rn 5) (rd 5))
+  (asm "ubfm") (class alu) (semantics a64-ubfm)
+  (constraint bfm-valid))
+
+(definst extr
+  (encoding (sf 1) (00 2) (100111 6) (n 1) (0 1) (rm 5) (imms 6) (rn 5) (rd 5))
+  (asm "extr") (class alu) (semantics a64-extr)
+  (constraint extr-valid))
+
+;; ── 2. Branches, Exception Generating & System ──
+(definst b
+  (encoding (0 1) (00101 5) (imm26 26))
+  (asm "b") (class branch) (semantics a64-b))
+(definst bl
+  (encoding (1 1) (00101 5) (imm26 26))
+  (asm "bl") (class branch) (semantics a64-bl))
+(definst b-cond
+  (encoding (01010100 8) (imm19 19) (0 1) (condcode 4))
+  (asm "bcond") (class branch) (semantics a64-b-cond))
+(definst cbz
+  (encoding (sf 1) (011010 6) (0 1) (imm19 19) (rt 5))
+  (asm "cbz") (class branch) (semantics a64-cbz))
+(definst cbnz
+  (encoding (sf 1) (011010 6) (1 1) (imm19 19) (rt 5))
+  (asm "cbnz") (class branch) (semantics a64-cbnz))
+(definst tbz
+  (encoding (b5 1) (011011 6) (0 1) (b40 5) (imm14 14) (rt 5))
+  (asm "tbz") (class branch) (semantics a64-tbz))
+(definst tbnz
+  (encoding (b5 1) (011011 6) (1 1) (b40 5) (imm14 14) (rt 5))
+  (asm "tbnz") (class branch) (semantics a64-tbnz))
+(definst br
+  (encoding (1101011 7) (0000 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "br") (class branch) (semantics a64-br))
+(definst blr
+  (encoding (1101011 7) (0001 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "blr") (class branch) (semantics a64-blr))
+(definst ret
+  (encoding (1101011 7) (0010 4) (11111 5) (000000 6) (rn 5) (00000 5))
+  (asm "ret") (class branch) (semantics a64-ret))
+
+(definst svc
+  (encoding (11010100 8) (000 3) (imm16 16) (00001 5))
+  (asm "svc") (class system) (semantics a64-svc))
+(definst brk
+  (encoding (11010100 8) (001 3) (imm16 16) (00000 5))
+  (asm "brk") (class system) (semantics a64-brk))
+(definst hlt
+  (encoding (11010100 8) (010 3) (imm16 16) (00000 5))
+  (asm "hlt") (class system) (semantics a64-hlt))
+
+(definst nop
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000000 7) (11111 5))
+  (asm "nop") (class system) (semantics a64-nop))
+(definst yield
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000001 7) (11111 5))
+  (asm "yield") (class system) (semantics a64-yield))
+(definst wfe
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000010 7) (11111 5))
+  (asm "wfe") (class system) (semantics a64-wfe))
+(definst wfi
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000011 7) (11111 5))
+  (asm "wfi") (class system) (semantics a64-wfi))
+(definst sev
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000100 7) (11111 5))
+  (asm "sev") (class system) (semantics a64-sev))
+(definst sevl
+  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000101 7) (11111 5))
+  (asm "sevl") (class system) (semantics a64-sevl))
+(definst clrex
+  (encoding (1101010100 10) (0 1) (00011 5) (0011 4) (crm 4) (010 3) (11111 5))
+  (asm "clrex") (class system) (semantics a64-clrex))
+(definst dsb
+  (encoding (1101010100 10) (0 1) (00011 5) (0011 4) (crm 4) (100 3) (11111 5))
+  (asm "dsb") (class system) (semantics a64-dsb))
+(definst dmb
+  (encoding (1101010100 10) (0 1) (00011 5) (0011 4) (crm 4) (101 3) (11111 5))
+  (asm "dmb") (class system) (semantics a64-dmb))
+(definst isb
+  (encoding (1101010100 10) (0 1) (00011 5) (0011 4) (crm 4) (110 3) (11111 5))
+  (asm "isb") (class system) (semantics a64-isb))
+(definst mrs
+  (encoding (1101010100 10) (1 1) (1 1) (o0 1) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
+  (asm "mrs") (class system) (semantics a64-mrs))
+(definst msr-reg
+  (encoding (1101010100 10) (0 1) (1 1) (o0 1) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
+  (asm "msr") (class system) (semantics a64-msr-reg))
+(definst sys
+  (encoding (1101010100 10) (0 1) (01 2) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
+  (asm "sys") (class system) (semantics a64-sys))
+
+;; ── 3. Data processing — Register ──
+;; Add/subtract shifted register
 (definst add-shifted-reg
   (encoding (sf 1) (0 1) (0 1) (01011 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
   (asm "add") (class alu) (semantics a64-add-shifted-reg)
@@ -247,6 +532,39 @@
   (asm "subs") (class alu) (semantics a64-subs-shifted-reg)
   (constraint sf0-imm6-clear shift-not-reserved))
 
+;; Add/subtract extended register
+(definst add-ext-reg
+  (encoding (sf 1) (0 1) (0 1) (01011 5) (00 2) (1 1) (rm 5) (option 3) (imm3 3) (rn 5) (rd 5))
+  (asm "add") (class alu) (semantics a64-add-ext-reg)
+  (constraint ext-imm3-le4))
+(definst adds-ext-reg
+  (encoding (sf 1) (0 1) (1 1) (01011 5) (00 2) (1 1) (rm 5) (option 3) (imm3 3) (rn 5) (rd 5))
+  (asm "adds") (class alu) (semantics a64-adds-ext-reg)
+  (constraint ext-imm3-le4))
+(definst sub-ext-reg
+  (encoding (sf 1) (1 1) (0 1) (01011 5) (00 2) (1 1) (rm 5) (option 3) (imm3 3) (rn 5) (rd 5))
+  (asm "sub") (class alu) (semantics a64-sub-ext-reg)
+  (constraint ext-imm3-le4))
+(definst subs-ext-reg
+  (encoding (sf 1) (1 1) (1 1) (01011 5) (00 2) (1 1) (rm 5) (option 3) (imm3 3) (rn 5) (rd 5))
+  (asm "subs") (class alu) (semantics a64-subs-ext-reg)
+  (constraint ext-imm3-le4))
+
+;; Add/subtract with carry
+(definst adc
+  (encoding (sf 1) (0 1) (0 1) (11010000 8) (rm 5) (000000 6) (rn 5) (rd 5))
+  (asm "adc") (class alu) (semantics a64-adc))
+(definst adcs
+  (encoding (sf 1) (0 1) (1 1) (11010000 8) (rm 5) (000000 6) (rn 5) (rd 5))
+  (asm "adcs") (class alu) (semantics a64-adcs))
+(definst sbc
+  (encoding (sf 1) (1 1) (0 1) (11010000 8) (rm 5) (000000 6) (rn 5) (rd 5))
+  (asm "sbc") (class alu) (semantics a64-sbc))
+(definst sbcs
+  (encoding (sf 1) (1 1) (1 1) (11010000 8) (rm 5) (000000 6) (rn 5) (rd 5))
+  (asm "sbcs") (class alu) (semantics a64-sbcs))
+
+;; Logical shifted register
 (definst and-shifted-reg
   (encoding (sf 1) (00 2) (01010 5) (shift 2) (0 1) (rm 5) (imm6 6) (rn 5) (rd 5))
   (asm "and") (class alu) (semantics a64-and-shifted-reg)
@@ -280,118 +598,593 @@
   (asm "bics") (class alu) (semantics a64-bics-shifted-reg)
   (constraint sf0-imm6-clear))
 
-;; Data processing -- immediate
-(definst add-imm
-  (encoding (sf 1) (0 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
-  (asm "add") (class alu) (semantics a64-add-imm))
-(definst adds-imm
-  (encoding (sf 1) (0 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
-  (asm "adds") (class alu) (semantics a64-adds-imm))
-(definst sub-imm
-  (encoding (sf 1) (1 1) (0 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
-  (asm "sub") (class alu) (semantics a64-sub-imm))
-(definst subs-imm
-  (encoding (sf 1) (1 1) (1 1) (100010 6) (sh 1) (imm12 12) (rn 5) (rd 5))
-  (asm "subs") (class alu) (semantics a64-subs-imm))
+;; Conditional compare
+(definst ccmn-reg
+  (encoding (sf 1) (0 1) (1 1) (11010010 8) (rm 5) (condcode 4) (00 2) (rn 5) (0 1) (nzcv 4))
+  (asm "ccmn") (class alu) (semantics a64-ccmn-reg))
+(definst ccmp-reg
+  (encoding (sf 1) (1 1) (1 1) (11010010 8) (rm 5) (condcode 4) (00 2) (rn 5) (0 1) (nzcv 4))
+  (asm "ccmp") (class alu) (semantics a64-ccmp-reg))
+(definst ccmn-imm
+  (encoding (sf 1) (0 1) (1 1) (11010010 8) (imm5 5) (condcode 4) (10 2) (rn 5) (0 1) (nzcv 4))
+  (asm "ccmn") (class alu) (semantics a64-ccmn-imm))
+(definst ccmp-imm
+  (encoding (sf 1) (1 1) (1 1) (11010010 8) (imm5 5) (condcode 4) (10 2) (rn 5) (0 1) (nzcv 4))
+  (asm "ccmp") (class alu) (semantics a64-ccmp-imm))
 
-(definst movn
-  (encoding (sf 1) (00 2) (100101 6) (hw 2) (imm16 16) (rd 5))
-  (asm "movn") (class alu) (semantics a64-movn)
-  (constraint sf0-hw-low))
-(definst movz
-  (encoding (sf 1) (10 2) (100101 6) (hw 2) (imm16 16) (rd 5))
-  (asm "movz") (class alu) (semantics a64-movz)
-  (constraint sf0-hw-low))
-(definst movk
-  (encoding (sf 1) (11 2) (100101 6) (hw 2) (imm16 16) (rd 5))
-  (asm "movk") (class alu) (semantics a64-movk)
-  (constraint sf0-hw-low))
+;; Conditional select
+(definst csel
+  (encoding (sf 1) (0 1) (0 1) (11010100 8) (rm 5) (condcode 4) (00 2) (rn 5) (rd 5))
+  (asm "csel") (class alu) (semantics a64-csel))
+(definst csinc
+  (encoding (sf 1) (0 1) (0 1) (11010100 8) (rm 5) (condcode 4) (01 2) (rn 5) (rd 5))
+  (asm "csinc") (class alu) (semantics a64-csinc))
+(definst csinv
+  (encoding (sf 1) (1 1) (0 1) (11010100 8) (rm 5) (condcode 4) (00 2) (rn 5) (rd 5))
+  (asm "csinv") (class alu) (semantics a64-csinv))
+(definst csneg
+  (encoding (sf 1) (1 1) (0 1) (11010100 8) (rm 5) (condcode 4) (01 2) (rn 5) (rd 5))
+  (asm "csneg") (class alu) (semantics a64-csneg))
 
-(definst adr
-  (encoding (0 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
-  (asm "adr") (class alu) (semantics a64-adr))
-(definst adrp
-  (encoding (1 1) (immlo 2) (10000 5) (immhi 19) (rd 5))
-  (asm "adrp") (class alu) (semantics a64-adrp))
+;; Data processing (2 source)
+(definst udiv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000010 6) (rn 5) (rd 5))
+  (asm "udiv") (class muldiv) (semantics a64-udiv))
+(definst sdiv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000011 6) (rn 5) (rd 5))
+  (asm "sdiv") (class muldiv) (semantics a64-sdiv))
+(definst lslv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (001000 6) (rn 5) (rd 5))
+  (asm "lsl") (class alu) (semantics a64-lslv))
+(definst lsrv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (001001 6) (rn 5) (rd 5))
+  (asm "lsr") (class alu) (semantics a64-lsrv))
+(definst asrv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (001010 6) (rn 5) (rd 5))
+  (asm "asr") (class alu) (semantics a64-asrv))
+(definst rorv
+  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (001011 6) (rn 5) (rd 5))
+  (asm "ror") (class alu) (semantics a64-rorv))
 
-;; Branches
-(definst b
-  (encoding (0 1) (00101 5) (imm26 26))
-  (asm "b") (class branch) (semantics a64-b))
-(definst bl
-  (encoding (1 1) (00101 5) (imm26 26))
-  (asm "bl") (class branch) (semantics a64-bl))
-(definst b-cond
-  (encoding (01010100 8) (imm19 19) (0 1) (condcode 4))
-  (asm "bcond") (class branch) (semantics a64-b-cond))
-(definst cbz
-  (encoding (sf 1) (011010 6) (0 1) (imm19 19) (rt 5))
-  (asm "cbz") (class branch) (semantics a64-cbz))
-(definst cbnz
-  (encoding (sf 1) (011010 6) (1 1) (imm19 19) (rt 5))
-  (asm "cbnz") (class branch) (semantics a64-cbnz))
-(definst br
-  (encoding (1101011 7) (0000 4) (11111 5) (000000 6) (rn 5) (00000 5))
-  (asm "br") (class branch) (semantics a64-br))
-(definst blr
-  (encoding (1101011 7) (0001 4) (11111 5) (000000 6) (rn 5) (00000 5))
-  (asm "blr") (class branch) (semantics a64-blr))
-(definst ret
-  (encoding (1101011 7) (0010 4) (11111 5) (000000 6) (rn 5) (00000 5))
-  (asm "ret") (class branch) (semantics a64-ret))
+;; Data processing (1 source)
+(definst rbit
+  (encoding (sf 1) (1 1) (0 1) (11010110 8) (00000 5) (000000 6) (rn 5) (rd 5))
+  (asm "rbit") (class alu) (semantics a64-rbit))
+(definst rev16
+  (encoding (sf 1) (1 1) (0 1) (11010110 8) (00000 5) (000001 6) (rn 5) (rd 5))
+  (asm "rev16") (class alu) (semantics a64-rev16))
+(definst rev32
+  (encoding (1 1) (1 1) (0 1) (11010110 8) (00000 5) (000010 6) (rn 5) (rd 5))
+  (asm "rev32") (class alu) (semantics a64-rev32))
+(definst rev-32
+  (encoding (0 1) (1 1) (0 1) (11010110 8) (00000 5) (000010 6) (rn 5) (rd 5))
+  (asm "rev") (class alu) (semantics a64-rev))
+(definst rev-64
+  (encoding (1 1) (1 1) (0 1) (11010110 8) (00000 5) (000011 6) (rn 5) (rd 5))
+  (asm "rev") (class alu) (semantics a64-rev))
+(definst clz
+  (encoding (sf 1) (1 1) (0 1) (11010110 8) (00000 5) (000100 6) (rn 5) (rd 5))
+  (asm "clz") (class alu) (semantics a64-clz))
+(definst cls
+  (encoding (sf 1) (1 1) (0 1) (11010110 8) (00000 5) (000101 6) (rn 5) (rd 5))
+  (asm "cls") (class alu) (semantics a64-cls))
 
-;; Loads and stores, unsigned immediate
-(definst str-imm-uoff
-  (encoding (size 2) (111 3) (0 1) (01 2) (00 2) (imm12 12) (rn 5) (rt 5))
-  (asm "str") (class load-store) (semantics a64-str-imm))
-(definst ldr-imm-uoff
-  (encoding (size 2) (111 3) (0 1) (01 2) (01 2) (imm12 12) (rn 5) (rt 5))
-  (asm "ldr") (class load-store) (semantics a64-ldr-imm))
-
-;; Load/store pair
-(definst stp-signed
-  (encoding (opc 2) (101 3) (0 1) (010 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "stp") (class load-store) (semantics a64-stp)
-  (constraint pair-opc-valid))
-(definst ldp-signed
-  (encoding (opc 2) (101 3) (0 1) (010 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "ldp") (class load-store) (semantics a64-ldp)
-  (constraint pair-opc-valid))
-(definst stp-pre
-  (encoding (opc 2) (101 3) (0 1) (011 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "stp") (class load-store) (semantics a64-stp-pre)
-  (constraint pair-opc-valid))
-(definst ldp-pre
-  (encoding (opc 2) (101 3) (0 1) (011 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "ldp") (class load-store) (semantics a64-ldp-pre)
-  (constraint pair-opc-valid))
-(definst stp-post
-  (encoding (opc 2) (101 3) (0 1) (001 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "stp") (class load-store) (semantics a64-stp-post)
-  (constraint pair-opc-valid))
-(definst ldp-post
-  (encoding (opc 2) (101 3) (0 1) (001 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
-  (asm "ldp") (class load-store) (semantics a64-ldp-post)
-  (constraint pair-opc-valid))
-
-;; Multiply / divide
+;; Data processing (3 source — Multiply)
 (definst madd
   (encoding (sf 1) (00 2) (11011 5) (000 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
   (asm "madd") (class muldiv) (semantics a64-madd))
 (definst msub
   (encoding (sf 1) (00 2) (11011 5) (000 3) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
   (asm "msub") (class muldiv) (semantics a64-msub))
-(definst sdiv
-  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000011 6) (rn 5) (rd 5))
-  (asm "sdiv") (class muldiv) (semantics a64-sdiv))
-(definst udiv
-  (encoding (sf 1) (00 2) (11010110 8) (rm 5) (000010 6) (rn 5) (rd 5))
-  (asm "udiv") (class muldiv) (semantics a64-udiv))
+(definst smaddl
+  (encoding (1 1) (00 2) (11011 5) (001 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "smaddl") (class muldiv) (semantics a64-smaddl))
+(definst smsubl
+  (encoding (1 1) (00 2) (11011 5) (001 3) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
+  (asm "smsubl") (class muldiv) (semantics a64-smsubl))
+(definst smulh
+  (encoding (1 1) (00 2) (11011 5) (010 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "smulh") (class muldiv) (semantics a64-smulh))
+(definst umaddl
+  (encoding (1 1) (00 2) (11011 5) (101 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "umaddl") (class muldiv) (semantics a64-umaddl))
+(definst umsubl
+  (encoding (1 1) (00 2) (11011 5) (101 3) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
+  (asm "umsubl") (class muldiv) (semantics a64-umsubl))
+(definst umulh
+  (encoding (1 1) (00 2) (11011 5) (110 3) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "umulh") (class muldiv) (semantics a64-umulh))
 
-;; System
-(definst svc
-  (encoding (11010100 8) (000 3) (imm16 16) (00001 5))
-  (asm "svc") (class system) (semantics a64-svc))
-(definst nop
-  (encoding (1101010100 10) (0 1) (00011 5) (0010 4) (0000000 7) (11111 5))
-  (asm "nop") (class system) (semantics a64-nop))
+;; ── 4. Loads and Stores (Integer) ──
+;; Literal loads
+(definst ldr-lit
+  (encoding (0 1) (sf 1) (011 3) (0 1) (00 2) (imm19 19) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-lit))
+(definst ldrsw-lit
+  (encoding (10 2) (011 3) (0 1) (00 2) (imm19 19) (rt 5))
+  (asm "ldrsw") (class load-store) (semantics a64-ldrsw-lit))
+
+;; Unsigned immediate offset
+(definst str-imm-uoff
+  (encoding (size 2) (111 3) (0 1) (01 2) (00 2) (imm12 12) (rn 5) (rt 5))
+  (asm "str") (class load-store) (semantics a64-str-imm))
+(definst ldr-imm-uoff
+  (encoding (size 2) (111 3) (0 1) (01 2) (01 2) (imm12 12) (rn 5) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-imm))
+(definst ldrsb-imm-uoff
+  (encoding (00 2) (111 3) (0 1) (01 2) (1 1) (sf 1) (imm12 12) (rn 5) (rt 5))
+  (asm "ldrsb") (class load-store) (semantics a64-ldrsb-imm))
+(definst ldrsh-imm-uoff
+  (encoding (01 2) (111 3) (0 1) (01 2) (1 1) (sf 1) (imm12 12) (rn 5) (rt 5))
+  (asm "ldrsh") (class load-store) (semantics a64-ldrsh-imm))
+(definst ldrsw-imm-uoff
+  (encoding (10 2) (111 3) (0 1) (01 2) (10 2) (imm12 12) (rn 5) (rt 5))
+  (asm "ldrsw") (class load-store) (semantics a64-ldrsw-imm))
+
+;; Unscaled immediate (ldur/stur)
+(definst stur
+  (encoding (size 2) (111 3) (0 1) (00 2) (00 2) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "stur") (class load-store) (semantics a64-stur))
+(definst ldur
+  (encoding (size 2) (111 3) (0 1) (00 2) (01 2) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "ldur") (class load-store) (semantics a64-ldur))
+(definst ldursb
+  (encoding (00 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "ldursb") (class load-store) (semantics a64-ldursb))
+(definst ldursh
+  (encoding (01 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "ldursh") (class load-store) (semantics a64-ldursh))
+(definst ldursw
+  (encoding (10 2) (111 3) (0 1) (00 2) (10 2) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "ldursw") (class load-store) (semantics a64-ldursw))
+
+;; Immediate post-indexed
+(definst str-post
+  (encoding (size 2) (111 3) (0 1) (00 2) (00 2) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "str") (class load-store) (semantics a64-str-post))
+(definst ldr-post
+  (encoding (size 2) (111 3) (0 1) (00 2) (01 2) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-post)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsb-post
+  (encoding (00 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "ldrsb") (class load-store) (semantics a64-ldrsb-post)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsh-post
+  (encoding (01 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "ldrsh") (class load-store) (semantics a64-ldrsh-post)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsw-post
+  (encoding (10 2) (111 3) (0 1) (00 2) (10 2) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "ldrsw") (class load-store) (semantics a64-ldrsw-post)
+  (constraint ldr-wb-no-overlap))
+
+;; Immediate pre-indexed
+(definst str-pre
+  (encoding (size 2) (111 3) (0 1) (00 2) (00 2) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "str") (class load-store) (semantics a64-str-pre))
+(definst ldr-pre
+  (encoding (size 2) (111 3) (0 1) (00 2) (01 2) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-pre)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsb-pre
+  (encoding (00 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "ldrsb") (class load-store) (semantics a64-ldrsb-pre)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsh-pre
+  (encoding (01 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "ldrsh") (class load-store) (semantics a64-ldrsh-pre)
+  (constraint ldr-wb-no-overlap))
+(definst ldrsw-pre
+  (encoding (10 2) (111 3) (0 1) (00 2) (10 2) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "ldrsw") (class load-store) (semantics a64-ldrsw-pre)
+  (constraint ldr-wb-no-overlap))
+
+;; Register offset
+(definst str-reg
+  (encoding (size 2) (111 3) (0 1) (00 2) (00 2) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "str") (class load-store) (semantics a64-str-reg)
+  (constraint reg-opt-valid))
+(definst ldr-reg
+  (encoding (size 2) (111 3) (0 1) (00 2) (01 2) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "ldr") (class load-store) (semantics a64-ldr-reg)
+  (constraint reg-opt-valid))
+(definst ldrsb-reg
+  (encoding (00 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "ldrsb") (class load-store) (semantics a64-ldrsb-reg)
+  (constraint reg-opt-valid))
+(definst ldrsh-reg
+  (encoding (01 2) (111 3) (0 1) (00 2) (1 1) (sf 1) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "ldrsh") (class load-store) (semantics a64-ldrsh-reg)
+  (constraint reg-opt-valid))
+(definst ldrsw-reg
+  (encoding (10 2) (111 3) (0 1) (00 2) (10 2) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "ldrsw") (class load-store) (semantics a64-ldrsw-reg)
+  (constraint reg-opt-valid))
+
+;; Load/store pair (signed offset, pre-index, post-index, non-temporal)
+;; STP has bit 30 = 0 (opc = 00 or 10); LDP/LDPSW allow opc = 00, 01, 10.
+(definst stnp
+  (encoding (sf 1) (0 1) (101 3) (0 1) (000 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stnp") (class load-store) (semantics a64-stnp))
+(definst ldnp
+  (encoding (sf 1) (0 1) (101 3) (0 1) (000 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldnp") (class load-store) (semantics a64-ldnp)
+  (constraint pair-rt-distinct))
+
+(definst stp-signed
+  (encoding (sf 1) (0 1) (101 3) (0 1) (010 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp))
+(definst ldp-signed
+  (encoding (opc 2) (101 3) (0 1) (010 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp)
+  (constraint pair-opc-valid pair-rt-distinct))
+
+(definst stp-pre
+  (encoding (sf 1) (0 1) (101 3) (0 1) (011 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp-pre)
+  (constraint pair-wb-no-overlap))
+(definst ldp-pre
+  (encoding (opc 2) (101 3) (0 1) (011 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp-pre)
+  (constraint pair-opc-valid pair-rt-distinct pair-wb-no-overlap))
+
+(definst stp-post
+  (encoding (sf 1) (0 1) (101 3) (0 1) (001 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class load-store) (semantics a64-stp-post)
+  (constraint pair-wb-no-overlap))
+(definst ldp-post
+  (encoding (opc 2) (101 3) (0 1) (001 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class load-store) (semantics a64-ldp-post)
+  (constraint pair-opc-valid pair-rt-distinct pair-wb-no-overlap))
+
+;; ── 5. Load/Store Exclusive & LSE Atomics (ARMv8.0 / ARMv8.1) ──
+(definst stxr
+  (encoding (size 2) (001000 6) (0 1) (0 1) (0 1) (rs 5) (o0 1) (11111 5) (rn 5) (rt 5))
+  (asm "stxr") (class atomic) (semantics a64-stxr))
+(definst ldxr
+  (encoding (size 2) (001000 6) (0 1) (1 1) (0 1) (11111 5) (o0 1) (11111 5) (rn 5) (rt 5))
+  (asm "ldxr") (class atomic) (semantics a64-ldxr))
+(definst stxp
+  (encoding (1 1) (sf 1) (001000 6) (0 1) (0 1) (1 1) (rs 5) (o0 1) (rt2 5) (rn 5) (rt 5))
+  (asm "stxp") (class atomic) (semantics a64-stxp))
+(definst ldxp
+  (encoding (1 1) (sf 1) (001000 6) (0 1) (1 1) (1 1) (11111 5) (o0 1) (rt2 5) (rn 5) (rt 5))
+  (asm "ldxp") (class atomic) (semantics a64-ldxp)
+  (constraint ldxp-distinct))
+(definst stlr
+  (encoding (size 2) (001000 6) (1 1) (0 1) (0 1) (11111 5) (1 1) (11111 5) (rn 5) (rt 5))
+  (asm "stlr") (class atomic) (semantics a64-stlr))
+(definst ldar
+  (encoding (size 2) (001000 6) (1 1) (1 1) (0 1) (11111 5) (1 1) (11111 5) (rn 5) (rt 5))
+  (asm "ldar") (class atomic) (semantics a64-ldar))
+
+(definst cas
+  (encoding (size 2) (001000 6) (1 1) (l 1) (1 1) (rs 5) (o0 1) (11111 5) (rn 5) (rt 5))
+  (asm "cas") (class atomic) (semantics a64-cas))
+(definst casp
+  (encoding (0 1) (sf 1) (001000 6) (0 1) (l 1) (1 1) (rs 5) (o0 1) (11111 5) (rn 5) (rt 5))
+  (asm "casp") (class atomic) (semantics a64-casp)
+  (constraint casp-even))
+(definst ldadd
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (000 3) (00 2) (rn 5) (rt 5))
+  (asm "ldadd") (class atomic) (semantics a64-ldadd))
+(definst ldclr
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (001 3) (00 2) (rn 5) (rt 5))
+  (asm "ldclr") (class atomic) (semantics a64-ldclr))
+(definst ldeor
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (010 3) (00 2) (rn 5) (rt 5))
+  (asm "ldeor") (class atomic) (semantics a64-ldeor))
+(definst ldset
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (011 3) (00 2) (rn 5) (rt 5))
+  (asm "ldset") (class atomic) (semantics a64-ldset))
+(definst ldsmax
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (100 3) (00 2) (rn 5) (rt 5))
+  (asm "ldsmax") (class atomic) (semantics a64-ldsmax))
+(definst ldsmin
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (101 3) (00 2) (rn 5) (rt 5))
+  (asm "ldsmin") (class atomic) (semantics a64-ldsmin))
+(definst ldumax
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (110 3) (00 2) (rn 5) (rt 5))
+  (asm "ldumax") (class atomic) (semantics a64-ldumax))
+(definst ldumin
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (0 1) (111 3) (00 2) (rn 5) (rt 5))
+  (asm "ldumin") (class atomic) (semantics a64-ldumin))
+(definst swp
+  (encoding (size 2) (111 3) (0 1) (00 2) (a 1) (r 1) (1 1) (rs 5) (1 1) (000 3) (00 2) (rn 5) (rt 5))
+  (asm "swp") (class atomic) (semantics a64-swp))
+
+;; ── 6. Scalar Floating-Point & SIMD Baseline ──
+;; FP/SIMD Load & Store
+(definst ldr-lit-fp
+  (encoding (opc 2) (011 3) (1 1) (00 2) (imm19 19) (rt 5))
+  (asm "ldr") (class fp) (semantics a64-ldr-lit-fp)
+  (constraint fp-pair-opc-valid))
+(definst str-fp-uoff
+  (encoding (size 2) (111 3) (1 1) (01 2) (opc1 1) (0 1) (imm12 12) (rn 5) (rt 5))
+  (asm "str") (class fp) (semantics a64-str-fp-uoff)
+  (constraint fp-uoff-valid))
+(definst ldr-fp-uoff
+  (encoding (size 2) (111 3) (1 1) (01 2) (opc1 1) (1 1) (imm12 12) (rn 5) (rt 5))
+  (asm "ldr") (class fp) (semantics a64-ldr-fp-uoff)
+  (constraint fp-uoff-valid))
+(definst stur-fp
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (0 1) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "stur") (class fp) (semantics a64-stur-fp)
+  (constraint fp-uoff-valid))
+(definst ldur-fp
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (1 1) (0 1) (imm9 9) (00 2) (rn 5) (rt 5))
+  (asm "ldur") (class fp) (semantics a64-ldur-fp)
+  (constraint fp-uoff-valid))
+(definst str-fp-post
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (0 1) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "str") (class fp) (semantics a64-str-fp-post)
+  (constraint fp-uoff-valid))
+(definst ldr-fp-post
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (1 1) (0 1) (imm9 9) (01 2) (rn 5) (rt 5))
+  (asm "ldr") (class fp) (semantics a64-ldr-fp-post)
+  (constraint fp-uoff-valid))
+(definst str-fp-pre
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (0 1) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "str") (class fp) (semantics a64-str-fp-pre)
+  (constraint fp-uoff-valid))
+(definst ldr-fp-pre
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (1 1) (0 1) (imm9 9) (11 2) (rn 5) (rt 5))
+  (asm "ldr") (class fp) (semantics a64-ldr-fp-pre)
+  (constraint fp-uoff-valid))
+(definst str-fp-reg
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (0 1) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "str") (class fp) (semantics a64-str-fp-reg)
+  (constraint fp-uoff-valid reg-opt-valid))
+(definst ldr-fp-reg
+  (encoding (size 2) (111 3) (1 1) (00 2) (opc1 1) (1 1) (1 1) (rm 5) (option 3) (s 1) (10 2) (rn 5) (rt 5))
+  (asm "ldr") (class fp) (semantics a64-ldr-fp-reg)
+  (constraint fp-uoff-valid reg-opt-valid))
+
+(definst stp-fp-signed
+  (encoding (opc 2) (101 3) (1 1) (010 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class fp) (semantics a64-stp-fp)
+  (constraint fp-pair-opc-valid))
+(definst ldp-fp-signed
+  (encoding (opc 2) (101 3) (1 1) (010 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class fp) (semantics a64-ldp-fp)
+  (constraint fp-pair-opc-valid pair-rt-distinct))
+(definst stp-fp-pre
+  (encoding (opc 2) (101 3) (1 1) (011 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class fp) (semantics a64-stp-fp-pre)
+  (constraint fp-pair-opc-valid))
+(definst ldp-fp-pre
+  (encoding (opc 2) (101 3) (1 1) (011 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class fp) (semantics a64-ldp-fp-pre)
+  (constraint fp-pair-opc-valid pair-rt-distinct))
+(definst stp-fp-post
+  (encoding (opc 2) (101 3) (1 1) (001 3) (0 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "stp") (class fp) (semantics a64-stp-fp-post)
+  (constraint fp-pair-opc-valid))
+(definst ldp-fp-post
+  (encoding (opc 2) (101 3) (1 1) (001 3) (1 1) (imm7 7) (rt2 5) (rn 5) (rt 5))
+  (asm "ldp") (class fp) (semantics a64-ldp-fp-post)
+  (constraint fp-pair-opc-valid pair-rt-distinct))
+
+;; Scalar FP 2-source
+(definst fmul
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0000 4) (10 2) (rn 5) (rd 5))
+  (asm "fmul") (class fp) (semantics a64-fmul)
+  (constraint fp-type-sd))
+(definst fdiv
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0001 4) (10 2) (rn 5) (rd 5))
+  (asm "fdiv") (class fp) (semantics a64-fdiv)
+  (constraint fp-type-sd))
+(definst fadd
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0010 4) (10 2) (rn 5) (rd 5))
+  (asm "fadd") (class fp) (semantics a64-fadd)
+  (constraint fp-type-sd))
+(definst fsub
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0011 4) (10 2) (rn 5) (rd 5))
+  (asm "fsub") (class fp) (semantics a64-fsub)
+  (constraint fp-type-sd))
+(definst fmax
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0100 4) (10 2) (rn 5) (rd 5))
+  (asm "fmax") (class fp) (semantics a64-fmax)
+  (constraint fp-type-sd))
+(definst fmin
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0101 4) (10 2) (rn 5) (rd 5))
+  (asm "fmin") (class fp) (semantics a64-fmin)
+  (constraint fp-type-sd))
+(definst fmaxnm
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0110 4) (10 2) (rn 5) (rd 5))
+  (asm "fmaxnm") (class fp) (semantics a64-fmaxnm)
+  (constraint fp-type-sd))
+(definst fminnm
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (0111 4) (10 2) (rn 5) (rd 5))
+  (asm "fminnm") (class fp) (semantics a64-fminnm)
+  (constraint fp-type-sd))
+
+;; Scalar FP 1-source
+(definst fmov-reg
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (000000 6) (10000 5) (rn 5) (rd 5))
+  (asm "fmov") (class fp) (semantics a64-fmov-reg)
+  (constraint fp-type-sd))
+(definst fabs
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (000001 6) (10000 5) (rn 5) (rd 5))
+  (asm "fabs") (class fp) (semantics a64-fabs)
+  (constraint fp-type-sd))
+(definst fneg
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (000010 6) (10000 5) (rn 5) (rd 5))
+  (asm "fneg") (class fp) (semantics a64-fneg)
+  (constraint fp-type-sd))
+(definst fsqrt
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (000011 6) (10000 5) (rn 5) (rd 5))
+  (asm "fsqrt") (class fp) (semantics a64-fsqrt)
+  (constraint fp-type-sd))
+(definst fcvt
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (0001 4) (opc 2) (10000 5) (rn 5) (rd 5))
+  (asm "fcvt") (class fp) (semantics a64-fcvt)
+  (constraint fcvt-diff-type))
+(definst frintn
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001000 6) (10000 5) (rn 5) (rd 5))
+  (asm "frintn") (class fp) (semantics a64-frintn)
+  (constraint fp-type-sd))
+(definst frintp
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001001 6) (10000 5) (rn 5) (rd 5))
+  (asm "frintp") (class fp) (semantics a64-frintp)
+  (constraint fp-type-sd))
+(definst frintm
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001010 6) (10000 5) (rn 5) (rd 5))
+  (asm "frintm") (class fp) (semantics a64-frintm)
+  (constraint fp-type-sd))
+(definst frintz
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001011 6) (10000 5) (rn 5) (rd 5))
+  (asm "frintz") (class fp) (semantics a64-frintz)
+  (constraint fp-type-sd))
+(definst frinta
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001100 6) (10000 5) (rn 5) (rd 5))
+  (asm "frinta") (class fp) (semantics a64-frinta)
+  (constraint fp-type-sd))
+(definst frintx
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001110 6) (10000 5) (rn 5) (rd 5))
+  (asm "frintx") (class fp) (semantics a64-frintx)
+  (constraint fp-type-sd))
+(definst frinti
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (001111 6) (10000 5) (rn 5) (rd 5))
+  (asm "frinti") (class fp) (semantics a64-frinti)
+  (constraint fp-type-sd))
+
+;; Scalar FP compare, select, immediate, FMA
+(definst fcmp
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (00 2) (1000 4) (rn 5) (0 1) (opc3 1) (000 3))
+  (asm "fcmp") (class fp) (semantics a64-fcmp)
+  (constraint fp-type-sd))
+(definst fcmpe
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (00 2) (1000 4) (rn 5) (1 1) (opc3 1) (000 3))
+  (asm "fcmpe") (class fp) (semantics a64-fcmpe)
+  (constraint fp-type-sd))
+(definst fcsel
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (rm 5) (condcode 4) (11 2) (rn 5) (rd 5))
+  (asm "fcsel") (class fp) (semantics a64-fcsel)
+  (constraint fp-type-sd))
+(definst fmov-imm
+  (encoding (0 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (imm8 8) (100 3) (00000 5) (rd 5))
+  (asm "fmov") (class fp) (semantics a64-fmov-imm)
+  (constraint fp-type-sd))
+(definst fmadd
+  (encoding (0 1) (0 1) (0 1) (11111 5) (ftype 2) (0 1) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "fmadd") (class fp) (semantics a64-fmadd)
+  (constraint fp-type-sd))
+(definst fmsub
+  (encoding (0 1) (0 1) (0 1) (11111 5) (ftype 2) (0 1) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
+  (asm "fmsub") (class fp) (semantics a64-fmsub)
+  (constraint fp-type-sd))
+(definst fnmadd
+  (encoding (0 1) (0 1) (0 1) (11111 5) (ftype 2) (1 1) (rm 5) (0 1) (ra 5) (rn 5) (rd 5))
+  (asm "fnmadd") (class fp) (semantics a64-fnmadd)
+  (constraint fp-type-sd))
+(definst fnmsub
+  (encoding (0 1) (0 1) (0 1) (11111 5) (ftype 2) (1 1) (rm 5) (1 1) (ra 5) (rn 5) (rd 5))
+  (asm "fnmsub") (class fp) (semantics a64-fnmsub)
+  (constraint fp-type-sd))
+
+;; Scalar FP <-> GP integer conversions & moves
+(definst scvtf
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (010 3) (000000 6) (rn 5) (rd 5))
+  (asm "scvtf") (class fp) (semantics a64-scvtf)
+  (constraint fp-type-sd))
+(definst ucvtf
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (011 3) (000000 6) (rn 5) (rd 5))
+  (asm "ucvtf") (class fp) (semantics a64-ucvtf)
+  (constraint fp-type-sd))
+(definst fcvtns
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (000 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtns") (class fp) (semantics a64-fcvtns)
+  (constraint fp-type-sd))
+(definst fcvtnu
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (001 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtnu") (class fp) (semantics a64-fcvtnu)
+  (constraint fp-type-sd))
+(definst fcvtps
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (01 2) (000 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtps") (class fp) (semantics a64-fcvtps)
+  (constraint fp-type-sd))
+(definst fcvtpu
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (01 2) (001 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtpu") (class fp) (semantics a64-fcvtpu)
+  (constraint fp-type-sd))
+(definst fcvtms
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (10 2) (000 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtms") (class fp) (semantics a64-fcvtms)
+  (constraint fp-type-sd))
+(definst fcvtmu
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (10 2) (001 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtmu") (class fp) (semantics a64-fcvtmu)
+  (constraint fp-type-sd))
+(definst fcvtzs
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (11 2) (000 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtzs") (class fp) (semantics a64-fcvtzs)
+  (constraint fp-type-sd))
+(definst fcvtzu
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (11 2) (001 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtzu") (class fp) (semantics a64-fcvtzu)
+  (constraint fp-type-sd))
+(definst fcvtas
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (100 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtas") (class fp) (semantics a64-fcvtas)
+  (constraint fp-type-sd))
+(definst fcvtau
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (101 3) (000000 6) (rn 5) (rd 5))
+  (asm "fcvtau") (class fp) (semantics a64-fcvtau)
+  (constraint fp-type-sd))
+(definst fmov-fp-to-gp
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (110 3) (000000 6) (rn 5) (rd 5))
+  (asm "fmov") (class fp) (semantics a64-fmov-fp-to-gp)
+  (constraint fmov-gp-valid))
+(definst fmov-gp-to-fp
+  (encoding (sf 1) (0 1) (0 1) (11110 5) (ftype 2) (1 1) (00 2) (111 3) (000000 6) (rn 5) (rd 5))
+  (asm "fmov") (class fp) (semantics a64-fmov-gp-to-fp)
+  (constraint fmov-gp-valid))
+
+;; Advanced SIMD vector baseline
+(definst dup-gp
+  (encoding (0 1) (q 1) (0 1) (01110000 8) (imm5 5) (0 1) (0001 4) (1 1) (rn 5) (rd 5))
+  (asm "dup") (class simd) (semantics a64-dup-gp)
+  (constraint dup-imm5-valid))
+(definst ins-gp
+  (encoding (0 1) (1 1) (0 1) (01110000 8) (imm5 5) (0 1) (0011 4) (1 1) (rn 5) (rd 5))
+  (asm "ins") (class simd) (semantics a64-ins-gp)
+  (constraint ins-imm5-valid))
+(definst umov
+  (encoding (0 1) (q 1) (0 1) (01110000 8) (imm5 5) (0 1) (0111 4) (1 1) (rn 5) (rd 5))
+  (asm "umov") (class simd) (semantics a64-umov)
+  (constraint umov-imm5-valid))
+(definst add-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (size 2) (1 1) (rm 5) (10000 5) (1 1) (rn 5) (rd 5))
+  (asm "add") (class simd) (semantics a64-add-vec)
+  (constraint vec-addsub-valid))
+(definst sub-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (size 2) (1 1) (rm 5) (10000 5) (1 1) (rn 5) (rd 5))
+  (asm "sub") (class simd) (semantics a64-sub-vec)
+  (constraint vec-addsub-valid))
+(definst and-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (00 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "and") (class simd) (semantics a64-and-vec))
+(definst orr-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (10 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "orr") (class simd) (semantics a64-orr-vec))
+(definst eor-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (00 2) (1 1) (rm 5) (00011 5) (1 1) (rn 5) (rd 5))
+  (asm "eor") (class simd) (semantics a64-eor-vec))
+(definst fadd-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (0 1) (sz 1) (1 1) (rm 5) (11010 5) (1 1) (rn 5) (rd 5))
+  (asm "fadd") (class simd) (semantics a64-fadd-vec)
+  (constraint vec-fp-valid))
+(definst fsub-vec
+  (encoding (0 1) (q 1) (0 1) (01110 5) (1 1) (sz 1) (1 1) (rm 5) (11010 5) (1 1) (rn 5) (rd 5))
+  (asm "fsub") (class simd) (semantics a64-fsub-vec)
+  (constraint vec-fp-valid))
+(definst fmul-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (0 1) (sz 1) (1 1) (rm 5) (11011 5) (1 1) (rn 5) (rd 5))
+  (asm "fmul") (class simd) (semantics a64-fmul-vec)
+  (constraint vec-fp-valid))
+(definst fdiv-vec
+  (encoding (0 1) (q 1) (1 1) (01110 5) (0 1) (sz 1) (1 1) (rm 5) (11111 5) (1 1) (rn 5) (rd 5))
+  (asm "fdiv") (class simd) (semantics a64-fdiv-vec)
+  (constraint vec-fp-valid))
