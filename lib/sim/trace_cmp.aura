@@ -1,0 +1,53 @@
+;; lib/sim/trace_cmp.aura — Execution trace logger & reference log comparator (for QEMU aarch64 diffing)
+(require "lib/sim/cpu_a64" all:)
+
+(export sim:trace-cmp-module-info
+        trace:make-logger trace:attach! trace:entries trace:count
+        trace:compare)
+
+(define (sim:trace-cmp-module-info)
+  (list "trace_cmp" "Execution trace logger and reference log comparator"))
+
+;; Logger vector: #( 'trace-logger rev-entries count )
+(define (trace:make-logger)
+  (vector 'trace-logger '() 0))
+
+(define (trace:count lg) (vector-ref lg 2))
+
+(define (trace:entries lg)
+  (reverse (vector-ref lg 1)))
+
+;; Snapshot PC, word, X0 lo/hi, SP, NZCV after each step.
+(define (trace:attach! cpu lg)
+  (cpu:set-trace-fn! cpu
+    (lambda (pc word c)
+      (let ((rec (vector pc word
+                         (cpu:get-x-lo c 0) (cpu:get-x-hi c 0)
+                         (cpu:get-sp c) (cpu:nzcv c))))
+        (vector-set! lg 1 (cons rec (vector-ref lg 1)))
+        (vector-set! lg 2 (+ (vector-ref lg 2) 1)))))
+  lg)
+
+;; Compare two trace lists; returns 'match or (list 'mismatch step-idx field ref-val sim-val).
+(define (trace:compare ref-list sim-list)
+  (let loop ((rs ref-list) (ss sim-list) (idx 0))
+    (cond
+      ((and (null? rs) (null? ss)) 'match)
+      ((null? rs) (list 'mismatch idx 'length 'eof (car ss)))
+      ((null? ss) (list 'mismatch idx 'length (car rs) 'eof))
+      (else
+       (let ((r (car rs)) (s (car ss)))
+         (cond
+           ((not (= (vector-ref r 0) (vector-ref s 0)))
+            (list 'mismatch idx 'pc (vector-ref r 0) (vector-ref s 0)))
+           ((not (= (vector-ref r 1) (vector-ref s 1)))
+            (list 'mismatch idx 'word (vector-ref r 1) (vector-ref s 1)))
+           ((not (= (vector-ref r 2) (vector-ref s 2)))
+            (list 'mismatch idx 'x0-lo (vector-ref r 2) (vector-ref s 2)))
+           ((not (= (vector-ref r 3) (vector-ref s 3)))
+            (list 'mismatch idx 'x0-hi (vector-ref r 3) (vector-ref s 3)))
+           ((not (= (vector-ref r 4) (vector-ref s 4)))
+            (list 'mismatch idx 'sp (vector-ref r 4) (vector-ref s 4)))
+           ((not (= (vector-ref r 5) (vector-ref s 5)))
+            (list 'mismatch idx 'nzcv (vector-ref r 5) (vector-ref s 5)))
+           (else (loop (cdr rs) (cdr ss) (+ idx 1)))))))))

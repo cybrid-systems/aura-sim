@@ -1,0 +1,35 @@
+;; tests/test_trace_cmp.aura — Execution trace logger and first-divergence comparator tests
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/trace_cmp" all:)
+
+(test:begin "trace_cmp")
+
+(test:case "trace:identical-runs-match"
+  (lambda ()
+    (let* ((mem1 (mem:make)) (c1 (cpu:make mem1)) (lg1 (trace:make-logger))
+           (mem2 (mem:make)) (c2 (cpu:make mem2)) (lg2 (trace:make-logger)))
+      ;; movz x0, #10; add x0, x0, #5; svc #0
+      (mem:write-u32! mem1 4096 3531604288)
+      (mem:write-u32! mem1 4100 2432701440)
+      (mem:write-u32! mem1 4104 3556769793)
+      (mem:write-u32! mem2 4096 3531604288)
+      (mem:write-u32! mem2 4100 2432701440)
+      (mem:write-u32! mem2 4104 3556769793)
+      (cpu:set-pc! c1 4096) (cpu:set-pc! c2 4096)
+      (trace:attach! c1 lg1) (trace:attach! c2 lg2)
+      (cpu:run! c1 10) (cpu:run! c2 10)
+      (test:assert-eq 3 (trace:count lg1) "recorded 3 steps")
+      (test:assert-eq 'match (trace:compare (trace:entries lg1) (trace:entries lg2)) "traces match"))))
+
+(test:case "trace:reports-first-divergence"
+  (lambda ()
+    (let* ((ref (list (vector 4096 100 10 0 8192 0) (vector 4100 200 15 0 8192 0)))
+           (sim (list (vector 4096 100 10 0 8192 0) (vector 4100 200 99 0 8192 0)))
+           (diff (trace:compare ref sim)))
+      (test:assert-eq 'mismatch (car diff) "detected mismatch")
+      (test:assert-eq 1 (car (cdr diff)) "first divergence at step 1")
+      (test:assert-eq 'x0-lo (car (cdr (cdr diff))) "diverged field is x0-lo"))))
+
+(test:finish)

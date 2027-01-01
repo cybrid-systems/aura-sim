@@ -1,0 +1,104 @@
+;; lib/sim/decode_cache.aura — Functional-mode PC-indexed decode cache with SMC & mapping invalidation
+;;
+;; Caches #(word decoded handler) per PC so functional execution skips both
+;; isa:decode and semantics-table hash lookup on repeated PCs.
+;; Invalidates automatically on:
+;;   - memory version bumps (IC IVAU, mmap/munmap/mprotect, bulk mem:write-bytes!)
+;;   - self-modifying code (word mismatch at PC)
+;;   - explicit dcache:invalidate!
+
+(require "lib/sim/isa" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+
+(export sim:decode-cache-module-info
+        dcache:make dcache:attach! dcache:invalidate!
+        dcache:hits dcache:misses dcache:invalidations dcache:size)
+
+(define (sim:decode-cache-module-info)
+  (list "decode_cache" "PC-indexed functional-mode decode cache"))
+
+;; Direct-mapped power-of-2 decode cache vector:
+;;   0: 'decode-cache
+;;   1: lookup-fn (called by cpu:step!)
+;;   2: mask (cap - 1)
+;;   3: keys (vector of PC, -1 = empty)
+;;   4: vals (vector of #(word decoded handler))
+;;   5: mem-version (last seen mem:version)
+;;   6: hits
+;;   7: misses
+;;   8: invalidations
+(define (dcache-clear-arrays! dc)
+  (let* ((keys (vector-ref dc 3))
+         (vals (vector-ref dc 4))
+         (n (vector-length keys)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin
+            (vector-set! keys i -1)
+            (vector-set! vals i #f)
+            (loop (+ i 1)))
+          #t))))
+
+(define (dcache:invalidate! dc)
+  (dcache-clear-arrays! dc)
+  (vector-set! dc 8 (+ (vector-ref dc 8) 1))
+  #t)
+
+(define (dcache-lookup dc pc mem)
+  (let ((cur-ver (mem:version mem)))
+    (if (not (= cur-ver (vector-ref dc 5)))
+        (begin
+          (dcache-clear-arrays! dc)
+          (vector-set! dc 5 cur-ver)
+          (vector-set! dc 8 (+ (vector-ref dc 8) 1)))
+        #f)
+    (let* ((idx (bitwise-and (arithmetic-shift pc -2) (vector-ref dc 2)))
+           (keys (vector-ref dc 3))
+           (vals (vector-ref dc 4))
+           (word (mem:read-u32 mem pc)))
+      (if (= (vector-ref keys idx) pc)
+          (let ((entry (vector-ref vals idx)))
+            (if (and entry (= (vector-ref entry 0) word))
+                (begin
+                  (vector-set! dc 6 (+ (vector-ref dc 6) 1))
+                  entry)
+                ;; Self-modifying code changed the word at PC!
+                (begin
+                  (vector-set! dc 8 (+ (vector-ref dc 8) 1))
+                  (dcache-fill! dc idx pc word))))
+          (dcache-fill! dc idx pc word)))))
+
+(define (dcache-fill! dc idx pc word)
+  (vector-set! dc 7 (+ (vector-ref dc 7) 1))
+  (let* ((d (isa:decode word))
+         (h (if d (cpu:lookup-semantics (isa:decoded-semantics d)) #f)))
+    (if (and d h)
+        (let ((entry (vector word d h)))
+          (vector-set! (vector-ref dc 3) idx pc)
+          (vector-set! (vector-ref dc 4) idx entry)
+          entry)
+        #f)))
+
+(define (dcache:make capacity)
+  ;; capacity should be a power of 2 (default 4096)
+  (let ((cap (if (> capacity 0) capacity 4096)))
+    (vector 'decode-cache
+            dcache-lookup
+            (- cap 1)
+            (make-vector cap -1)
+            (make-vector cap #f)
+            0
+            0
+            0
+            0)))
+
+(define (dcache:attach! cpu dc)
+  (vector-set! dc 5 (mem:version (cpu:mem cpu)))
+  (cpu:set-decode-cache! cpu dc)
+  dc)
+
+(define (dcache:hits dc) (vector-ref dc 6))
+(define (dcache:misses dc) (vector-ref dc 7))
+(define (dcache:invalidations dc) (vector-ref dc 8))
+(define (dcache:size dc) (vector-length (vector-ref dc 3)))

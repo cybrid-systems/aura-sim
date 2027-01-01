@@ -1,0 +1,88 @@
+;; tests/test_decode_cache.aura — Functional-mode decode cache correctness, SMC invalidation & speedup tests
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/decode_cache" all:)
+
+(define (load-words! mem base words)
+  (let loop ((xs words) (addr base))
+    (if (null? xs) addr
+        (begin (mem:write-u32! mem addr (car xs)) (loop (cdr xs) (+ addr 4))))))
+
+;; Tight countdown loop:
+;;   movz x0, #2000     (0xd280fa00 = 3531667968)
+;;   movz x1, #0        (0xd2800001 = 3531603969)
+;; loop:
+;;   add  x1, x1, x0    (0x8b000021 = 2332033057)
+;;   subs x0, x0, #1    (0xf1000400 = 4043310080)
+;;   b.ne -8            (0x54ffffc1 = 1426063297)
+;;   svc  #0            (0xd4000001 = 3556769793)
+(define *loop-words*
+  (list 3531667968 3531603969 2332033057 4043310080 1426063297 3556769793))
+
+(define (run-loop with-cache?)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem))
+         (dc (if with-cache? (dcache:make 1024) #f)))
+    (load-words! mem 4096 *loop-words*)
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+    (if dc (dcache:attach! cpu dc) #f)
+    (let* ((t0 (current-time-ms))
+           (steps (cpu:run! cpu 100000))
+           (dt (- (current-time-ms) t0)))
+      (vector (cpu:halt-reason cpu) steps dt dc))))
+
+(test:begin "decode_cache")
+
+(test:case "dcache:identical-result-and-high-hit-rate"
+  (lambda ()
+    (let* ((r-off (run-loop #f))
+           (r-on  (run-loop #t))
+           (dc (vector-ref r-on 3)))
+      ;; Sum 1..2000 = 2001000
+      (test:assert-eq 2001000 (vector-ref r-off 0) "uncached sum == 2001000")
+      (test:assert-eq 2001000 (vector-ref r-on 0) "cached sum == 2001000")
+      (test:assert-eq (vector-ref r-off 1) (vector-ref r-on 1) "identical step count")
+      (test:assert-eq 6 (dcache:misses dc) "only 6 cold misses for 6 instructions")
+      (test:assert-true (> (dcache:hits dc) 5900) "over 5900 cache hits"))))
+
+(test:case "dcache:smc-and-ic-ivau-and-mapping-invalidation"
+  (lambda ()
+    (let* ((mem (mem:make))
+           (cpu (cpu:make mem))
+           (dc (dcache:make 1024)))
+      ;; At 4096: movz x0, #1 (0xd2800020 = 3531604000)
+      (mem:write-u32! mem 4096 3531604000)
+      (cpu:set-pc! cpu 4096)
+      (dcache:attach! cpu dc)
+      (cpu:step! cpu)
+      (test:assert-eq 1 (cpu:get-x-lo cpu 0) "first execution sets x0=1")
+      (test:assert-eq 1 (dcache:misses dc) "1 miss")
+      ;; Re-execute at 4096 -> hit
+      (cpu:set-pc! cpu 4096)
+      (cpu:step! cpu)
+      (test:assert-eq 1 (dcache:hits dc) "second execution hits cache")
+      ;; Self-modifying code: overwrite 4096 with movz x0, #42 (0xd2800540 = 3531605312)
+      (mem:write-u32! mem 4096 3531605312)
+      (cpu:set-pc! cpu 4096)
+      (cpu:step! cpu)
+      (test:assert-eq 42 (cpu:get-x-lo cpu 0) "SMC executes updated instruction x0=42")
+      (test:assert-true (>= (dcache:invalidations dc) 1) "SMC triggered invalidation")
+      ;; IC IVAU (sys #3, c7, c5, #1, x0 = 0xd50b7520 = 3574297888) invalidates cache via mem:version
+      (let ((inv-before (dcache:invalidations dc)))
+        (mem:write-u32! mem 4100 3574297888)
+        (cpu:set-pc! cpu 4100)
+        (cpu:step! cpu)
+        ;; Next fetch sees bumped mem:version
+        (cpu:set-pc! cpu 4096)
+        (cpu:step! cpu)
+        (test:assert-true (> (dcache:invalidations dc) inv-before) "IC IVAU invalidated cache"))
+      ;; Mapping change (mmap) invalidates cache via mem:version
+      (let ((inv-before (dcache:invalidations dc)))
+        (mem:mmap-alloc! mem 4096)
+        (cpu:set-pc! cpu 4096)
+        (cpu:step! cpu)
+        (test:assert-true (> (dcache:invalidations dc) inv-before) "mmap invalidated cache")))))
+
+(test:finish)

@@ -1,0 +1,42 @@
+;; benchmarks/bench_decode_cache.aura — Functional-mode speedup benchmark (decode cache OFF vs ON)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/decode_cache" all:)
+
+;; 20,000 iterations * 3 insts/iter = 60,003 instructions
+;;   movz x0, #20000    (0xd289c400 = 3532243968)
+;;   movz x1, #0        (0xd2800001 = 3531603969)
+;; loop:
+;;   add  x1, x1, x0    (0x8b000021 = 2332033057)
+;;   subs x0, x0, #1    (0xf1000400 = 4043310080)
+;;   b.ne -8            (0x54ffffc1 = 1426063297)
+;;   svc  #0            (0xd4000001 = 3556769793)
+(define *words*
+  (list 3532243968 3531603969 2332033057 4043310080 1426063297 3556769793))
+
+(define (run-one with-cache?)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem))
+         (dc (if with-cache? (dcache:make 1024) #f)))
+    (let loop ((xs *words*) (a 4096))
+      (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (loop (cdr xs) (+ a 4))) #t))
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+    (if dc (dcache:attach! cpu dc) #f)
+    (let* ((t0 (current-time-ms))
+           (steps (cpu:run! cpu 200000))
+           (dt (- (current-time-ms) t0))
+           (ips (if (> dt 0) (quotient (* steps 1000) dt) 0)))
+      (display (if with-cache? "CACHE_ON  " "CACHE_OFF "))
+      (display "steps=") (display steps)
+      (display " sum=") (display (cpu:halt-reason cpu))
+      (display " ms=") (display dt)
+      (display " inst/s=") (display ips)
+      (if dc
+          (begin (display " hits=") (display (dcache:hits dc))
+                 (display " misses=") (display (dcache:misses dc)))
+          #f)
+      (newline))))
+
+(run-one #f)
+(run-one #t)
