@@ -1,0 +1,162 @@
+;; lib/sim/hot_swap.aura — Runtime hot-swap of simulation strategy components at tick boundaries
+;;
+;; Built on Aura's std/hot-strategy snapshot/rebind/rollback pattern + lib/sim/kernel tick boundaries
+;; + lib/sim/stats interval splitting.
+;;
+;; Features:
+;;   - Consistent tick-boundary swap via sim:schedule-at (never interrupts mid-stage/mid-txn)
+;;   - Explicit state migration ('reset or custom migrator fn)
+;;   - Post-swap contract verification with automatic snapshot rollback on failure
+;;   - Stats interval splitting (stats:begin-interval!) + swap overhead (ms) & audit log
+;;   - Native std/hot-strategy (mutate:rebind) bridge for workspace strategy functions
+;;
+;; Pure Aura, zero third-party dependencies.
+
+(require "std/hot-strategy" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/stats" all:)
+(require "lib/sim/branch_pred" all:)
+(require "lib/sim/cache" all:)
+
+(export sim:hotswap-module-info
+        hotswap:make-slot hotswap:slot?
+        hotswap:make-bp-slot hotswap:make-cache-repl-slot hotswap:make-cache-pf-slot
+        hotswap:swap-now! hotswap:schedule-at!
+        hotswap:current hotswap:swap-count hotswap:rollback-count
+        hotswap:total-overhead-ms hotswap:history hotswap:stats
+        hotswap:rebind-workspace!)
+
+(define (sim:hotswap-module-info)
+  (list "hot_swap" "tick-boundary runtime strategy hot-swap with contract check, rollback and stat intervals"))
+
+;; ── Managed hot-swap slot (11-slot vector) ──
+;; 0: 'sim-hotswap-slot  1: name  2: current-impl  3: apply-fn  4: contract-fn
+;; 5: stats-reg (#f or stats registry)  6: swap-count  7: rollback-count
+;; 8: total-overhead-ms  9: history (list of audit alists, newest first)  10: pending-version
+(define (hotswap:make-slot name initial-impl apply-fn contract-fn stats-reg)
+  (apply-fn initial-impl)
+  (vector 'sim-hotswap-slot name initial-impl apply-fn contract-fn stats-reg 0 0 0 '() 0))
+
+(define (hotswap:slot? x)
+  (and (vector? x) (= (vector-length x) 11) (eq? (vector-ref x 0) 'sim-hotswap-slot)))
+
+(define (hotswap:current s) (vector-ref s 2))
+(define (hotswap:swap-count s) (vector-ref s 6))
+(define (hotswap:rollback-count s) (vector-ref s 7))
+(define (hotswap:total-overhead-ms s) (vector-ref s 8))
+(define (hotswap:history s) (reverse (vector-ref s 9)))
+
+;; ── Built-in adapters for branch_pred and cache strategy slots ──
+(define (hotswap:make-bp-slot name pred stats-reg)
+  (hotswap:make-slot name
+    (vector-ref pred 1)
+    (lambda (strat) (bp:swap-strategy! pred strat))
+    (lambda (strat)
+      (and (vector? strat)
+           (>= (vector-length strat) 5)
+           (eq? (vector-ref strat 0) 'bp-strat)
+           (let ((probe (try ((vector-ref strat 2) 4096 1426063297) (catch e 'err))))
+             (boolean? probe))))
+    stats-reg))
+
+(define (hotswap:make-cache-repl-slot name c stats-reg)
+  (hotswap:make-slot name
+    (vector-ref c 9)
+    (lambda (strat) (cache:set-replacement! c strat))
+    (lambda (strat)
+      (and (vector? strat)
+           (>= (vector-length strat) 5)
+           (eq? (vector-ref strat 0) 'repl-strat)
+           (let* ((probe-ways (vector (vector #t #f 1 0) (vector #t #f 2 1)))
+                  (vic (try ((vector-ref strat 4) probe-ways) (catch e -1))))
+             (and (number? vic) (>= vic 0) (< vic 2)))))
+    stats-reg))
+
+(define (hotswap:make-cache-pf-slot name c stats-reg)
+  (hotswap:make-slot name
+    (vector-ref c 10)
+    (lambda (strat) (cache:set-prefetcher! c strat))
+    (lambda (strat)
+      (and (vector? strat)
+           (>= (vector-length strat) 3)
+           (eq? (vector-ref strat 0) 'pf-strat)
+           (let ((probe (try ((vector-ref strat 2) 4096 64 #f) (catch e 'err))))
+             (or (null? probe) (pair? probe)))))
+    stats-reg))
+
+;; ── Perform swap atomically with snapshot, migration, contract check, rollback & interval split ──
+;; migrate-opt: 'reset | 'keep | (lambda (old-impl new-impl) ...)
+;; Returns #t on committed swap, #f on rollback.
+(define (hotswap:swap-now! s new-impl label migrate-opt)
+  (let* ((t0 (current-time-ms))
+         (tick (sim:now))
+         (old-impl (vector-ref s 2))
+         (apply-fn (vector-ref s 3))
+         (contract-fn (vector-ref s 4))
+         (reg (vector-ref s 5))
+         (ok? (try
+                (begin
+                  (cond
+                    ((procedure? migrate-opt) (migrate-opt old-impl new-impl))
+                    ((and (eq? migrate-opt 'reset) (vector? new-impl) (>= (vector-length new-impl) 5)
+                          (eq? (vector-ref new-impl 0) 'bp-strat))
+                     ((vector-ref new-impl 4)))
+                    (else #t))
+                  (let ((valid? (if contract-fn (contract-fn new-impl) #t)))
+                    (if valid?
+                        (begin (apply-fn new-impl) #t)
+                        #f)))
+                (catch e #f)))
+         (dt (- (current-time-ms) t0)))
+    (vector-set! s 8 (+ (vector-ref s 8) dt))
+    (if ok?
+        (begin
+          (vector-set! s 2 new-impl)
+          (vector-set! s 6 (+ (vector-ref s 6) 1))
+          (if reg (stats:begin-interval! reg label) #f)
+          (vector-set! s 9
+            (cons (list (cons 'tick tick) (cons 'label label) (cons 'status 'committed) (cons 'overhead-ms dt))
+                  (vector-ref s 9)))
+          #t)
+        ;; Contract failed or exception thrown: restore old-impl snapshot cleanly!
+        (begin
+          (apply-fn old-impl)
+          (vector-set! s 7 (+ (vector-ref s 7) 1))
+          (vector-set! s 9
+            (cons (list (cons 'tick tick) (cons 'label label) (cons 'status 'rolled-back) (cons 'overhead-ms dt))
+                  (vector-ref s 9)))
+          #f))))
+
+;; ── Schedule swap at an exact simulation tick boundary ──
+(define (hotswap:schedule-at! s target-tick new-impl label migrate-opt)
+  (let ((h (sim:register-handler!
+             (lambda (tick payload)
+               (hotswap:swap-now! s new-impl label migrate-opt)))))
+    (sim:schedule-at target-tick h label)))
+
+;; ── Native std/hot-strategy (mutate:rebind) bridge for workspace strategy functions ──
+;; Snapshots before rebind; if check-fn fails, invokes (hot-strategy:heal! fn-name) to roll back.
+(define (hotswap:rebind-workspace! fn-name new-body-str summary check-fn)
+  (let ((t0 (current-time-ms)))
+    (hot-strategy:snapshot! (string-append "pre-" fn-name))
+    (let ((ok? (try
+                 (begin
+                   (hot-strategy:swap! fn-name new-body-str summary)
+                   (if check-fn (check-fn) #t))
+                 (catch e #f))))
+      (if ok?
+          (list (cons 'status 'committed)
+                (cons 'version (hot-strategy:version))
+                (cons 'overhead-ms (- (current-time-ms) t0)))
+          (begin
+            (hot-strategy:heal! fn-name)
+            (list (cons 'status 'rolled-back)
+                  (cons 'version (hot-strategy:version))
+                  (cons 'overhead-ms (- (current-time-ms) t0))))))))
+
+(define (hotswap:stats s)
+  (list (cons 'name (vector-ref s 1))
+        (cons 'swaps (vector-ref s 6))
+        (cons 'rollbacks (vector-ref s 7))
+        (cons 'total-overhead-ms (vector-ref s 8))
+        (cons 'history (hotswap:history s))))
