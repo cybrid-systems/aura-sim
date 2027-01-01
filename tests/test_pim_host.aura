@@ -1,0 +1,90 @@
+;; tests/test_pim_host.aura — Tests for MMIO, custom AArch64 instruction, and Aura offload PIM interfaces
+(require "lib/sim/test" all:)
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/devices" all:)
+(require "lib/sim/pim" all:)
+(require "lib/sim/pim_dsl" all:)
+(require "lib/sim/pim_host" all:)
+
+(test:begin "test_pim_host")
+
+(define (enc-movz rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 165 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-movk rd imm16 hw)
+  (+ (arithmetic-shift 1 31) (arithmetic-shift 229 23)
+     (arithmetic-shift hw 21) (arithmetic-shift imm16 5) rd))
+(define (enc-str-w-imm rt rn imm12-words)
+  (+ 3103784960 (arithmetic-shift imm12-words 10) (arithmetic-shift rn 5) rt))
+(define (enc-ldr-w-imm rt rn imm12-words)
+  (+ 3107979264 (arithmetic-shift imm12-words 10) (arithmetic-shift rn 5) rt))
+
+;; 1. Guest AArch64 program triggers PIM via BOTH MMIO control regs AND custom instruction 'pim.exec'
+(test:case "AArch64 program triggers PIM via MMIO registers and custom pim.exec instruction" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((mem   (mem:make))
+         (c     (cpu:make mem))
+         (mmap  (mmio:make-map))
+         (units (vector (pim:make-bank-unit 0 0 0 16 4)
+                        (pim:make-bank-unit 1 0 1 16 4)))
+         (phost (pim-host:make units 2))
+         (cmd-vmac (pim-dsl:encode 'pim-vmac '((bank . 0) (dst . 0) (src1 . 0) (src2 . 1) (len . 4)))))
+    (pim-host:attach-mmio! phost mmap VIRT_PIM_MMIO_BASE)
+    (pim-host:attach-cpu! phost c)
+    (mem:set-mmio! mem
+      (lambda (addr sz) (mmio:read! mmap addr sz))
+      (lambda (addr sz val) (mmio:write! mmap addr sz val)))
+    ;; Preload bank 0 GRF_A = [2,3,4,5], GRF_B = [10,10,10,10] -> dot = 140
+    (let ((u0 (vector-ref units 0)))
+      (pim:set-grf-a! u0 0 2) (pim:set-grf-a! u0 1 3) (pim:set-grf-a! u0 2 4) (pim:set-grf-a! u0 3 5)
+      (pim:set-grf-b! u0 0 10) (pim:set-grf-b! u0 1 10) (pim:set-grf-b! u0 2 10) (pim:set-grf-b! u0 3 10))
+    ;; Preload bank 1 GRF_A = [1,2,3,4], GRF_B = [5,5,5,5] -> dot = 50
+    (let ((u1 (vector-ref units 1)))
+      (pim:set-grf-a! u1 0 1) (pim:set-grf-a! u1 1 2) (pim:set-grf-a! u1 2 3) (pim:set-grf-a! u1 3 4)
+      (pim:set-grf-b! u1 0 5) (pim:set-grf-b! u1 1 5) (pim:set-grf-b! u1 2 5) (pim:set-grf-b! u1 3 5))
+    ;; Guest AArch64 code at 0x40000000:
+    ;;   Path A (MMIO): x1 = 0x0B000000; x2 = cmd_vmac; STR w2, [x1, #0]; LDR w3, [x1, #8] -> w3 = 140
+    ;;   Path B (Custom insn): x4 = 1 (bank 1); pim.exec x5, x2, x4 -> x5 = 50
+    (let ((base 1073741824)
+          (code (list (enc-movz 1 2816 1) ;; 0x0B000000
+                      (enc-movz 2 (bitwise-and cmd-vmac 65535) 0)
+                      (enc-movk 2 (bitwise-and (arithmetic-shift cmd-vmac -16) 65535) 1)
+                      (enc-str-w-imm 2 1 0)   ;; MMIO CMD -> triggers bank 0 vmac
+                      (enc-ldr-w-imm 3 1 2)   ;; MMIO RESULT (+8) -> w3 = 140
+                      (enc-movz 4 1 0)        ;; unit_id = 1
+                      (pim-host:encode-custom-insn 5 2 4)))) ;; pim.exec x5, x2, x4 -> x5 = 50
+      (let emit ((a base) (ws code))
+        (if (null? ws) #t (begin (mem:write-u32! mem a (car ws)) (emit (+ a 4) (cdr ws)))))
+      (cpu:set-pc! c base)
+      (cpu:run! c 7)
+      (test:assert-eq (cpu:get-x-int c 3) 140 "MMIO PIM dispatch returned 140")
+      (test:assert-eq (cpu:get-x-int c 5) 50  "Custom pim.exec instruction returned 50")))))
+
+;; 2. High-level Aura offload API: 64-element dot product & vector add striped across 4 bank PIM units
+(test:case "Aura offload API stripes 64-element dot-product and vec-add across 4 PIM banks" (lambda ()
+  (sim:reset! 1) (bus:reset-ids!)
+  (let* ((units (vector (pim:make-bank-unit 0 0 0 16 4)
+                        (pim:make-bank-unit 1 0 1 16 4)
+                        (pim:make-bank-unit 2 0 2 16 4)
+                        (pim:make-bank-unit 3 0 3 16 4)))
+         (phost (pim-host:make units 2))
+         (va (make-vector 64 0))
+         (vb (make-vector 64 0)))
+    (let init ((i 0))
+      (if (< i 64)
+          (begin (vector-set! va i (+ i 1))
+                 (vector-set! vb i 2)
+                 (init (+ i 1)))
+          #t))
+    ;; Expected dot product: 2 * (64*65/2) = 4160
+    (let ((dot (pim-host:offload-dot-product! phost va vb))
+          (sum (pim-host:offload-vec-add! phost va vb)))
+      (test:assert-eq dot 4160 "64-elem offloaded dot product = 4160")
+      (test:assert-eq (vector-ref sum 0) 3 "vec-add[0] = 1+2 = 3")
+      (test:assert-eq (vector-ref sum 63) 66 "vec-add[63] = 64+2 = 66")
+      (display (list 'BENCH_PIM_HOST 'dot dot 'stats (pim-host:stats phost))) (newline)))))
+
+(test:finish)

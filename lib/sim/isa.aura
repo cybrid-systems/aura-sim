@@ -550,6 +550,10 @@
 (definst sys
   (encoding (1101010100 10) (0 1) (01 2) (op1 3) (crn 4) (crm 4) (op2 3) (rt 5))
   (asm "sys") (class system) (semantics a64-sys))
+;; Custom PIM dispatch instruction in ARMv8-A unallocated space (00000001 ...)
+(definst pim-exec
+  (encoding (00000001 8) (000000000 9) (rn 5) (rm 5) (rd 5))
+  (asm "pim.exec") (class system) (semantics a64-pim-exec))
 
 ;; ── 3. Data processing — Register ──
 ;; Add/subtract shifted register

@@ -1,0 +1,212 @@
+;; lib/sim/pim_host.aura — Host Interfaces for PIM: MMIO, Custom AArch64 Instruction & Aura Offload API
+;;
+;; Pure Aura, modular on lib/sim/bus.aura, lib/sim/devices.aura, lib/sim/pim.aura, lib/sim/pim_dsl.aura.
+;; Provides all 3 host dispatch mechanisms:
+;;   1. PIM control register MMIO @ 0x0B000000 (CMD, STATUS, RESULT, BANK, GRF_A, GRF_B)
+;;   2. Custom AArch64 instruction 'pim-exec' (unallocated opcode 0x01000000: rn=cmd_word, rm=unit_id, rd=result)
+;;   3. High-level Aura offload API compiling kernels (dot-product, vec-add, vec-mul-relu) to PIM cmd sequences.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/bus" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/isa" all:)
+(require "lib/sim/devices" all:)
+(require "lib/sim/pim" all:)
+(require "lib/sim/pim_dsl" all:)
+
+(export sim:pim-host-module-info
+        VIRT_PIM_MMIO_BASE
+        pim-host:encode-custom-insn
+        pim-host:make pim-host:attach-mmio! pim-host:attach-cpu!
+        pim-host:dispatch-word! pim-host:offload-dot-product! pim-host:offload-vec-add!
+        pim-host:stats)
+
+(define (sim:pim-host-module-info)
+  (list "pim_host" "PIM host interfaces: MMIO control regs, custom AArch64 instruction, and Aura offload API"))
+
+;; PIM MMIO base address (0x0B000000 = 184549376, 4 KB, non-overlapping with QEMU virt devices)
+(define VIRT_PIM_MMIO_BASE 184549376)
+
+;; Encode custom AArch64 instruction: pim.exec rd, rn (cmd_word), rm (unit_id)
+;; Encoding: [00000001:8][000000000:9][rn:5][rm:5][rd:5]
+(define (pim-host:encode-custom-insn rd rn rm)
+  (+ 16777216
+     (arithmetic-shift (bitwise-and rn 31) 10)
+     (arithmetic-shift (bitwise-and rm 31) 5)
+     (bitwise-and rd 31)))
+
+;; Global CPU -> pim-host controller map for a64-pim-exec custom instruction
+(define *cpu-pim-host* (make-hash))
+
+;; ── PIM Host Controller (8 slots) ──
+;; 0: 'pim-host  1: units (vector of pim-unit)  2: master-ports (vector of 'cmd ports)
+;; 3: resp-boxes (vector of #(resp))  4: sel-bank (int)  5: last-result (number)
+;; 6: stats #(mmio-cmds insn-cmds offload-cmds total-bus-cycles)
+(define (pim-host:make units . args)
+  (let* ((link-lat (if (null? args) 2 (car args)))
+         (n (vector-length units))
+         (mports (make-vector n #f))
+         (rboxes (make-vector n #f)))
+    (let loop ((i 0))
+      (if (< i n)
+          (let* ((u (vector-ref units i))
+                 (rbox (vector #f))
+                 (mp (bus:make-port (string-append "pim-host.m" (number->string i))
+                                    'master 'cmd 64 64 1
+                                    (lambda (t x) (vector-set! rbox 0 (txn:payload x))))))
+            (bus:connect mp (pim:cmd-port u) link-lat 64)
+            (vector-set! mports i mp)
+            (vector-set! rboxes i rbox)
+            (loop (+ i 1)))
+          (vector 'pim-host units mports rboxes 0 0 (make-vector 4 0))))))
+
+(define (pim-host-inc! h idx delta)
+  (let ((st (vector-ref h 6)))
+    (vector-set! st idx (+ (vector-ref st idx) delta))))
+
+;; Translate a decoded defpim-cmd into a pim:submit-cmd! payload and run to completion over aura bus
+(define (pim-host:dispatch-word! h unit-id word . args)
+  (let* ((src-kind (if (null? args) 'offload (car args)))
+         (units (vector-ref h 1))
+         (uid (remainder unit-id (vector-length units)))
+         (u (vector-ref units uid))
+         (mp (vector-ref (vector-ref h 2) uid))
+         (rbox (vector-ref (vector-ref h 3) uid))
+         (d (pim-dsl:decode word)))
+    (if (not d)
+        (error "pim-host:dispatch-word!: invalid PIM command word")
+        #t)
+    (if (not (pim-dsl:validate d (pim:kind u)))
+        (error "pim-host:dispatch-word!: command scope incompatible with target PIM unit")
+        #t)
+    (let* ((name (pim-dsl:decoded-name d))
+           (cmd-payload
+             (cond
+               ((eq? name 'pim-reset)    '(reset-acc))
+               ((eq? name 'pim-vadd)     (list 'vadd (pim-dsl:operand d 'len)))
+               ((eq? name 'pim-vmul)     (list 'vmul (pim-dsl:operand d 'len)))
+               ((eq? name 'pim-vmac)     (list 'vmac (pim-dsl:operand d 'len)))
+               ((eq? name 'pim-vrelu)    (list 'vrelu (pim-dsl:operand d 'len)))
+               ((eq? name 'pim-wram-mac) (list 'wram-mac (pim-dsl:operand d 'a)
+                                               (pim-dsl:operand d 'b) (pim-dsl:operand d 'len)))
+               (else '(reset-acc))))
+           (t0 (sim:now)))
+      (vector-set! rbox 0 #f)
+      (pim:submit-cmd! mp u cmd-payload)
+      (sim:run (+ t0 100000))
+      (let* ((resp (vector-ref rbox 0))
+             (val (if resp (vector-ref resp 1) 0))
+             (lat (- (sim:now) t0)))
+        (vector-set! h 5 val)
+        (cond
+          ((eq? src-kind 'mmio) (pim-host-inc! h 0 1))
+          ((eq? src-kind 'insn) (pim-host-inc! h 1 1))
+          (else                 (pim-host-inc! h 2 1)))
+        (pim-host-inc! h 3 lat)
+        val))))
+
+;; 1. Attach PIM Control Register MMIO to mmio-map at VIRT_PIM_MMIO_BASE
+(define (pim-host:attach-mmio! h mmap . args)
+  (let ((base (if (null? args) VIRT_PIM_MMIO_BASE (car args))))
+    (mmio:register! mmap "pim-ctrl" base 4096
+      (lambda (off sz)
+        (cond
+          ((= off 4) 0) ;; STATUS: idle
+          ((= off 8) (vector-ref h 5)) ;; RESULT
+          ((= off 12) (vector-ref h 4)) ;; BANK
+          ((and (>= off 256) (< off 320))
+           (let ((u (vector-ref (vector-ref h 1) (vector-ref h 4))))
+             (vector-ref (pim:grf-a u) (quotient (- off 256) 4))))
+          (else 0)))
+      (lambda (off sz val)
+        (cond
+          ((= off 0) (pim-host:dispatch-word! h (vector-ref h 4) val 'mmio))
+          ((= off 12) (vector-set! h 4 (remainder val (vector-length (vector-ref h 1)))))
+          ((and (>= off 256) (< off 320))
+           (let ((u (vector-ref (vector-ref h 1) (vector-ref h 4))))
+             (pim:set-grf-a! u (quotient (- off 256) 4) val)))
+          ((and (>= off 512) (< off 576))
+           (let ((u (vector-ref (vector-ref h 1) (vector-ref h 4))))
+             (pim:set-grf-b! u (quotient (- off 512) 4) val)))
+          (else #t))))
+    h))
+
+;; 2. Attach custom AArch64 instruction 'a64-pim-exec' to a CPU
+(define (pim-host:attach-cpu! h c)
+  (hash-set! *cpu-pim-host* c h)
+  h)
+
+(cpu:register-semantics! 'a64-pim-exec
+  (lambda (c d pc word)
+    (let ((h (hash-ref *cpu-pim-host* c #f)))
+      (if (not h)
+          (cpu:halt! c (list 'exception 'pim-exec pc "pim-exec without attached pim-host"))
+          (let* ((rn (isa:operand d 'rn))
+                 (rm (isa:operand d 'rm))
+                 (rd (isa:operand d 'rd))
+                 (cmd-word (cpu:get-x-lo c rn))
+                 (unit-id  (cpu:get-x-lo c rm))
+                 (res (pim-host:dispatch-word! h unit-id cmd-word 'insn)))
+            (cpu:set-x-int! c rd res))))))
+
+;; 3. High-level Aura offload API: stripe vector dot-product across all bank PIM units
+(define (pim-host:offload-dot-product! h vec-a vec-b)
+  (let* ((units (vector-ref h 1))
+         (nu (vector-length units))
+         (n (min (vector-length vec-a) (vector-length vec-b)))
+         (reset-w (pim-dsl:encode 'pim-reset '((bank . 0)))))
+    ;; Reset all units
+    (let rst ((i 0))
+      (if (< i nu) (begin (pim-host:dispatch-word! h i reset-w 'offload) (rst (+ i 1))) #t))
+    ;; Chunk into 16-element tiles striped across banks
+    (let loop ((off 0) (u-idx 0))
+      (if (>= off n)
+          ;; Reduce partial accumulators across units
+          (let sum ((i 0) (tot 0))
+            (if (< i nu) (sum (+ i 1) (+ tot (pim:acc (vector-ref units i)))) tot))
+          (let* ((chunk (min 16 (- n off)))
+                 (u (vector-ref units u-idx)))
+            (let ld ((k 0))
+              (if (< k chunk)
+                  (begin (pim:set-grf-a! u k (vector-ref vec-a (+ off k)))
+                         (pim:set-grf-b! u k (vector-ref vec-b (+ off k)))
+                         (ld (+ k 1)))
+                  #t))
+            (let ((w (pim-dsl:encode 'pim-vmac (list (cons 'bank u-idx) (cons 'dst 0)
+                                                     (cons 'src1 0) (cons 'src2 1) (cons 'len chunk)))))
+              (pim-host:dispatch-word! h u-idx w 'offload))
+            (loop (+ off chunk) (remainder (+ u-idx 1) nu)))))))
+
+(define (pim-host:offload-vec-add! h vec-a vec-b)
+  (let* ((units (vector-ref h 1))
+         (nu (vector-length units))
+         (n (min (vector-length vec-a) (vector-length vec-b)))
+         (out (make-vector n 0)))
+    (let loop ((off 0) (u-idx 0))
+      (if (>= off n)
+          out
+          (let* ((chunk (min 16 (- n off)))
+                 (u (vector-ref units u-idx)))
+            (let ld ((k 0))
+              (if (< k chunk)
+                  (begin (pim:set-grf-a! u k (vector-ref vec-a (+ off k)))
+                         (pim:set-grf-b! u k (vector-ref vec-b (+ off k)))
+                         (ld (+ k 1)))
+                  #t))
+            (let ((w (pim-dsl:encode 'pim-vadd (list (cons 'bank u-idx) (cons 'dst 0)
+                                                     (cons 'src1 0) (cons 'src2 1) (cons 'len chunk)))))
+              (pim-host:dispatch-word! h u-idx w 'offload))
+            (let st ((k 0))
+              (if (< k chunk)
+                  (begin (vector-set! out (+ off k) (vector-ref (pim:grf-a u) k))
+                         (st (+ k 1)))
+                  #t))
+            (loop (+ off chunk) (remainder (+ u-idx 1) nu)))))))
+
+(define (pim-host:stats h)
+  (let ((st (vector-ref h 6)))
+    (list (cons 'mmio-cmds    (vector-ref st 0))
+          (cons 'insn-cmds    (vector-ref st 1))
+          (cons 'offload-cmds (vector-ref st 2))
+          (cons 'bus-cycles   (vector-ref st 3)))))
