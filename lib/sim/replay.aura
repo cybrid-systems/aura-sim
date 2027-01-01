@@ -1,0 +1,80 @@
+;; lib/sim/replay.aura — Deterministic Record & Replay for aura-sim
+;;
+;; Captures:
+;;   - PRNG seed & architecture configuration
+;;   - Timestamped external input events (UART RX / VirtIO / IRQ)
+;;   - Timestamped hot-swap events (replayed at exact tick boundaries via lib/sim/hot_swap)
+;;   - Deterministic S-expression serialization (save/load file) & byte-exact digest verification
+;; Pure Aura, zero third-party dependencies.
+
+(require "lib/sim/kernel" all:)
+(require "lib/sim/hot_swap" all:)
+
+(export sim:replay-module-info
+        replay:make-log replay:record-input! replay:record-hotswap!
+        replay:log-seed replay:log-config replay:log-inputs replay:log-hotswaps
+        replay:save-file! replay:load-file
+        replay:verify-exact)
+
+(define (sim:replay-module-info)
+  (list "replay" "Deterministic seed/config/external-input/hot-swap recorder and byte-exact verifier"))
+
+(define (replay:make-log seed config-alist)
+  (vector 'replay-log seed config-alist '() '()))
+
+(define (replay:log-seed log)     (vector-ref log 1))
+(define (replay:log-config log)   (vector-ref log 2))
+(define (replay:log-inputs log)   (reverse (vector-ref log 3)))
+(define (replay:log-hotswaps log) (reverse (vector-ref log 4)))
+
+(define (replay:record-input! log tick kind payload)
+  (vector-set! log 3 (cons (list tick kind payload) (vector-ref log 3))))
+
+(define (replay:record-hotswap! log tick slot-name strategy-name)
+  (vector-set! log 4 (cons (list tick slot-name strategy-name) (vector-ref log 4))))
+
+;; Pure-Aura deterministic S-expression serializer
+(define (sexp->str x)
+  (cond
+    ((null? x) "()")
+    ((number? x) (number->string x))
+    ((symbol? x) (symbol->string x))
+    ((string? x) (string-append """ x """))
+    ((boolean? x) (if x "#t" "#f"))
+    ((pair? x)
+     (let lp ((cur x) (acc "(") (first? #t))
+       (cond
+         ((null? cur) (string-append acc ")"))
+         ((pair? cur)
+          (lp (cdr cur)
+              (string-append acc (if first? "" " ") (sexp->str (car cur)))
+              #f))
+         (else
+          (string-append acc " . " (sexp->str cur) ")")))))
+    (else "()")))
+
+(define (replay:save-file! log path)
+  (let* ((data (list 'aura-sim-replay-v1
+                     (cons 'seed (replay:log-seed log))
+                     (cons 'config (replay:log-config log))
+                     (cons 'inputs (replay:log-inputs log))
+                     (cons 'hotswaps (replay:log-hotswaps log))))
+         (text (sexp->str data)))
+    (write-file path text)
+    (string-length text)))
+
+(define (replay:load-file path)
+  (let* ((text (read-file path))
+         (data (eval (string-append "'" text)))
+         (body (cdr data))
+         (seed (cdr (assq 'seed body)))
+         (cfg  (cdr (assq 'config body)))
+         (ins  (cdr (assq 'inputs body)))
+         (hss  (cdr (assq 'hotswaps body)))
+         (log  (replay:make-log seed cfg)))
+    (vector-set! log 3 (reverse ins))
+    (vector-set! log 4 (reverse hss))
+    log))
+
+(define (replay:verify-exact digest-a digest-b)
+  (equal? digest-a digest-b))
