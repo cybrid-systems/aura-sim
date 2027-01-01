@@ -94,9 +94,9 @@
   (let* ((sizes  (vector 32 64 128 256))
          (mults  (vector 0 3 5 7))
          (inits  (vector 1 2))
-         (sz     (vector-ref sizes (evo:rng-int! rng 0 4)))
-         (mul    (vector-ref mults (evo:rng-int! rng 0 4)))
-         (init-c (vector-ref inits (evo:rng-int! rng 0 2)))
+         (sz     (vector-ref sizes (evo:rng-int! rng 0 3)))
+         (mul    (vector-ref mults (evo:rng-int! rng 0 3)))
+         (init-c (vector-ref inits (evo:rng-int! rng 0 1)))
          (sz-s   (number->string sz))
          (mul-s  (number->string mul))
          (ic-s   (number->string init-c)))
@@ -110,8 +110,8 @@
 
 ;; Mutate prefetcher strategy: varies degree (1..4) and stride-table learning vs next-line
 (define (dse-prop:mutate-pf-code rng)
-  (let* ((deg   (+ 1 (evo:rng-int! rng 0 4)))
-         (mode  (evo:rng-int! rng 0 2))
+  (let* ((deg   (+ 1 (evo:rng-int! rng 0 3)))
+         (mode  (evo:rng-int! rng 0 1))
          (deg-s (number->string deg)))
     (if (= mode 0)
         ;; Next-N-line prefetcher
@@ -130,9 +130,9 @@
 ;; Mutate memory scheduler strategy: varies row-hit weight, age weight, and thread-fairness weight
 ;; Queue entry format: #(req-id row-hit? age thread-id)
 (define (dse-prop:mutate-sched-code rng)
-  (let* ((w-hit (+ 10 (* 10 (evo:rng-int! rng 0 6))))
-         (w-age (+ 1 (evo:rng-int! rng 0 5)))
-         (w-pri (* 5 (evo:rng-int! rng 0 4)))
+  (let* ((w-hit (+ 10 (* 10 (evo:rng-int! rng 0 4))))
+         (w-age (+ 1 (evo:rng-int! rng 0 4)))
+         (w-pri (* 5 (evo:rng-int! rng 0 3)))
          (wh-s  (number->string w-hit))
          (wa-s  (number->string w-age))
          (wp-s  (number->string w-pri)))
