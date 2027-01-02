@@ -1,0 +1,1377 @@
+;; lib/sim/arm64_dbt.aura — Profile-Guided AArch64 Guest-Block AOT Translator (Pure Aura)
+;; Translates hot guest AArch64 basic blocks (profiled live during FS boot) into straight-line
+;; pure-Aura std/csub functions, compiles incremental batches via:
+;;   aura --emit-c --no-runtime -> std/cbuild (gcc -O2 -march=native -fPIC) -> cbuild-link! -> std/ffi
+;; Content-hash cached per batch under /tmp/aura-sim-dbt-cache/.
+;; Guards every memory access on TLB hit, RAM bounds, alignment, code-bm (SMC), bgen, and slice;
+;; exits cleanly to the interpreter with exact PC & instruction count on any guard miss.
+
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
+
+(export arm64dbt:make-state
+        arm64dbt:compile-stub!
+        arm64dbt:compile-batch!
+        arm64dbt:link-engine!
+        arm64dbt:state-compile-ms
+        arm64dbt:state-blocks
+        arm64dbt:state-batches
+        arm64dbt:state-cache-hits)
+
+;; DBT session state vector (9 slots):
+;; 0: 'arm64-dbt  1: aura-bin  2: cache-dir  3: cpu-obj
+;; 4: batch-objs (list of .o paths, newest last)  5: batch-count
+;; 6: total-blocks  7: total-compile-ms  8: cache-hits
+(define (arm64dbt:make-state aura-bin cache-dir cpu-obj)
+  (shell (string-append "mkdir -p '" cache-dir "' '/tmp/aura-sim-dbt-cache'"))
+  (vector 'arm64-dbt aura-bin cache-dir cpu-obj '() 0 0 0 0))
+
+(define (arm64dbt:state-compile-ms st) (vector-ref st 7))
+(define (arm64dbt:state-blocks st)     (vector-ref st 6))
+(define (arm64dbt:state-batches st)    (vector-ref st 5))
+(define (arm64dbt:state-cache-hits st) (vector-ref st 8))
+
+(define (arm64dbt:n->s n) (number->string n))
+(define (arm64dbt:shl v s) (if (<= s 0) v (arm64dbt:shl (* v 2) (- s 1))))
+
+;; 64-bit FNV-1a-style mix in 60-bit positive fixnum space
+(define (arm64dbt:hash-step h v)
+  (bitwise-and (* (bitwise-xor h (bitwise-and v 4294967295)) 16777619) 4294967295))
+
+;; Compile the 5-line stub dbt-run-block (.o) used before any hot batch is compiled
+(define (arm64dbt:compile-stub! aura-bin cache-dir)
+  (let ((stub-aura (string-append cache-dir "/dbt_stub.aura"))
+        (stub-c    (string-append cache-dir "/dbt_stub.c")))
+    (write-file stub-aura
+      (string-append
+        "(require \"std/csub\" all:)
+"
+        "(c-struct Ram256 (b0 (Array U32 1)))
+"
+        "(c-sig dbt-run-block ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int Int Int Int Int Int Int Int Int Int) -> Int)
+"
+        "(define (dbt-run-block ram uart gs sysr jid cpa flo fhi el sp-el1 bare-i tgen rem bgen) 0)
+"
+        "(c-export dbt-run-block)
+"))
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" stub-aura "' '" stub-c "' >/dev/null 2>&1"))))
+      (if (not (= rc 0)) (error "arm64dbt: stub --emit-c failed") #t))
+    (cbuild-object! (read-file stub-c) (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
+
+;; Shared Ram256 struct + c-extern helpers + inline RAM/TLB fast-path emitted at top of each batch .aura
+(define (arm64dbt:batch-header)
+  (string-append
+    "(require \"std/csub\" all:)
+"
+    "(c-struct Ram256
+"
+    "  (b0 (Array U32 16777216))
+"
+    "  (b1 (Array U32 16777216))
+"
+    "  (b2 (Array U32 16777216))
+"
+    "  (b3 (Array U32 16777216))
+"
+    "  (ub (Array U32 4096))
+"
+    "  (tlb-vlo (Array U32 1024))
+"
+    "  (tlb-vhi (Array U32 1024))
+"
+    "  (tlb-ppn (Array U32 1024))
+"
+    "  (tlb-gen (Array U32 1024))
+"
+    "  (tlb-meta (Array U32 8))
+"
+    "  (bb-tag (Array U32 4096))
+"
+    "  (bb-gen (Array U32 4096))
+"
+    "  (bb-len (Array U8 4096))
+"
+    "  (bb-code (Array U32 65536))
+"
+    "  (bb-imm (Array U32 65536))
+"
+    "  (code-bm (Array U32 2048))
+"
+    "  (dbt-meta (Array U32 16))
+"
+    "  (bb-hits (Array U32 4096))
+"
+    "  (bb-jit-tag (Array U32 4096))
+"
+    "  (bb-jit-gen (Array U32 4096))
+"
+    "  (bb-jit-id (Array U32 4096))
+"
+    "  (hot-q-pa (Array U32 128))
+"
+    "  (hot-q-el (Array U32 128))
+  (dbt-code-bm (Array U32 2048)))
+"
+    "(c-extern a64-dbt-sysreg-read ((Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int) -> Int)
+"
+    "(c-sig a64-dbt-cond-holds (Int Int) -> Int)
+"
+    "(define (a64-dbt-cond-holds pstate cc)
+"
+    "  (let* ((nzcv (shift-right pstate 28))
+"
+    "         (n (bitwise-and (shift-right nzcv 3) 1))
+"
+    "         (z (bitwise-and (shift-right nzcv 2) 1))
+"
+    "         (c (bitwise-and (shift-right nzcv 1) 1))
+"
+    "         (v (bitwise-and nzcv 1))
+"
+    "         (base (cond ((< cc 2) z) ((< cc 4) c) ((< cc 6) n) ((< cc 8) v)
+"
+    "                     ((< cc 10) (if (and (= c 1) (= z 0)) 1 0))
+"
+    "                     ((< cc 12) (if (= n v) 1 0))
+"
+    "                     ((< cc 14) (if (and (= z 0) (= n v)) 1 0))
+"
+    "                     (else 1))))
+"
+    "    (if (and (= (bitwise-and cc 1) 1) (< cc 14)) (- 1 base) base)))
+"
+    "(c-sig a64-dbt-mul64-lo ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-mul64-lo gs alo ahi blo bhi)
+"
+    "  (let* ((a0 (bitwise-and alo 65535)) (a1 (shift-right alo 16))
+"
+    "         (b0 (bitwise-and blo 65535)) (b1 (shift-right blo 16))
+"
+    "         (p00 (* a0 b0)) (p01 (* a0 b1)) (p10 (* a1 b0)) (p11 (* a1 b1))
+"
+    "         (mid (+ (+ (shift-right p00 16) (bitwise-and p01 65535)) (bitwise-and p10 65535)))
+"
+    "         (rlo (bitwise-ior (bitwise-and p00 65535) (shift-left (bitwise-and mid 65535) 16)))
+"
+    "         (cry (+ (+ (shift-right mid 16) (shift-right p01 16)) (shift-right p10 16)))
+"
+    "         (lo-hi (bitwise-and (+ p11 cry) 4294967295))
+"
+    "         (x1 (bitwise-and (+ (* a0 (bitwise-and bhi 65535)) (bitwise-and (shift-left (+ (* a0 (shift-right bhi 16)) (* a1 (bitwise-and bhi 65535))) 16) 4294967295)) 4294967295))
+"
+    "         (x2 (bitwise-and (+ (* (bitwise-and ahi 65535) b0) (bitwise-and (shift-left (+ (* (bitwise-and ahi 65535) b1) (* (shift-right ahi 16) b0)) 16) 4294967295)) 4294967295)))
+"
+    "    (aset! gs 81 (bitwise-and (+ (+ lo-hi x1) x2) 4294967295)) rlo))
+"
+    "(c-sig a64-dbt-mulhu64 ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-mulhu64 gs alo ahi blo bhi)
+"
+    "  (let* ((a0 (bitwise-and alo 65535)) (a1 (shift-right alo 16)) (a2 (bitwise-and ahi 65535)) (a3 (shift-right ahi 16))
+"
+    "         (b0 (bitwise-and blo 65535)) (b1 (shift-right blo 16)) (b2 (bitwise-and bhi 65535)) (b3 (shift-right bhi 16))
+"
+    "         (s0 (* a0 b0)) (c1 (shift-right s0 16))
+"
+    "         (s1 (+ c1 (+ (* a0 b1) (* a1 b0)))) (c2 (shift-right s1 16))
+"
+    "         (s2 (+ c2 (+ (+ (* a0 b2) (* a1 b1)) (* a2 b0)))) (c3 (shift-right s2 16))
+"
+    "         (s3 (+ c3 (+ (+ (+ (* a0 b3) (* a1 b2)) (* a2 b1)) (* a3 b0)))) (c4 (shift-right s3 16))
+"
+    "         (s4 (+ c4 (+ (+ (* a1 b3) (* a2 b2)) (* a3 b1)))) (r4 (bitwise-and s4 65535)) (c5 (shift-right s4 16))
+"
+    "         (s5 (+ c5 (+ (* a2 b3) (* a3 b2)))) (r5 (bitwise-and s5 65535)) (c6 (shift-right s5 16))
+"
+    "         (s6 (+ c6 (* a3 b3))) (r6 (bitwise-and s6 65535)) (r7 (bitwise-and (shift-right s6 16) 65535)))
+"
+    "    (aset! gs 81 (bitwise-ior r6 (shift-left r7 16))) (bitwise-ior r4 (shift-left r5 16))))
+"
+    "(c-sig d-u32 (Int) -> Int)
+"
+    "(define (d-u32 v) (bitwise-and v 4294967295))
+"
+    "(c-sig a64-dbt-srl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
+"
+    "(define (a64-dbt-srl64 gs lo hi sh)
+"
+    "  (let ((s (bitwise-and sh 63)))
+"
+    "    (if (= s 0) (begin (aset! gs 81 hi) lo)
+"
+    "        (if (< s 32)
+"
+    "            (begin (aset! gs 81 (shift-right hi s)) (bitwise-and (bitwise-ior (shift-right lo s) (shift-left hi (- 32 s))) 4294967295))
+"
+    "            (begin (aset! gs 81 0) (shift-right hi (- s 32)))))))
+"
+    "(c-sig a64-dbt-shl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
+"
+    "(define (a64-dbt-shl64 gs lo hi sh)
+"
+    "  (let ((s (bitwise-and sh 63)))
+"
+    "    (if (= s 0) (begin (aset! gs 81 hi) lo)
+"
+    "        (if (< s 32)
+"
+    "            (begin (aset! gs 81 (bitwise-and (bitwise-ior (shift-left hi s) (shift-right lo (- 32 s))) 4294967295)) (bitwise-and (shift-left lo s) 4294967295))
+"
+    "            (begin (aset! gs 81 (bitwise-and (shift-left lo (- s 32)) 4294967295)) 0)))))
+"
+    "(c-sig a64-dbt-shift-val ((Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-shift-val gs sf lo hi st sh)
+"
+    "  (let ((vlo (bitwise-and lo 4294967295)) (vhi (if (= sf 1) (bitwise-and hi 4294967295) 0)) (s (if (= sf 1) (bitwise-and sh 63) (bitwise-and sh 31))))
+"
+    "    (cond ((= s 0) (aset! gs 81 vhi) vlo)
+"
+    "          ((= st 0) (if (= sf 1) (a64-dbt-shl64 gs vlo vhi s) (begin (aset! gs 81 0) (bitwise-and (shift-left vlo s) 4294967295))))
+"
+    "          ((= st 1) (if (= sf 1) (a64-dbt-srl64 gs vlo vhi s) (begin (aset! gs 81 0) (shift-right vlo s))))
+"
+    "          ((= st 2) (if (= sf 1)
+"
+    "                        (let ((neg (>= vhi 2147483648)))
+"
+    "                          (if (< s 32)
+"
+    "                              (let ((nh (bitwise-ior (shift-right vhi s) (if neg (bitwise-and (shift-left 4294967295 (- 32 s)) 4294967295) 0)))
+"
+    "                                    (nl (bitwise-and (bitwise-ior (shift-right vlo s) (shift-left vhi (- 32 s))) 4294967295)))
+"
+    "                                (aset! gs 81 nh) nl)
+"
+    "                              (let ((nl (bitwise-ior (shift-right vhi (- s 32)) (if neg (bitwise-and (shift-left 4294967295 (- 64 s)) 4294967295) 0))))
+"
+    "                                (aset! gs 81 (if neg 4294967295 0)) nl)))
+"
+    "                        (begin (aset! gs 81 0) (bitwise-ior (shift-right vlo s) (if (>= vlo 2147483648) (bitwise-and (shift-left 4294967295 (- 32 s)) 4294967295) 0)))))
+"
+    "          (else (if (= sf 1)
+"
+    "                    (let* ((rl (a64-dbt-srl64 gs vlo vhi s)) (rh (aref gs 81)) (ll (a64-dbt-shl64 gs vlo vhi (- 64 s))) (lh (aref gs 81)))
+"
+    "                      (aset! gs 81 (bitwise-ior rh lh)) (bitwise-ior rl ll))
+"
+    "                    (begin (aset! gs 81 0) (bitwise-and (bitwise-ior (shift-right vlo s) (shift-left vlo (- 32 s))) 4294967295)))))))
+"
+    "(c-sig a64-dbt-addsub-flags ((Ptr (Array Int 128)) Int Int Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-addsub-flags gs sf alo ahi blo bhi is-sub cin set-f)
+"
+    "  (let* ((al (bitwise-and alo 4294967295)) (ah (if (= sf 1) (bitwise-and ahi 4294967295) 0))
+"
+    "         (bl0 (bitwise-and blo 4294967295)) (bh0 (if (= sf 1) (bitwise-and bhi 4294967295) 0))
+"
+    "         (bl (if (= is-sub 1) (bitwise-xor bl0 4294967295) bl0)) (bh (if (= is-sub 1) (if (= sf 1) (bitwise-xor bh0 4294967295) 0) bh0))
+"
+    "         (sl (+ (+ al bl) cin)) (rlo (bitwise-and sl 4294967295)) (c0 (shift-right sl 32)))
+"
+    "    (if (= sf 1)
+"
+    "        (let* ((sh (+ (+ ah bh) c0)) (rhi (bitwise-and sh 4294967295)) (cf (shift-right sh 32)))
+"
+    "          (if (= set-f 1)
+"
+    "              (let* ((nf (if (>= rhi 2147483648) 8 0)) (zf (if (and (= rlo 0) (= rhi 0)) 4 0))
+"
+    "                     (vf (if (>= (bitwise-and (bitwise-and (bitwise-xor ah rhi) (bitwise-xor bh rhi)) 2147483648) 2147483648) 1 0)))
+"
+    "                (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior (shift-left cf 1) vf)) 28))) 0) 0)
+"
+    "          (aset! gs 81 rhi) rlo)
+"
+    "        (begin
+"
+    "          (if (= set-f 1)
+"
+    "              (let* ((nf (if (>= rlo 2147483648) 8 0)) (zf (if (= rlo 0) 4 0))
+"
+    "                     (vf (if (>= (bitwise-and (bitwise-and (bitwise-xor al rlo) (bitwise-xor bl rlo)) 2147483648) 2147483648) 1 0)))
+"
+    "                (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior (shift-left c0 1) vf)) 28))) 0) 0)
+"
+    "          (aset! gs 81 0) rlo))))
+"
+    "(c-sig d-r32 ((Ptr Ram256) Int) -> Int)
+"
+    "(define (d-r32 ram widx)
+"
+    "  (if (< widx 16777216) (aref (Ram256-b0 ram) widx)
+"
+    "      (let ((bank (shift-right widx 24)) (i (bitwise-and widx 16777215)))
+"
+    "        (cond ((= bank 1) (aref (Ram256-b1 ram) i)) ((= bank 2) (aref (Ram256-b2 ram) i)) ((= bank 3) (aref (Ram256-b3 ram) i)) (else 0)))))
+"
+    "(c-sig d-w32-ok ((Ptr Ram256) Int Int) -> Int)
+"
+    "(define (d-w32-ok ram widx val)
+"
+    "  (let ((pg (shift-right widx 10)))
+"
+    "    (if (and (< pg 65536) (not (= (bitwise-and (aref (Ram256-code-bm ram) (shift-right pg 5)) (shift-left 1 (bitwise-and pg 31))) 0))) 0
+"
+    "        (let ((v (bitwise-and val 4294967295)))
+"
+    "          (if (< widx 16777216) (begin (aset! (Ram256-b0 ram) widx v) 1)
+"
+    "              (let ((bank (shift-right widx 24)) (i (bitwise-and widx 16777215)))
+"
+    "                (cond ((= bank 1) (aset! (Ram256-b1 ram) i v) 1) ((= bank 2) (aset! (Ram256-b2 ram) i v) 1) ((= bank 3) (aset! (Ram256-b3 ram) i v) 1) (else 0))))))))
+"
+    "(c-sig d-tlb ((Ptr Ram256) Int Int Int Int) -> Int)
+"
+    "(define (d-tlb ram bare-i tgen elo ehi)
+"
+    "  (if (= bare-i 1) (bitwise-ior (shift-left (bitwise-and ehi 65535) 32) elo)
+"
+    "      (let ((ts (bitwise-and (shift-right elo 12) 1023)))
+"
+    "        (if (and (= (aref (Ram256-tlb-gen ram) ts) tgen) (= (aref (Ram256-tlb-vlo ram) ts) (bitwise-and elo 4294963200)) (= (aref (Ram256-tlb-vhi ram) ts) ehi))
+"
+    "            (bitwise-ior (shift-left (aref (Ram256-tlb-ppn ram) ts) 12) (bitwise-and elo 4095)) -1))))
+"
+    "(c-sig d-set-pc ((Ptr (Array Int 128)) Int Int) -> Int)
+"
+    "(define (d-set-pc gs lo hi) (aset! gs 32 lo) (aset! gs 80 hi) 0)
+"
+    "(c-sig a64-dbt-ld64 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ld64 ram gs bare-i tgen elo ehi rd)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177276) (= (bitwise-and mpa 3) 0))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (< rd 31) (begin (aset! gs rd (d-r32 ram wi)) (aset! gs (+ rd 48) (d-r32 ram (+ wi 1)))) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-st64 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-st64 ram gs bare-i tgen elo ehi vlo vhi)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177276) (= (bitwise-and mpa 3) 0))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (and (= (d-w32-ok ram wi vlo) 1) (= (d-w32-ok ram (+ wi 1) vhi) 1)) 1 0)) 0)))
+"
+    "(c-sig a64-dbt-ld32 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ld32 ram gs bare-i tgen elo ehi rd)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177280) (= (bitwise-and mpa 3) 0))
+"
+    "        (begin (if (< rd 31) (begin (aset! gs rd (d-r32 ram (shift-right (- mpa 1073741824) 2))) (aset! gs (+ rd 48) 0)) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-ldsw ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ldsw ram gs bare-i tgen elo ehi rd)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177280) (= (bitwise-and mpa 3) 0))
+"
+    "        (let ((v (d-r32 ram (shift-right (- mpa 1073741824) 2))))
+"
+    "          (if (< rd 31) (begin (aset! gs rd v) (aset! gs (+ rd 48) (if (>= v 2147483648) 4294967295 0))) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-st32 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-st32 ram gs bare-i tgen elo ehi vlo)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177280) (= (bitwise-and mpa 3) 0) (= (d-w32-ok ram (shift-right (- mpa 1073741824) 2) vlo) 1)) 1 0)))
+"
+    "(c-sig a64-dbt-ld8 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ld8 ram gs bare-i tgen elo ehi rd)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177280))
+"
+    "        (let* ((off (- mpa 1073741824)) (b (bitwise-and (shift-right (d-r32 ram (shift-right off 2)) (shift-left (bitwise-and off 3) 3)) 255)))
+"
+    "          (if (< rd 31) (begin (aset! gs rd b) (aset! gs (+ rd 48) 0)) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-st8 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-st8 ram gs bare-i tgen elo ehi val)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177280))
+"
+    "        (let* ((off (- mpa 1073741824)) (wi (shift-right off 2)) (sh (shift-left (bitwise-and off 3) 3))
+"
+    "               (w (d-r32 ram wi)) (nw (bitwise-ior (bitwise-and w (bitwise-xor (shift-left 255 sh) 4294967295)) (shift-left (bitwise-and val 255) sh))))
+"
+    "          (d-w32-ok ram wi nw)) 0)))
+"
+    "(c-sig a64-dbt-ld16 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ld16 ram gs bare-i tgen elo ehi rd)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177278) (= (bitwise-and mpa 1) 0))
+"
+    "        (let* ((off (- mpa 1073741824)) (b (bitwise-and (shift-right (d-r32 ram (shift-right off 2)) (shift-left (bitwise-and off 2) 3)) 65535)))
+"
+    "          (if (< rd 31) (begin (aset! gs rd b) (aset! gs (+ rd 48) 0)) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-st16 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-st16 ram gs bare-i tgen elo ehi val)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177278) (= (bitwise-and mpa 1) 0))
+"
+    "        (let* ((off (- mpa 1073741824)) (wi (shift-right off 2)) (sh (shift-left (bitwise-and off 2) 3))
+"
+    "               (w (d-r32 ram wi)) (nw (bitwise-ior (bitwise-and w (bitwise-xor (shift-left 65535 sh) 4294967295)) (shift-left (bitwise-and val 65535) sh))))
+"
+    "          (d-w32-ok ram wi nw)) 0)))
+"
+    "(c-sig a64-dbt-ldp64 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ldp64 ram gs bare-i tgen elo ehi rd rm)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177268) (= (bitwise-and mpa 3) 0) (<= (bitwise-and mpa 4095) 4080))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (< rd 31) (begin (aset! gs rd (d-r32 ram wi)) (aset! gs (+ rd 48) (d-r32 ram (+ wi 1)))) 0)
+"
+    "          (if (< rm 31) (begin (aset! gs rm (d-r32 ram (+ wi 2))) (aset! gs (+ rm 48) (d-r32 ram (+ wi 3)))) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-stp64 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-stp64 ram gs bare-i tgen elo ehi v0l v0h v1l v1h)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177268) (= (bitwise-and mpa 3) 0) (<= (bitwise-and mpa 4095) 4080))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (and (= (d-w32-ok ram wi v0l) 1) (= (d-w32-ok ram (+ wi 1) v0h) 1) (= (d-w32-ok ram (+ wi 2) v1l) 1) (= (d-w32-ok ram (+ wi 3) v1h) 1)) 1 0)) 0)))
+"
+    "(c-sig a64-dbt-ldp32 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-ldp32 ram gs bare-i tgen elo ehi rd rm)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177276) (= (bitwise-and mpa 3) 0) (<= (bitwise-and mpa 4095) 4088))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (< rd 31) (begin (aset! gs rd (d-r32 ram wi)) (aset! gs (+ rd 48) 0)) 0)
+"
+    "          (if (< rm 31) (begin (aset! gs rm (d-r32 ram (+ wi 1))) (aset! gs (+ rm 48) 0)) 0) 1) 0)))
+"
+    "(c-sig a64-dbt-stp32 ((Ptr Ram256) (Ptr (Array Int 128)) Int Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-stp32 ram gs bare-i tgen elo ehi v0l v1l)
+"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))
+"
+    "    (if (and (>= mpa 1073741824) (< mpa 1342177276) (= (bitwise-and mpa 3) 0) (<= (bitwise-and mpa 4095) 4088))
+"
+    "        (let ((wi (shift-right (- mpa 1073741824) 2)))
+"
+    "          (if (and (= (d-w32-ok ram wi v0l) 1) (= (d-w32-ok ram (+ wi 1) v1l) 1)) 1 0)) 0)))
+"))
+
+;; Helpers to emit register reads/writes with compile-time constant indices!
+(define (arm64dbt:rlo r sp?)
+  (if (= r 31)
+      (if sp? "(if (= sp-el1 1) (aref gs 31) (aref gs 44))" "0")
+      (string-append "(aref gs " (arm64dbt:n->s r) ")")))
+
+(define (arm64dbt:rhi r sf sp?)
+  (if (= sf 0) "0"
+      (if (= r 31)
+          (if sp? "(if (= sp-el1 1) (aref gs 79) (aref gs 45))" "0")
+          (string-append "(aref gs " (arm64dbt:n->s (+ r 48)) ")"))))
+
+(define (arm64dbt:wreg r sp? lo-expr hi-expr)
+  (if (= r 31)
+      (if sp?
+          (string-append "(if (= sp-el1 1) (begin (aset! gs 31 " lo-expr ") (aset! gs 79 " hi-expr ")) (begin (aset! gs 44 " lo-expr ") (aset! gs 45 " hi-expr ")))")
+          "0")
+      (string-append "(begin (aset! gs " (arm64dbt:n->s r) " " lo-expr ") (aset! gs " (arm64dbt:n->s (+ r 48)) " " hi-expr "))")))
+
+;; Emit PC-at-op-k expression: (alo, ahi) from block entry (slo, shi) + k*4
+(define (arm64dbt:bail-at k)
+  (let ((off (* k 4)))
+    (if (= off 0)
+        "(begin (d-set-pc gs slo shi) (- 0 (+ done 1)))"
+        (string-append "(let* ((bs (+ slo " (arm64dbt:n->s off) ")) (blo (if (>= bs 4294967296) (- bs 4294967296) bs)) (bhi (if (>= bs 4294967296) (d-u32 (+ shi 1)) shi))) (d-set-pc gs blo bhi) (- 0 (+ done " (arm64dbt:n->s (+ k 1)) ")))"))))
+
+;; Emit one translated AArch64 instruction wrapping cont (CPS style so bailouts short-circuit cleanly!)
+;; Returns (cons ok? code-str). If ok? is #f, caller truncates block at k and bails out at k.
+(define (arm64dbt:emit-op k bop rd rn rm sf rawi imm cont)
+  (let ((s (arm64dbt:n->s k))
+        (bail (arm64dbt:bail-at k)))
+    (cond
+      ;; NOP / HINT / BARRIER (32) -> ZERO host instructions!
+      ((= bop 32) (cons #t cont))
+
+      ;; ADD imm (1)
+      ((= bop 1)
+       (cons #t
+         (if (= sf 0)
+             (string-append "(begin " (arm64dbt:wreg rd #t (string-append "(bitwise-and (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) ") 4294967295)") "0") " " cont ")")
+             (string-append "(let ((v (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+                            (arm64dbt:wreg rd #t "(bitwise-and v 4294967295)" (string-append "(bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right v 32)) 4294967295)"))
+                            " " cont ")"))))
+
+      ;; SUB imm (2)
+      ((= bop 2)
+       (cons #t
+         (if (= sf 0)
+             (string-append "(begin " (arm64dbt:wreg rd #t (string-append "(bitwise-and (- " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) ") 4294967295)") "0") " " cont ")")
+             (string-append "(let* ((alo " (arm64dbt:rlo rn #t) ") (d (- alo " (arm64dbt:n->s imm) "))) "
+                            (arm64dbt:wreg rd #t "(bitwise-and d 4294967295)" (string-append "(bitwise-and (- " (arm64dbt:rhi rn 1 #t) " (if (< d 0) 1 0)) 4294967295)"))
+                            " " cont ")"))))
+
+      ;; ADDS imm (3)
+      ((= bop 3)
+       (cons #t
+         (string-append "(let ((rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #t) " " (arm64dbt:rhi rn sf #t) " " (arm64dbt:n->s rawi) " 0 0 0 1))) "
+                        (arm64dbt:wreg rd #f "rlo" "(aref gs 81)") " " cont ")")))
+
+      ;; SUBS imm / CMP imm (4) — inline NZCV!
+      ((= bop 4)
+       (cons #t
+         (if (= sf 0)
+             (string-append
+               "(let* ((alo " (arm64dbt:rlo rn #t) ") (d (- alo " (arm64dbt:n->s rawi) ")) (rlo (bitwise-and d 4294967295)) "
+               "(nf (if (>= rlo 2147483648) 8 0)) (zf (if (= rlo 0) 4 0)) (cf (if (>= d 0) 2 0)) "
+               "(vf (if (>= (bitwise-and (bitwise-and (bitwise-xor alo " (arm64dbt:n->s rawi) ") (bitwise-xor alo rlo)) 2147483648) 2147483648) 1 0))) "
+               "(aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior cf vf)) 28))) "
+               (arm64dbt:wreg rd #f "rlo" "0") " " cont ")")
+             (string-append
+               "(let* ((alo " (arm64dbt:rlo rn #t) ") (ahi " (arm64dbt:rhi rn 1 #t) ") (d (- alo " (arm64dbt:n->s rawi) ")) "
+               "(rlo (bitwise-and d 4294967295)) (dh (- ahi (if (< d 0) 1 0))) (rhi (bitwise-and dh 4294967295)) "
+               "(nf (if (>= rhi 2147483648) 8 0)) (zf (if (and (= rlo 0) (= rhi 0)) 4 0)) (cf (if (>= dh 0) 2 0)) "
+               "(vf (if (>= (bitwise-and (bitwise-and ahi (bitwise-xor ahi rhi)) 2147483648) 2147483648) 1 0))) "
+               "(aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior cf vf)) 28))) "
+               (arm64dbt:wreg rd #f "rlo" "rhi") " " cont ")"))))
+
+      ;; MOVZ (5): hw = rawi >> 16, i16 = rawi & 65535
+      ((= bop 5)
+       (let* ((hw  (quotient rawi 65536))
+              (i16 (bitwise-and rawi 65535))
+              (lo  (cond ((= hw 0) i16) ((= hw 1) (* i16 65536)) (else 0)))
+              (hi  (if (= sf 0) 0 (cond ((= hw 2) i16) ((= hw 3) (* i16 65536)) (else 0)))))
+         (cons #t (string-append "(begin " (arm64dbt:wreg rd #f (arm64dbt:n->s lo) (arm64dbt:n->s hi)) " " cont ")"))))
+
+      ;; MOVK (6): hw = rawi >> 16, i16 = rawi & 65535
+      ((= bop 6)
+       (if (= rd 31)
+           (cons #t cont)
+           (let ((hw (quotient rawi 65536)) (i16 (bitwise-and rawi 65535)))
+             (cond
+               ((= hw 0)
+                (cons #t (string-append "(begin (aset! gs " (arm64dbt:n->s rd) " (bitwise-ior (bitwise-and (aref gs " (arm64dbt:n->s rd) ") 4294901760) " (arm64dbt:n->s i16) ")) "
+                                        (if (= sf 0) (string-append "(aset! gs " (arm64dbt:n->s (+ rd 48)) " 0) ") "") cont ")")))
+               ((= hw 1)
+                (cons #t (string-append "(begin (aset! gs " (arm64dbt:n->s rd) " (bitwise-ior (bitwise-and (aref gs " (arm64dbt:n->s rd) ") 65535) " (arm64dbt:n->s (* i16 65536)) ")) "
+                                        (if (= sf 0) (string-append "(aset! gs " (arm64dbt:n->s (+ rd 48)) " 0) ") "") cont ")")))
+               ((= hw 2)
+                (cons #t (if (= sf 0) (string-append "(begin (aset! gs " (arm64dbt:n->s (+ rd 48)) " 0) " cont ")")
+                             (string-append "(begin (aset! gs " (arm64dbt:n->s (+ rd 48)) " (bitwise-ior (bitwise-and (aref gs " (arm64dbt:n->s (+ rd 48)) ") 4294901760) " (arm64dbt:n->s i16) ")) " cont ")"))))
+               (else
+                (cons #t (if (= sf 0) (string-append "(begin (aset! gs " (arm64dbt:n->s (+ rd 48)) " 0) " cont ")")
+                             (string-append "(begin (aset! gs " (arm64dbt:n->s (+ rd 48)) " (bitwise-ior (bitwise-and (aref gs " (arm64dbt:n->s (+ rd 48)) ") 65535) " (arm64dbt:n->s (* i16 65536)) ")) " cont ")"))))))))
+
+      ;; MOVN (7): hw = rawi >> 16, i16 = rawi & 65535
+      ((= bop 7)
+       (let* ((hw  (quotient rawi 65536))
+              (i16 (bitwise-and rawi 65535))
+              (lo  (cond ((= hw 0) (bitwise-xor i16 4294967295)) ((= hw 1) (bitwise-xor (* i16 65536) 4294967295)) (else 4294967295)))
+              (hi  (if (= sf 0) 0 (cond ((= hw 2) (bitwise-xor i16 4294967295)) ((= hw 3) (bitwise-xor (* i16 65536) 4294967295)) (else 4294967295)))))
+         (cons #t (string-append "(begin " (arm64dbt:wreg rd #f (arm64dbt:n->s lo) (arm64dbt:n->s hi)) " " cont ")"))))
+
+      ;; ADR (8)
+      ((= bop 8)
+       (let ((off (+ (* k 4) imm)))
+         (cons #t (string-append "(let ((s (+ slo " (arm64dbt:n->s off) "))) "
+                                 (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" "(bitwise-and (+ shi (shift-right s 32)) 4294967295)")
+                                 " " cont ")"))))
+
+      ;; ADRP (9)
+      ((= bop 9)
+       (let ((pgoff (* k 4)))
+         (cons #t (string-append "(let* ((ap (+ slo " (arm64dbt:n->s pgoff) ")) (alo (if (>= ap 4294967296) (- ap 4294967296) ap)) (ahi (if (>= ap 4294967296) (d-u32 (+ shi 1)) shi)) "
+                                 "(s (+ (bitwise-and alo 4294963200) " (arm64dbt:n->s imm) "))) "
+                                 (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" "(bitwise-and (+ ahi (shift-right s 32)) 4294967295)")
+                                 " " cont ")"))))
+
+      ;; ADD reg shifted (10)
+      ((= bop 10)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= sh 0)
+               (if (= sf 0)
+                   (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-and (+ " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) ") 4294967295)") "0") " " cont ")")
+                   (string-append "(let ((s (+ " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) "))) "
+                                  (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (string-append "(bitwise-and (+ (+ " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rhi rm 1 #f) ") (shift-right s 32)) 4294967295)"))
+                                  " " cont ")"))
+               (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                              "(bhi " (if (= sf 0) "0" "(aref gs 81)") ") (s (+ " (arm64dbt:rlo rn #f) " blo))) "
+                              (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (if (= sf 0) "0" (string-append "(bitwise-and (+ (+ " (arm64dbt:rhi rn 1 #f) " bhi) (shift-right s 32)) 4294967295)")))
+                              " " cont ")")))))
+
+      ;; SUB reg shifted (11)
+      ((= bop 11)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= sh 0)
+               (if (= sf 0)
+                   (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-and (- " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) ") 4294967295)") "0") " " cont ")")
+                   (string-append "(let ((d (- " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) "))) "
+                                  (arm64dbt:wreg rd #f "(bitwise-and d 4294967295)" (string-append "(bitwise-and (- (- " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rhi rm 1 #f) ") (if (< d 0) 1 0)) 4294967295)"))
+                                  " " cont ")"))
+               (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                              "(bhi " (if (= sf 0) "0" "(aref gs 81)") ") (d (- " (arm64dbt:rlo rn #f) " blo))) "
+                              (arm64dbt:wreg rd #f "(bitwise-and d 4294967295)" (if (= sf 0) "0" (string-append "(bitwise-and (- (- " (arm64dbt:rhi rn 1 #f) " bhi) (if (< d 0) 1 0)) 4294967295)")))
+                              " " cont ")")))))
+
+      ;; SUBS / CMP reg shifted (12)
+      ((= bop 12)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= sh 0)
+               (string-append "(let ((rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " 1 1 1))) "
+                              (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")
+               (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                              "(bhi " (if (= sf 0) "0" "(aref gs 81)") ") "
+                              "(rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " blo bhi 1 1 1))) "
+                              (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")))))
+
+      ;; ORR / MOV shifted reg (13) — specialized for MOV (rn=31, sh=0)!
+      ((= bop 13)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= rd 31) cont
+               (if (= sh 0)
+                   (if (= rn 31)
+                       (string-append "(begin " (arm64dbt:wreg rd #f (arm64dbt:rlo rm #f) (arm64dbt:rhi rm sf #f)) " " cont ")")
+                       (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-ior " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) ")")
+                                                               (if (= sf 0) "0" (string-append "(bitwise-ior " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rhi rm 1 #f) ")"))) " " cont ")"))
+                   (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                                  "(bhi " (if (= sf 0) "0" "(aref gs 81)") ")) "
+                                  (arm64dbt:wreg rd #f (if (= rn 31) "blo" (string-append "(bitwise-ior " (arm64dbt:rlo rn #f) " blo)"))
+                                                 (if (= sf 0) "0" (if (= rn 31) "bhi" (string-append "(bitwise-ior " (arm64dbt:rhi rn 1 #f) " bhi)")))) " " cont ")"))))))
+
+      ;; AND reg shifted (14)
+      ((= bop 14)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= rd 31) cont
+               (if (= sh 0)
+                   (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-and " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) ")")
+                                                           (if (= sf 0) "0" (string-append "(bitwise-and " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rhi rm 1 #f) ")"))) " " cont ")")
+                   (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                                  "(bhi " (if (= sf 0) "0" "(aref gs 81)") ")) "
+                                  (arm64dbt:wreg rd #f (string-append "(bitwise-and " (arm64dbt:rlo rn #f) " blo)")
+                                                 (if (= sf 0) "0" (string-append "(bitwise-and " (arm64dbt:rhi rn 1 #f) " bhi)"))) " " cont ")"))))))
+
+      ;; EOR reg shifted (15)
+      ((= bop 15)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= rd 31) cont
+               (if (= sh 0)
+                   (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-xor " (arm64dbt:rlo rn #f) " " (arm64dbt:rlo rm #f) ")")
+                                                           (if (= sf 0) "0" (string-append "(bitwise-xor " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rhi rm 1 #f) ")"))) " " cont ")")
+                   (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                                  "(bhi " (if (= sf 0) "0" "(aref gs 81)") ")) "
+                                  (arm64dbt:wreg rd #f (string-append "(bitwise-xor " (arm64dbt:rlo rn #f) " blo)")
+                                                 (if (= sf 0) "0" (string-append "(bitwise-xor " (arm64dbt:rhi rn 1 #f) " bhi)"))) " " cont ")"))))))
+
+      ;; LDR X unsigned offset (16)
+      ((= bop 16)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ld64 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))")))
+
+      ;; STR X unsigned offset (17)
+      ((= bop 17)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-st64 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:rlo rd #f) " " (arm64dbt:rhi rd 1 #f) ") 1) " cont " " bail "))")))
+
+      ;; LDR W unsigned offset (18)
+      ((= bop 18)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ld32 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))")))
+
+      ;; STR W unsigned offset (19)
+      ((= bop 19)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-st32 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:rlo rd #f) ") 1) " cont " " bail "))")))
+
+      ;; LDRB unsigned offset (20)
+      ((= bop 20)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ld8 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))")))
+
+      ;; STRB unsigned offset (21)
+      ((= bop 21)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-st8 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:rlo rd #f) ") 1) " cont " " bail "))")))
+
+      ;; LDP X (22: sf=0 signed-off, sf=1 post-index)
+      ((= bop 22)
+       (cons #t
+         (if (= sf 0)
+             (string-append
+               "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+               "(if (= (a64-dbt-ldp64 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) " " (arm64dbt:n->s rm) ") 1) " cont " " bail "))")
+             (string-append
+               "(let ((blo " (arm64dbt:rlo rn #t) ") (bhi " (arm64dbt:rhi rn 1 #t) ")) "
+               "(if (= (a64-dbt-ldp64 ram gs bare-i tgen blo bhi " (arm64dbt:n->s rd) " " (arm64dbt:n->s rm) ") 1) "
+               "(let ((ns (+ blo " (arm64dbt:n->s imm) "))) " (arm64dbt:wreg rn #t "(bitwise-and ns 4294967295)" "(bitwise-and (+ bhi (shift-right ns 32)) 4294967295)") " " cont ") " bail "))"))))
+
+      ;; STP X (23: sf=0 signed-off, sf=1 pre-index)
+      ((= bop 23)
+       (cons #t
+         (string-append
+           "(let* ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) ")) (elo (bitwise-and es 4294967295)) (ehi (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295))) "
+           "(if (= (a64-dbt-stp64 ram gs bare-i tgen elo ehi " (arm64dbt:rlo rd #f) " " (arm64dbt:rhi rd 1 #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm 1 #f) ") 1) "
+           "(begin " (if (= sf 1) (arm64dbt:wreg rn #t "elo" "ehi") "0") " " cont ") " bail "))")))
+
+      ;; UBFM (34: LSR / LSL / UBFX) — compile-time constant immr/imms/masks!
+      ((= bop 34)
+       (if (= rd 31) (cons #t cont)
+           (let* ((immr  (quotient rawi 256))
+                  (imms  (bitwise-and rawi 255))
+                  (dsize (if (= sf 1) 64 32)))
+             (if (>= imms immr)
+                 (let* ((width (+ (- imms immr) 1))
+                        (wmlo  (if (>= width 32) 4294967295 (- (arm64dbt:shl 1 width) 1)))
+                        (wmhi  (if (<= width 32) 0 (if (= width 64) 4294967295 (- (arm64dbt:shl 1 (- width 32)) 1)))))
+                   (cons #t
+                     (if (= immr 0)
+                         (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-and " (arm64dbt:rlo rn #f) " " (arm64dbt:n->s wmlo) ")")
+                                                                 (if (= sf 0) "0" (string-append "(bitwise-and " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:n->s wmhi) ")"))) " " cont ")")
+                         (string-append "(let ((shlo (a64-dbt-srl64 gs " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:n->s immr) "))) "
+                                        (arm64dbt:wreg rd #f (string-append "(bitwise-and shlo " (arm64dbt:n->s wmlo) ")")
+                                                       (if (= sf 0) "0" (string-append "(bitwise-and (aref gs 81) " (arm64dbt:n->s wmhi) ")"))) " " cont ")"))))
+                 (let* ((lsh   (- dsize immr))
+                        (width (+ imms 1))
+                        (wmlo  (if (>= width 32) 4294967295 (- (arm64dbt:shl 1 width) 1)))
+                        (wmhi  (if (<= width 32) 0 (if (= width 64) 4294967295 (- (arm64dbt:shl 1 (- width 32)) 1)))))
+                   (cons #t
+                     (string-append "(let ((shlo (a64-dbt-shl64 gs (bitwise-and " (arm64dbt:rlo rn #f) " " (arm64dbt:n->s wmlo) ") "
+                                    (if (= sf 0) "0" (string-append "(bitwise-and " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:n->s wmhi) ")")) " " (arm64dbt:n->s lsh) "))) "
+                                    (arm64dbt:wreg rd #f "shlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")))))))
+
+      ;; SBFM (35: ASR / SBFX / SXTW) — compile-time constant immr/imms/masks!
+      ((= bop 35)
+       (if (= rd 31) (cons #t cont)
+           (let* ((immr  (quotient rawi 256))
+                  (imms  (bitwise-and rawi 255))
+                  (dsize (if (= sf 1) 64 32)))
+             (if (>= imms immr)
+                 (let* ((width (+ (- imms immr) 1))
+                        (wmlo  (if (>= width 32) 4294967295 (- (arm64dbt:shl 1 width) 1)))
+                        (wmhi  (if (<= width 32) 0 (if (= width 64) 4294967295 (- (arm64dbt:shl 1 (- width 32)) 1))))
+                        (nwmlo (bitwise-xor wmlo 4294967295))
+                        (nwmhi (bitwise-xor wmhi 4294967295))
+                        (sb-i  (- width 1)))
+                   (cons #t
+                     (string-append
+                       "(let* ((shlo (a64-dbt-srl64 gs " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:n->s immr) ")) "
+                       "(ulo (bitwise-and shlo " (arm64dbt:n->s wmlo) ")) (uhi " (if (= sf 0) "0" (string-append "(bitwise-and (aref gs 81) " (arm64dbt:n->s wmhi) ")")) ") "
+                       "(sbit " (if (>= sb-i 32) (string-append "(bitwise-and (shift-right uhi " (arm64dbt:n->s (- sb-i 32)) ") 1)") (string-append "(bitwise-and (shift-right ulo " (arm64dbt:n->s sb-i) ") 1)")) ")) "
+                       (arm64dbt:wreg rd #f (string-append "(if (= sbit 1) (bitwise-ior ulo " (arm64dbt:n->s nwmlo) ") ulo)")
+                                      (if (= sf 0) "0" (string-append "(if (= sbit 1) (bitwise-ior uhi " (arm64dbt:n->s nwmhi) ") uhi)"))) " " cont ")")))
+                 (let* ((lsh   (- dsize immr))
+                        (width (+ imms 1))
+                        (wmlo  (if (>= width 32) 4294967295 (- (arm64dbt:shl 1 width) 1)))
+                        (wmhi  (if (<= width 32) 0 (if (= width 64) 4294967295 (- (arm64dbt:shl 1 (- width 32)) 1))))
+                        (nwmlo (bitwise-xor wmlo 4294967295))
+                        (nwmhi (bitwise-xor wmhi 4294967295))
+                        (sb-i  imms))
+                   (cons #t
+                     (string-append
+                       "(let* ((mlo (bitwise-and " (arm64dbt:rlo rn #f) " " (arm64dbt:n->s wmlo) ")) (mhi " (if (= sf 0) "0" (string-append "(bitwise-and " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:n->s wmhi) ")")) ") "
+                       "(sbit " (if (>= sb-i 32) (string-append "(bitwise-and (shift-right mhi " (arm64dbt:n->s (- sb-i 32)) ") 1)") (string-append "(bitwise-and (shift-right mlo " (arm64dbt:n->s sb-i) ") 1)")) ") "
+                       "(sxlo (if (= sbit 1) (bitwise-ior mlo " (arm64dbt:n->s nwmlo) ") mlo)) (sxhi (if (= sbit 1) (bitwise-ior mhi " (arm64dbt:n->s nwmhi) ") mhi)) "
+                       "(shlo (a64-dbt-shl64 gs sxlo sxhi " (arm64dbt:n->s lsh) "))) "
+                       (arm64dbt:wreg rd #f "shlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")))))))
+
+      ;; LDP W signed-off (38)
+      ((= bop 38)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ldp32 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) " " (arm64dbt:n->s rm) ") 1) " cont " " bail "))")))
+
+      ;; STP W signed-off (39)
+      ((= bop 39)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-stp32 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:rlo rd #f) " " (arm64dbt:rlo rm #f) ") 1) " cont " " bail "))")))
+
+      ;; LDR X/W/B pre/post-index (40)
+      ((= bop 40)
+       (let ((size (quotient rm 4)) (idxm (bitwise-and rm 3)))
+         (let ((fn (cond ((= size 3) "a64-dbt-ld64") ((= size 2) "a64-dbt-ld32") (else "a64-dbt-ld8"))))
+           (cons #t
+             (string-append
+               "(let* ((blo " (arm64dbt:rlo rn #t) ") (bhi " (arm64dbt:rhi rn 1 #t) ") (ws (+ blo " (arm64dbt:n->s imm) ")) (wlo (bitwise-and ws 4294967295)) (whi (bitwise-and (+ bhi (shift-right ws 32)) 4294967295))) "
+               "(if (= (" fn " ram gs bare-i tgen " (if (= idxm 1) "blo bhi" "wlo whi") " " (arm64dbt:n->s rd) ") 1) "
+               "(begin " (arm64dbt:wreg rn #t "wlo" "whi") " " cont ") " bail "))")))))
+
+      ;; STR X/W/B pre/post-index (41)
+      ((= bop 41)
+       (let ((size (quotient rm 4)) (idxm (bitwise-and rm 3)))
+         (cons #t
+           (string-append
+             "(let* ((blo " (arm64dbt:rlo rn #t) ") (bhi " (arm64dbt:rhi rn 1 #t) ") (ws (+ blo " (arm64dbt:n->s imm) ")) (wlo (bitwise-and ws 4294967295)) (whi (bitwise-and (+ bhi (shift-right ws 32)) 4294967295))) "
+             "(if (= (" (cond ((= size 3) (string-append "a64-dbt-st64 ram gs bare-i tgen " (if (= idxm 1) "blo bhi" "wlo whi") " " (arm64dbt:rlo rd #f) " " (arm64dbt:rhi rd 1 #f)))
+                              ((= size 2) (string-append "a64-dbt-st32 ram gs bare-i tgen " (if (= idxm 1) "blo bhi" "wlo whi") " " (arm64dbt:rlo rd #f)))
+                              (else       (string-append "a64-dbt-st8 ram gs bare-i tgen "  (if (= idxm 1) "blo bhi" "wlo whi") " " (arm64dbt:rlo rd #f)))) ") 1) "
+             "(begin " (arm64dbt:wreg rn #t "wlo" "whi") " " cont ") " bail "))"))))
+
+      ;; LDR X/W/B register-offset (42)
+      ((= bop 42)
+       (let* ((size (quotient rawi 2)) (sbit (bitwise-and rawi 1)) (sh (if (= sbit 1) size 0))
+              (fn (cond ((= size 3) "a64-dbt-ld64") ((= size 2) "a64-dbt-ld32") (else "a64-dbt-ld8"))))
+         (cons #t
+           (string-append
+             "(let* ((mlo " (arm64dbt:rlo rm #f) ") (mhi " (if (= sf 1) "0" (arm64dbt:rhi rm 1 #f)) ") "
+             "(olo " (if (= sh 0) "mlo" (string-append "(bitwise-and (shift-left mlo " (arm64dbt:n->s sh) ") 4294967295)")) ") "
+             "(ohi " (if (= sh 0) "mhi" (string-append "(bitwise-and (bitwise-ior (shift-left mhi " (arm64dbt:n->s sh) ") (shift-right mlo " (arm64dbt:n->s (- 32 sh)) ")) 4294967295)")) ") "
+             "(es (+ " (arm64dbt:rlo rn #t) " olo))) "
+             "(if (= (" fn " ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ (+ " (arm64dbt:rhi rn 1 #t) " ohi) (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))"))))
+
+      ;; STR X/W/B register-offset (43)
+      ((= bop 43)
+       (let* ((size (quotient rawi 2)) (sbit (bitwise-and rawi 1)) (sh (if (= sbit 1) size 0)))
+         (cons #t
+           (string-append
+             "(let* ((mlo " (arm64dbt:rlo rm #f) ") (mhi " (if (= sf 1) "0" (arm64dbt:rhi rm 1 #f)) ") "
+             "(olo " (if (= sh 0) "mlo" (string-append "(bitwise-and (shift-left mlo " (arm64dbt:n->s sh) ") 4294967295)")) ") "
+             "(ohi " (if (= sh 0) "mhi" (string-append "(bitwise-and (bitwise-ior (shift-left mhi " (arm64dbt:n->s sh) ") (shift-right mlo " (arm64dbt:n->s (- 32 sh)) ")) 4294967295)")) ") "
+             "(es (+ " (arm64dbt:rlo rn #t) " olo)) (elo (bitwise-and es 4294967295)) (ehi (bitwise-and (+ (+ " (arm64dbt:rhi rn 1 #t) " ohi) (shift-right es 32)) 4294967295))) "
+             "(if (= (" (cond ((= size 3) (string-append "a64-dbt-st64 ram gs bare-i tgen elo ehi " (arm64dbt:rlo rd #f) " " (arm64dbt:rhi rd 1 #f)))
+                              ((= size 2) (string-append "a64-dbt-st32 ram gs bare-i tgen elo ehi " (arm64dbt:rlo rd #f)))
+                              (else       (string-append "a64-dbt-st8 ram gs bare-i tgen elo ehi "  (arm64dbt:rlo rd #f)))) ") 1) " cont " " bail "))"))))
+
+      ;; LSLV / LSRV / ASRV / RORV (51)
+      ((= bop 51)
+       (if (= rd 31) (cons #t cont)
+           (cons #t
+             (string-append
+               "(let* ((sh (bitwise-and " (arm64dbt:rlo rm #f) " " (if (= sf 0) "31" "63") ")) "
+               "(rlo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:n->s rawi) " sh))) "
+               (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")"))))
+
+      ;; LDRH (52)
+      ((= bop 52)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ld16 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))")))
+
+      ;; STRH (53)
+      ((= bop 53)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-st16 ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:rlo rd #f) ") 1) " cont " " bail "))")))
+
+      ;; LDRSW (54)
+      ((= bop 54)
+       (cons #t
+         (string-append
+           "(let ((es (+ " (arm64dbt:rlo rn #t) " " (arm64dbt:n->s imm) "))) "
+           "(if (= (a64-dbt-ldsw ram gs bare-i tgen (bitwise-and es 4294967295) (bitwise-and (+ " (arm64dbt:rhi rn 1 #t) " (shift-right es 32)) 4294967295) " (arm64dbt:n->s rd) ") 1) " cont " " bail "))")))
+
+      ;; EXTR / ROR (33 — SHA-256 hot!)
+      ((= bop 33)
+       (let ((lsb rawi))
+         (cons #t
+           (if (= rd 31) cont
+               (if (= sf 0)
+                   (if (= lsb 0)
+                       (string-append "(begin " (arm64dbt:wreg rd #f (arm64dbt:rlo rm #f) "0") " " cont ")")
+                       (string-append "(begin " (arm64dbt:wreg rd #f (string-append "(bitwise-and (bitwise-ior (shift-right " (arm64dbt:rlo rm #f) " " (arm64dbt:n->s lsb) ") (shift-left " (arm64dbt:rlo rn #f) " " (arm64dbt:n->s (- 32 lsb)) ")) 4294967295)") "0") " " cont ")"))
+                   (if (= lsb 0)
+                       (string-append "(begin " (arm64dbt:wreg rd #f (arm64dbt:rlo rm #f) (arm64dbt:rhi rm 1 #f)) " " cont ")")
+                       (string-append "(let* ((r1 (a64-dbt-srl64 gs " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm 1 #f) " " (arm64dbt:n->s lsb) ")) (h1 (aref gs 81)) "
+                                      "(r2 (a64-dbt-shl64 gs " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:n->s (- 64 lsb)) ")) (h2 (aref gs 81))) "
+                                      (arm64dbt:wreg rd #f "(bitwise-ior r1 r2)" "(bitwise-ior h1 h2)") " " cont ")")))))))
+
+      ;; Logical immediate (36)
+      ((= bop 36)
+       (let* ((opc (quotient rm 4))
+              (hm  (bitwise-and rm 3))
+              (ilo rawi)
+              (ihi (if (= sf 0) 0 (cond ((= hm 0) 0) ((= hm 1) 4294967295) (else ilo))))
+              (op-s (cond ((= opc 1) "bitwise-ior") ((= opc 2) "bitwise-xor") (else "bitwise-and"))))
+         (cons #t
+           (string-append
+             "(let ((rlo (" op-s " " (arm64dbt:rlo rn #f) " " (arm64dbt:n->s ilo) ")) (rhi " (if (= sf 0) "0" (string-append "(" op-s " " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:n->s ihi) ")")) ")) "
+             (if (= opc 3)
+                 (string-append "(let ((nf (if (>= " (if (= sf 0) "rlo" "rhi") " 2147483648) 8 0)) (zf (if (and (= rlo 0) (= rhi 0)) 4 0))) "
+                                "(aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior nf zf) 28)))) "
+                                (arm64dbt:wreg rd #f "rlo" "rhi"))
+                 (arm64dbt:wreg rd #t "rlo" "rhi"))
+             " " cont ")"))))
+
+      ;; CSEL / CSINC / CSINV / CSNEG (37): op=rawi>>6, op2=(rawi>>4)&3, cc=rawi&15; zero cont duplication!
+      ((= bop 37)
+       (let ((cc (bitwise-and rawi 15)) (op (quotient rawi 64)) (op2 (bitwise-and (quotient rawi 16) 3)))
+         (cons #t
+           (if (= rd 31) cont
+               (string-append
+                 "(begin (if (= (a64-dbt-cond-holds (aref gs 33) " (arm64dbt:n->s cc) ") 1) "
+                 (arm64dbt:wreg rd #f (arm64dbt:rlo rn #f) (arm64dbt:rhi rn sf #f)) " "
+                 "(let* ((mlo " (arm64dbt:rlo rm #f) ") (mhi " (arm64dbt:rhi rm sf #f) ")"
+                 (cond
+                   ((and (= op 0) (= op2 0)) (string-append ") " (arm64dbt:wreg rd #f "mlo" "mhi")))
+                   ((and (= op 0) (= op2 1)) (string-append " (s (+ mlo 1))) " (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (if (= sf 0) "0" "(bitwise-and (+ mhi (shift-right s 32)) 4294967295)"))))
+                   ((and (= op 1) (= op2 0)) (string-append ") " (arm64dbt:wreg rd #f "(bitwise-xor mlo 4294967295)" (if (= sf 0) "0" "(bitwise-xor mhi 4294967295)"))))
+                   (else                    (string-append " (s (+ (bitwise-xor mlo 4294967295) 1))) " (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (if (= sf 0) "0" "(bitwise-and (+ (bitwise-xor mhi 4294967295) (shift-right s 32)) 4294967295)")))))
+                 ")) " cont ")")))))
+
+      ;; MADD / MUL / UMADDL / UMULH (44)
+      ((= bop 44)
+       (if (= rd 31) (cons #t cont)
+           (cond
+             ((= rawi 64)
+              (cons #t (string-append "(let ((rlo (a64-dbt-mulhu64 gs " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn 1 #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm 1 #f) "))) "
+                                      (arm64dbt:wreg rd #f "rlo" "(aref gs 81)") " " cont ")")))
+             ((>= rawi 128)
+              (let ((ra (bitwise-and rawi 31)))
+                (cons #t (string-append "(let* ((plo (a64-dbt-mul64-lo gs " (arm64dbt:rlo rn #f) " 0 " (arm64dbt:rlo rm #f) " 0)) (phi (aref gs 81)) (s (+ plo " (arm64dbt:rlo ra #f) "))) "
+                                        (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (string-append "(bitwise-and (+ (+ phi " (arm64dbt:rhi ra 1 #f) ") (shift-right s 32)) 4294967295)")) " " cont ")"))))
+             (else
+              (cons #t (string-append "(let* ((plo (a64-dbt-mul64-lo gs " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) ")) "
+                                      "(phi " (if (= sf 0) "0" "(aref gs 81)") ") (s (+ plo " (arm64dbt:rlo rawi #f) "))) "
+                                      (arm64dbt:wreg rd #f "(bitwise-and s 4294967295)" (if (= sf 0) "0" (string-append "(bitwise-and (+ (+ phi " (arm64dbt:rhi rawi 1 #f) ") (shift-right s 32)) 4294967295)"))) " " cont ")"))))))
+
+      ;; CCMP / CCMN (47)
+      ((= bop 47)
+       (let ((is-sub (quotient rawi 512)) (is-imm (bitwise-and (quotient rawi 256) 1)) (cc (bitwise-and (quotient rawi 16) 15)) (nzcv (bitwise-and rawi 15)))
+         (cons #t
+           (string-append
+             "(begin (if (= (a64-dbt-cond-holds (aref gs 33) " (arm64dbt:n->s cc) ") 1) "
+             "(a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " "
+             (if (= is-imm 1) (arm64dbt:n->s rm) (arm64dbt:rlo rm #f)) " " (if (or (= is-imm 1) (= sf 0)) "0" (arm64dbt:rhi rm 1 #f)) " "
+             (arm64dbt:n->s is-sub) " " (arm64dbt:n->s is-sub) " 1) "
+             "(aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) " (arm64dbt:n->s (* nzcv 268435456)) "))) " cont ")"))))
+
+      ;; ADC / ADCS / SBC / SBCS (48)
+      ((= bop 48)
+       (let ((is-sub (quotient rawi 2)) (set-f (bitwise-and rawi 1)))
+         (cons #t
+           (string-append
+             "(let* ((cf (bitwise-and (shift-right (aref gs 33) 29) 1)) "
+             "(rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s is-sub) " cf " (arm64dbt:n->s set-f) "))) "
+             (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")"))))
+
+      ;; ADD / ADDS / SUB / SUBS extended register (49)
+      ((= bop 49)
+       (let ((is-sub (quotient rawi 128)) (set-f (bitwise-and (quotient rawi 64) 1)) (opt (bitwise-and (quotient rawi 8) 7)) (imm3 (bitwise-and rawi 7)))
+         (let ((elo-expr
+                 (cond ((= opt 0) (string-append "(bitwise-and " (arm64dbt:rlo rm #f) " 255)"))
+                       ((= opt 1) (string-append "(bitwise-and " (arm64dbt:rlo rm #f) " 65535)"))
+                       ((= opt 4) (string-append "(let ((b (bitwise-and " (arm64dbt:rlo rm #f) " 255))) (if (>= b 128) (bitwise-ior b 4294967040) b))"))
+                       ((= opt 5) (string-append "(let ((h (bitwise-and " (arm64dbt:rlo rm #f) " 65535))) (if (>= h 32768) (bitwise-ior h 4294901760) h))"))
+                       (else (arm64dbt:rlo rm #f))))
+               (ehi-expr
+                 (cond ((or (= opt 3) (= opt 7)) (arm64dbt:rhi rm 1 #f))
+                       ((>= opt 4) "(if (>= elo 2147483648) 4294967295 0)")
+                       (else "0"))))
+           (cons #t
+             (string-append
+               "(let* ((elo " elo-expr ") (ehi " ehi-expr ") "
+               "(blo " (if (= imm3 0) "elo" (string-append "(a64-dbt-shl64 gs elo ehi " (arm64dbt:n->s imm3) ")")) ") "
+               "(bhi " (if (= sf 0) "0" (if (= imm3 0) "ehi" "(aref gs 81)")) ") "
+               "(rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #t) " " (arm64dbt:rhi rn sf #t) " blo bhi " (arm64dbt:n->s is-sub) " " (arm64dbt:n->s is-sub) " " (arm64dbt:n->s set-f) "))) "
+               (arm64dbt:wreg rd (= set-f 0) "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")))))
+
+      ;; ADDS reg shifted (46)
+      ((= bop 46)
+       (let ((sht (quotient rawi 64)) (sh (bitwise-and rawi 63)))
+         (cons #t
+           (if (= sh 0)
+               (string-append "(let ((rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " 0 0 1))) "
+                              (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")
+               (string-append "(let* ((blo (a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")) "
+                              "(bhi " (if (= sf 0) "0" "(aref gs 81)") ") "
+                              "(rlo (a64-dbt-addsub-flags gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rn #f) " " (arm64dbt:rhi rn sf #f) " blo bhi 0 0 1))) "
+                              (arm64dbt:wreg rd #f "rlo" (if (= sf 0) "0" "(aref gs 81)")) " " cont ")")))))
+
+      ;; ANDS / BIC / ORN / EON / BICS shifted reg (50)
+      ((= bop 50)
+       (let* ((opc  (quotient rawi 512))
+              (nbit (bitwise-and (quotient rawi 256) 1))
+              (sht  (bitwise-and (quotient rawi 64) 3))
+              (sh   (bitwise-and rawi 63))
+              (op-s (cond ((= opc 1) "bitwise-ior") ((= opc 2) "bitwise-xor") (else "bitwise-and"))))
+         (cons #t
+           (string-append
+             "(let* ((slo0 " (if (= sh 0) (arm64dbt:rlo rm #f) (string-append "(a64-dbt-shift-val gs " (arm64dbt:n->s sf) " " (arm64dbt:rlo rm #f) " " (arm64dbt:rhi rm sf #f) " " (arm64dbt:n->s sht) " " (arm64dbt:n->s sh) ")")) ") "
+             "(shi0 " (if (= sf 0) "0" (if (= sh 0) (arm64dbt:rhi rm 1 #f) "(aref gs 81)")) ") "
+             "(blo " (if (= nbit 1) "(bitwise-xor slo0 4294967295)" "slo0") ") "
+             "(bhi " (if (= sf 0) "0" (if (= nbit 1) "(bitwise-xor shi0 4294967295)" "shi0")) ") "
+             "(rlo (" op-s " " (arm64dbt:rlo rn #f) " blo)) (rhi " (if (= sf 0) "0" (string-append "(" op-s " " (arm64dbt:rhi rn 1 #f) " bhi)")) ")) "
+             (if (= opc 3)
+                 (string-append "(let ((nf (if (>= " (if (= sf 0) "rlo" "rhi") " 2147483648) 8 0)) (zf (if (and (= rlo 0) (= rhi 0)) 4 0))) "
+                                "(aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior nf zf) 28)))) ")
+                 "")
+             (arm64dbt:wreg rd #f "rlo" "rhi") " " cont ")"))))
+
+      ;; Otherwise bail cleanly before instruction k (interpreter executes it bit-exactly!)
+      (else (cons #f bail)))))
+
+;; Emit terminator (last op of block, or fallthrough) that sets next PC in gs[32]/gs[80] and returns (+ done n-exec)!
+(define (arm64dbt:emit-term k bop rd rn rm sf rawi imm)
+  (let* ((pc-off (* k 4))
+         (npc-off (* (+ k 1) 4))
+         (cnt (+ k 1))
+         (ret-fall (string-append "(let* ((ns (+ slo " (arm64dbt:n->s npc-off) ")) (nlo (if (>= ns 4294967296) (- ns 4294967296) ns)) (nhi (if (>= ns 4294967296) (d-u32 (+ shi 1)) shi))) (d-set-pc gs nlo nhi) (+ done " (arm64dbt:n->s cnt) "))"))
+         (ret-tgt  (string-append "(let ((ts (+ slo " (arm64dbt:n->s (+ pc-off imm)) "))) (d-set-pc gs (bitwise-and ts 4294967295) (bitwise-and (+ shi (shift-right ts 32)) 4294967295)) (+ done " (arm64dbt:n->s cnt) "))")))
+    (cond
+      ((= bop 24) ;; B
+       (cons #t ret-tgt))
+      ((= bop 25) ;; BL
+       (cons #t (string-append "(let* ((ns (+ slo " (arm64dbt:n->s npc-off) ")) (nlo (if (>= ns 4294967296) (- ns 4294967296) ns)) (nhi (if (>= ns 4294967296) (d-u32 (+ shi 1)) shi))) (aset! gs 30 nlo) (aset! gs 78 nhi) " ret-tgt ")")))
+      ((= bop 26) ;; B.cond
+       (cons #t (string-append "(if (= (a64-dbt-cond-holds (aref gs 33) " (arm64dbt:n->s rm) ") 1) " ret-tgt " " ret-fall ")")))
+      ((= bop 27) ;; CBZ
+       (cons #t (string-append "(if (and (= " (arm64dbt:rlo rd #f) " 0) (= " (arm64dbt:rhi rd sf #f) " 0)) " ret-tgt " " ret-fall ")")))
+      ((= bop 28) ;; CBNZ
+       (cons #t (string-append "(if (or (not (= " (arm64dbt:rlo rd #f) " 0)) (not (= " (arm64dbt:rhi rd sf #f) " 0))) " ret-tgt " " ret-fall ")")))
+      ((= bop 29) ;; TBZ
+       (cons #t (string-append "(if (= (bitwise-and (shift-right " (if (= sf 1) (arm64dbt:rhi rd 1 #f) (arm64dbt:rlo rd #f)) " " (arm64dbt:n->s rm) ") 1) 0) " ret-tgt " " ret-fall ")")))
+      ((= bop 30) ;; TBNZ
+       (cons #t (string-append "(if (not (= (bitwise-and (shift-right " (if (= sf 1) (arm64dbt:rhi rd 1 #f) (arm64dbt:rlo rd #f)) " " (arm64dbt:n->s rm) ") 1) 0)) " ret-tgt " " ret-fall ")")))
+      ((= bop 31) ;; BR / BLR / RET
+       (cons #t (string-append "(let ((tlo " (arm64dbt:rlo rn #f) ") (thi " (arm64dbt:rhi rn 1 #f) ")) "
+                               (if (= rd 1)
+                                   (string-append "(let* ((ns (+ slo " (arm64dbt:n->s npc-off) ")) (nlo (if (>= ns 4294967296) (- ns 4294967296) ns)) (nhi (if (>= ns 4294967296) (d-u32 (+ shi 1)) shi))) (aset! gs 30 nlo) (aset! gs 78 nhi)) ")
+                                   "")
+                               "(d-set-pc gs tlo thi) (+ done " (arm64dbt:n->s cnt) "))")))
+      (else (cons #f "")))))
+
+;; Emit a complete translated function for one hot guest basic block (list of op tuples)
+;; ops is a list of (bop rd rn rm sf rawi imm)
+(define (arm64dbt:emit-block-fn fn-name ops)
+  (let* ((n    (length ops))
+         (vops (list->vector ops))
+         ;; Find longest translatable prefix; if last op is a branch terminator, handle via emit-term!
+         (last (vector-ref vops (- n 1)))
+         (lbop (vector-ref last 0))
+         (is-term (and (>= lbop 24) (<= lbop 31)))
+         (body-n (if is-term (- n 1) n))
+         ;; Build straight-line body from back to front, truncating cleanly at first unsupported op
+         (trunc-k
+           (let lp ((k 0))
+             (if (>= k body-n) body-n
+                 (let* ((op (vector-ref vops k))
+                        (res (arm64dbt:emit-op k (vector-ref op 0) (vector-ref op 1) (vector-ref op 2) (vector-ref op 3) (vector-ref op 4) (vector-ref op 5) (vector-ref op 6) "0")))
+                   (if (car res) (lp (+ k 1)) k)))))
+         ;; Check if it's a self-looping block (all ops translatable, ends in B.cond/CBZ/CBNZ/TBZ/TBNZ with imm == -4*(n-1))
+         (self-loop?
+           (and (= trunc-k body-n) is-term
+                (>= lbop 26) (<= lbop 30)
+                (= (vector-ref last 6) (- 0 (* (- n 1) 4)))))
+         (end-expr
+           (if (< trunc-k body-n)
+               ;; Truncated before unsupported op trunc-k: bail out at trunc-k (negative return = early exit after trunc-k ops)
+               (if (= trunc-k 0) "0" (arm64dbt:bail-at trunc-k))
+               (if is-term
+                   (if self-loop?
+                       ;; Native self-loop! Keep looping in C while (+ done n) <= rem!
+                       (let* ((cnt n)
+                              (npc-off (* n 4))
+                              (cond-expr
+                                (cond
+                                  ((= lbop 26) (string-append "(= (a64-dbt-cond-holds (aref gs 33) " (arm64dbt:n->s (vector-ref last 3)) ") 1)"))
+                                  ((= lbop 27) (string-append "(and (= " (arm64dbt:rlo (vector-ref last 1) #f) " 0) (= " (arm64dbt:rhi (vector-ref last 1) (vector-ref last 4) #f) " 0))"))
+                                  ((= lbop 28) (string-append "(or (not (= " (arm64dbt:rlo (vector-ref last 1) #f) " 0)) (not (= " (arm64dbt:rhi (vector-ref last 1) (vector-ref last 4) #f) " 0)))"))
+                                  ((= lbop 29) (string-append "(= (bitwise-and (shift-right " (if (= (vector-ref last 4) 1) (arm64dbt:rhi (vector-ref last 1) 1 #f) (arm64dbt:rlo (vector-ref last 1) #f)) " " (arm64dbt:n->s (vector-ref last 3)) ") 1) 0)"))
+                                  (else        (string-append "(not (= (bitwise-and (shift-right " (if (= (vector-ref last 4) 1) (arm64dbt:rhi (vector-ref last 1) 1 #f) (arm64dbt:rlo (vector-ref last 1) #f)) " " (arm64dbt:n->s (vector-ref last 3)) ") 1) 0))")))))
+                         (string-append
+                           "(if " cond-expr " "
+                           "(let ((nd (+ done " (arm64dbt:n->s cnt) "))) (if (<= (+ nd " (arm64dbt:n->s cnt) ") rem) (slp nd) (begin (d-set-pc gs slo shi) nd))) "
+                           "(let* ((ns (+ slo " (arm64dbt:n->s npc-off) ")) (nlo (if (>= ns 4294967296) (- ns 4294967296) ns)) (nhi (if (>= ns 4294967296) (d-u32 (+ shi 1)) shi))) (d-set-pc gs nlo nhi) (+ done " (arm64dbt:n->s cnt) ")))"))
+                       (cdr (arm64dbt:emit-term (- n 1) lbop (vector-ref last 1) (vector-ref last 2) (vector-ref last 3) (vector-ref last 4) (vector-ref last 5) (vector-ref last 6))))
+                   ;; Straight-line fallthrough after trunc-k ops
+                   (let ((npc-off (* trunc-k 4)))
+                     (string-append "(let* ((ns (+ slo " (arm64dbt:n->s npc-off) ")) (nlo (if (>= ns 4294967296) (- ns 4294967296) ns)) (nhi (if (>= ns 4294967296) (d-u32 (+ shi 1)) shi))) (d-set-pc gs nlo nhi) (+ done " (arm64dbt:n->s trunc-k) "))")))))
+         (full-body
+           (let lp ((k (- trunc-k 1)) (acc end-expr))
+             (if (< k 0) acc
+                 (let ((op (vector-ref vops k)))
+                   (lp (- k 1)
+                       (cdr (arm64dbt:emit-op k (vector-ref op 0) (vector-ref op 1) (vector-ref op 2) (vector-ref op 3) (vector-ref op 4) (vector-ref op 5) (vector-ref op 6) acc)))))))
+         (req-len (if (< trunc-k body-n) trunc-k n)))
+    (cons req-len
+      (string-append
+        "(c-sig " fn-name " ((Ptr Ram256) (Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int Int Int Int Int Int Int) -> Int)
+"
+        "(define (" fn-name " ram gs sysr slo shi sp-el1 bare-i tgen done rem)
+"
+        (if (= req-len 0)
+            "  0)
+"
+            (if self-loop?
+                (string-append "  (if (> (+ done " (arm64dbt:n->s req-len) ") rem) 0 (let slp ((done done)) " full-body ")))
+")
+                (string-append "  (if (> (+ done " (arm64dbt:n->s req-len) ") rem) 0 " full-body "))
+")))))))
+
+;; Emit balanced binary-tree dispatch for local-id in [lo..hi] (keeps GCC compile time fast!)
+(define (arm64dbt:emit-tree-dispatch prefix lo hi)
+  (if (= lo hi)
+      (string-append "(" prefix (arm64dbt:n->s lo) " ram gs sysr slo shi sp-el1 bare-i tgen done rem)")
+      (let ((mid (quotient (+ lo hi) 2)))
+        (string-append "(if (<= lid " (arm64dbt:n->s mid) ") "
+                       (arm64dbt:emit-tree-dispatch prefix lo mid) " "
+                       (arm64dbt:emit-tree-dispatch prefix (+ mid 1) hi) ")"))))
+
+;; Compile one incremental batch of hot guest blocks (up to 64) -> cached .o, then rebuild tiny router .o
+;; entries: list of (pa el blen ops-list raw-words-list)
+;; Returns (cons batch-idx compiled-count)
+(define (arm64dbt:compile-batch! st entries)
+  (let* ((t0        (current-time-ms))
+         (aura-bin  (vector-ref st 1))
+         (cache-dir (vector-ref st 2))
+         (bidx      (vector-ref st 5))
+         (n         (length entries))
+         (b-prefix  (string-append "b" (arm64dbt:n->s bidx) "-k"))
+         (b-fn      (string-append "dbt-batch-" (arm64dbt:n->s bidx)))
+         ;; Compute content hash over (bidx, pa, el, raw-words...)
+         (hval
+           (let lp ((es entries) (h (arm64dbt:hash-step 2166136261 bidx)))
+             (if (null? es) h
+                 (let* ((e  (car es))
+                        (h1 (arm64dbt:hash-step (arm64dbt:hash-step h (vector-ref e 0)) (vector-ref e 1)))
+                        (h2 (let wlp ((ws (vector-ref e 4)) (hw h1))
+                              (if (null? ws) hw (wlp (cdr ws) (arm64dbt:hash-step hw (car ws)))))))
+                   (lp (cdr es) h2)))))
+         (hstr      (arm64dbt:n->s hval))
+         (cached-o  (string-append "/tmp/aura-sim-dbt-cache/arm64_v13_b" (arm64dbt:n->s bidx) "_" hstr ".o"))
+         (has-cache (= (shell (string-append "test -f '" cached-o "'")) 0)))
+    (if has-cache
+        (begin
+          (vector-set! st 4 (append (vector-ref st 4) (list cached-o)))
+          (vector-set! st 5 (+ bidx 1))
+          (vector-set! st 6 (+ (vector-ref st 6) n))
+          (vector-set! st 8 (+ (vector-ref st 8) 1))
+          (cons bidx n))
+        (let* ((b-aura (string-append cache-dir "/dbt_batch_" (arm64dbt:n->s bidx) ".aura"))
+               (b-c    (string-append cache-dir "/dbt_batch_" (arm64dbt:n->s bidx) ".c"))
+               (fns-str
+                 (let lp ((es entries) (i 0) (acc (list (arm64dbt:batch-header))))
+                   (if (null? es)
+                       (apply string-append (reverse acc))
+                       (let* ((e   (car es))
+                              (res (arm64dbt:emit-block-fn (string-append b-prefix (arm64dbt:n->s i)) (vector-ref e 3))))
+                         (lp (cdr es) (+ i 1) (cons (cdr res) acc))))))
+               (base-id (+ (* bidx 64) 1))
+               (end-id  (+ base-id n -1))
+               (disp-str
+                 (string-append
+                   "(c-sig " b-fn " ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int Int Int Int Int Int Int Int Int Int) -> Int)
+"
+                   "(define (" b-fn " ram uart gs sysr jid cpa flo fhi el sp-el1 bare-i tgen rem bgen)
+"
+                   "  (let chain ((lid (- jid " (arm64dbt:n->s base-id) ")) (done 0) (slo flo) (shi fhi) (pc-pg (bitwise-and flo 4294963200)) (pg-hi fhi) (pa-pg (bitwise-and cpa 4294963200)))
+"
+                   "    (let ((nd " (arm64dbt:emit-tree-dispatch b-prefix 0 (- n 1)) "))
+"
+                   "      (if (< nd 0)
+"
+                   "          nd
+"
+                   "          (if (= nd 0) done (if (or (>= nd rem) (not (= (aref (Ram256-tlb-meta ram) 0) tgen)) (not (= (aref (Ram256-dbt-meta ram) 7) bgen)))
+"
+                   "              nd
+"
+                   "              (let* ((nlo (aref gs 32)) (nhi (aref gs 80)) (nvpg (bitwise-and nlo 4294963200))
+"
+                   "                     (npa-pg (if (and (= nvpg pc-pg) (= nhi pg-hi)) pa-pg
+"
+                   "                                 (let ((tp (d-tlb ram bare-i tgen nvpg nhi))) (if (>= tp 0) (bitwise-and tp 4294963200) -1)))))
+"
+                   "                (if (or (< npa-pg 1073741824) (>= npa-pg 1342177280))
+"
+                   "                    nd
+"
+                   "                    (let* ((ncpa (bitwise-ior npa-pg (bitwise-and nlo 4095)))
+"
+                   "                           (off0 (- ncpa 1073741824))
+"
+                   "                           (nblk (bitwise-and (bitwise-xor (shift-right off0 2) (shift-right off0 14)) 4095))
+"
+                   "                           (ntag (bitwise-ior (shift-left (shift-right off0 2) 2) el))
+"
+                   "                           (njid (aref (Ram256-bb-jit-id ram) nblk)))
+"
+                   "                      (if (and (= (aref (Ram256-bb-jit-gen ram) nblk) bgen)
+"
+                   "                               (= (aref (Ram256-bb-jit-tag ram) nblk) ntag)
+"
+                   "                               (>= njid " (arm64dbt:n->s base-id) ") (<= njid " (arm64dbt:n->s end-id) "))
+"
+                   "                          (chain (- njid " (arm64dbt:n->s base-id) ") nd nlo nhi nvpg nhi npa-pg)
+"
+                   "                          nd))))))))))
+"
+                   "(c-export " b-fn ")
+")))
+          (write-file b-aura (string-append fns-str disp-str))
+          (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" b-aura "' '" b-c "' >/dev/null 2>&1"))))
+            (if (not (= rc 0)) (error (string-append "arm64dbt: --emit-c failed on " b-aura)) #t))
+          (let ((obj (cbuild-object! (read-file b-c) (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
+            (shell (string-append "cp '" obj "' '" cached-o "'"))
+            (let ((dt (- (current-time-ms) t0)))
+              (vector-set! st 4 (append (vector-ref st 4) (list cached-o)))
+              (vector-set! st 5 (+ bidx 1))
+              (vector-set! st 6 (+ (vector-ref st 6) n))
+              (vector-set! st 7 (+ (vector-ref st 7) dt))
+              (cons bidx n)))))))
+
+;; Build tiny dbt-run-block router .o (with cross-batch chaining!) and link (cpu-obj router-obj batch-0..k) -> .so!
+(define (arm64dbt:link-engine! st)
+  (let* ((t0        (current-time-ms))
+         (aura-bin  (vector-ref st 1))
+         (cache-dir (vector-ref st 2))
+         (cpu-obj   (vector-ref st 3))
+         (b-objs    (vector-ref st 4))
+         (nb        (vector-ref st 5))
+         (r-aura    (string-append cache-dir "/dbt_router_" (arm64dbt:n->s nb) ".aura"))
+         (r-c       (string-append cache-dir "/dbt_router_" (arm64dbt:n->s nb) ".c"))
+         (ext-str
+           (let lp ((i 0) (acc '()))
+             (if (>= i nb) (apply string-append (reverse acc))
+                 (lp (+ i 1)
+                     (cons (string-append "(c-extern dbt-batch-" (arm64dbt:n->s i) " ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int Int Int Int Int Int Int Int Int Int) -> Int)
+") acc)))))
+         (cond-str
+           (let lp ((i 0) (acc '()))
+             (if (>= i nb) (apply string-append (reverse acc))
+                 (lp (+ i 1)
+                     (cons (string-append "                    ((= bid " (arm64dbt:n->s i) ") (dbt-batch-" (arm64dbt:n->s i) " ram uart gs sysr cjid ccpa cflo cfhi el sp-el1 bare-i tgen (- rem done) bgen))
+") acc)))))
+         (r-src
+           (string-append
+             "(require \"std/csub\" all:)
+"
+             "(c-struct Ram256
+"
+             "  (b0 (Array U32 16777216)) (b1 (Array U32 16777216)) (b2 (Array U32 16777216)) (b3 (Array U32 16777216))
+"
+             "  (ub (Array U32 4096)) (tlb-vlo (Array U32 1024)) (tlb-vhi (Array U32 1024)) (tlb-ppn (Array U32 1024))
+"
+             "  (tlb-gen (Array U32 1024)) (tlb-meta (Array U32 8)) (bb-tag (Array U32 4096)) (bb-gen (Array U32 4096))
+"
+             "  (bb-len (Array U8 4096)) (bb-code (Array U32 65536)) (bb-imm (Array U32 65536)) (code-bm (Array U32 2048))
+"
+             "  (dbt-meta (Array U32 16)) (bb-hits (Array U32 4096)) (bb-jit-tag (Array U32 4096)) (bb-jit-gen (Array U32 4096))
+"
+             "  (bb-jit-id (Array U32 4096)) (hot-q-pa (Array U32 128)) (hot-q-el (Array U32 128)) (dbt-code-bm (Array U32 2048)))
+"
+             ext-str
+             "(c-sig dbt-run-block ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int Int Int Int Int Int Int Int Int Int) -> Int)
+"
+             "(define (dbt-run-block ram uart gs sysr jid cpa flo fhi el sp-el1 bare-i tgen rem bgen)
+"
+             "  (let rchain ((cjid jid) (ccpa cpa) (cflo flo) (cfhi fhi) (done 0) (pc-pg (bitwise-and flo 4294963200)) (pg-hi fhi) (pa-pg (bitwise-and cpa 4294963200)))
+"
+             "    (let* ((bid (shift-right (- cjid 1) 6))
+"
+             "           (got (cond
+"
+             cond-str
+             "                  (else 0))))
+"
+             "      (if (< got 0) (+ done (- (- 0 got) 1))
+"
+             "          (if (= got 0) done
+"
+             "              (let ((nd (+ done got)))
+"
+             "                (if (or (>= nd rem) (not (= (aref (Ram256-tlb-meta ram) 0) tgen)) (not (= (aref (Ram256-dbt-meta ram) 7) bgen)))
+"
+             "                    nd
+"
+             "                    (let* ((nlo (aref gs 32)) (nhi (aref gs 80)) (nvpg (bitwise-and nlo 4294963200))
+"
+             "                           (npa-pg (if (and (= nvpg pc-pg) (= nhi pg-hi)) pa-pg
+"
+             "                                       (if (= bare-i 1) (bitwise-ior (shift-left (bitwise-and nhi 65535) 32) nvpg)
+"
+             "                                           (let ((ts (bitwise-and (shift-right nlo 12) 1023)))
+"
+             "                                             (if (and (= (aref (Ram256-tlb-gen ram) ts) tgen) (= (aref (Ram256-tlb-vlo ram) ts) nvpg) (= (aref (Ram256-tlb-vhi ram) ts) nhi))
+"
+             "                                                 (shift-left (aref (Ram256-tlb-ppn ram) ts) 12) -1))))))
+"
+             "                      (if (or (< npa-pg 1073741824) (>= npa-pg 1342177280)) nd
+"
+             "                          (let* ((ncpa (bitwise-ior npa-pg (bitwise-and nlo 4095)))
+"
+             "                                 (off0 (- ncpa 1073741824))
+"
+             "                                 (nblk (bitwise-and (bitwise-xor (shift-right off0 2) (shift-right off0 14)) 4095))
+"
+             "                                 (ntag (bitwise-ior (shift-left (shift-right off0 2) 2) el)))
+"
+             "                            (if (and (= (aref (Ram256-bb-jit-gen ram) nblk) bgen) (= (aref (Ram256-bb-jit-tag ram) nblk) ntag))
+"
+             "                                (rchain (aref (Ram256-bb-jit-id ram) nblk) ncpa nlo nhi nd nvpg nhi npa-pg)
+"
+             "                                nd)))))))))))
+"
+             "(c-export dbt-run-block)
+")))
+    (write-file r-aura r-src)
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" r-aura "' '" r-c "' >/dev/null 2>&1"))))
+      (if (not (= rc 0)) (error "arm64dbt: router --emit-c failed") #t))
+    (let* ((r-obj   (cbuild-object! (read-file r-c) (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
+           (so-path (cbuild-link! (append (list cpu-obj r-obj) b-objs) 'so))
+           (lib     (c-load so-path))
+           (run-fn  (c-func lib "arm64_fs_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int"))
+           (dt      (- (current-time-ms) t0)))
+      (vector-set! st 7 (+ (vector-ref st 7) dt))
+      run-fn)))
