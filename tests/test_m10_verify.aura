@@ -1,0 +1,90 @@
+;; tests/test_m10_verify.aura — Deterministic M10 Unified Verification & Host CRC-Consistency Matrix
+;; Zero wall-clock assertions: verifies byte-exact output vs gem5 across all 4 held-out ELFs and all 5 modes,
+;; verifies every acceleration layer's IPC error vs full OOO is within budget,
+;; and checks interp vs --jit CRC consistency (no timing).
+
+(require "lib/sim/test" all:)
+(require "lib/sim/arm64_csub_se" all:)
+(require "lib/sim/ooo_csub_runner" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/jit_timed_bb" all:)
+(require "lib/sim/learned_timing" all:)
+
+(test:begin "test_m10_verify")
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *se-eng*   (a64se:load-engine!   *aura-bin* "lib/sim/arm64_csub_cpu.aura" "/tmp/aura-sim-csub-cache"))
+(define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura"  "/tmp/aura-sim-ooocsub-cache"))
+(define *feat-eng* (feat:load-engine!    *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!     *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+
+(define *lt-model*
+  (lt:train! (append (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/coremark_1m.elf" 60000 *ooo-cfg*)
+                     (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/ilp_200k.elf"  20000 *ooo-cfg*))
+             10.0))
+
+(define (pct-diff a b) (* 100.0 (/ (abs (- a b)) b)))
+
+(test:case "all-4-heldout-all-5-modes-byte-exact-and-error-budget"
+  (lambda ()
+    (for-each
+      (lambda (entry)
+        (let* ((elf   (list-ref entry 0))
+               (want  (list-ref entry 1))
+               (jdir  (list-ref entry 2))
+               (long? (list-ref entry 3))
+               (r-fn  (a64se:bench-elf! *se-eng* elf 5000000 1))
+               (r-ooo (ooocsub:bench-elf! *ooo-eng* elf 5000000 1 *ooo-cfg*))
+               (oipc  (ooocsub:res-ipc r-ooo))
+               (sk    (if long? 40000 2500))
+               (su    (if long? 1600  600))
+               (sw    (if long? 1500  300))
+               (r-sm  (sampled:run! *feat-eng* elf (sampler:systematic sk su sw 5000000) *ooo-cfg*))
+               (c-btc (btc:make 1))
+               (r-btc (btc:run-memoized! *feat-eng* *btc-eng* c-btc elf 5000000 *ooo-cfg*))
+               (c-smm (btc:make 1))
+               (r-smm (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-smm elf (sampler:systematic sk (if long? 2000 600) (if long? 1000 300) 5000000) jdir *ooo-cfg*))
+               (c-lon (btc:make 1))
+               (_sw   (lt:set-weights! c-lon *lt-model*))
+               (r-lon (lt:run-learned! *feat-eng* *btc-eng* c-lon elf 5000000 *ooo-cfg* #t)))
+          ;; Byte-exact output across all 5 modes
+          (test:assert-eq (a64se:res-stdout r-fn)  want (string-append elf " functional stdout"))
+          (test:assert-eq (ooocsub:res-stdout r-ooo) want (string-append elf " OOO stdout"))
+          (test:assert-eq (cdr (assq 'stdout r-sm))  want (string-append elf " SMARTS stdout"))
+          (test:assert-eq (cdr (assq 'stdout r-btc)) want (string-append elf " BTC stdout"))
+          (test:assert-eq (cdr (assq 'stdout r-smm)) want (string-append elf " sampled+memo stdout"))
+          (test:assert-eq (cdr (assq 'stdout r-lon)) want (string-append elf " learned stdout"))
+          ;; Error budget vs full detailed OOO (deterministic)
+          (if long?
+              (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-sm)) oipc) 1.0) (string-append elf " sampling <= 1.0%"))
+              #t)
+          (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-btc)) oipc) 1.0) (string-append elf " memo <= 1.0%"))
+          (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-smm)) oipc) 1.0) (string-append elf " sampled+memo <= 1.0%"))
+          (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-lon)) (cdr (assq 'ipc r-btc))) 0.5) (string-append elf " learned <= 0.5%"))
+          (btc:free! c-btc) (btc:free! c-smm) (btc:free! c-lon)))
+      (list (list "workloads/arm64/coremark_1m.elf"     "CM1M_CRC=0xa5eb
+"      "/tmp/aura-sim-jit-v-cm1m" #t)
+            (list "workloads/arm64/stencil_heldout.elf" "STENCIL_CHK=0x1d32
+"   "/tmp/aura-sim-jit-v-sten" #t)
+            (list "workloads/arm64/sieve_heldout.elf"   "SIEVE_CHK=0x8c4c
+"     "/tmp/aura-sim-jit-v-siev" #t)
+            (list "workloads/arm64/qsort_heldout.elf"   "QSORT_CHK=0xa7befbd5
+" "/tmp/aura-sim-jit-v-qsrt" #f)))))
+
+(test:case "host-mode-crc-consistency-interp-vs-jit"
+  (lambda ()
+    ;; Pure CI CRC-consistency check (no timing): same pure-Aura SE test must pass identically in interp and --jit
+    (let* ((rc1  (shell (string-append "'" *aura-bin* "' --preset dev tests/test_cpu_a64.aura > /tmp/aura_sim_crc_interp.out 2>/dev/null")))
+           (rc2  (shell (string-append "'" *aura-bin* "' --jit --preset dev tests/test_cpu_a64.aura > /tmp/aura_sim_crc_jit.out 2>/dev/null")))
+           (out1 (if (= rc1 0) (read-file "/tmp/aura_sim_crc_interp.out") ""))
+           (out2 (if (= rc2 0) (read-file "/tmp/aura_sim_crc_jit.out") "")))
+      (test:assert-eq rc1 0 "interp host mode exited 0")
+      (test:assert-eq rc2 0 "--jit host mode exited 0")
+      (test:assert-true (> (string-length out1) 0) "interp produced output")
+      (test:assert-eq out2 out1 "interp and --jit outputs identical (no host compiler drift)"))))
+
+(test:finish)

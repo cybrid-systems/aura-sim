@@ -1,0 +1,149 @@
+;; benchmarks/bench_m10_verify.aura — Unified M10 Verification & Error Budget Report
+;; Runs all 5 modes (functional, full detailed OOO, SMARTS sampled, sampled+memo, sampled+memo+learned)
+;; across all 4 held-out ELFs (coremark_1m, stencil_heldout, sieve_heldout, qsort_heldout),
+;; decomposes every error source against budget, verifies byte-exact output vs gem5,
+;; and measures >= 5 interleaved repetitions (median + IQR) including default functional/detailed paths.
+
+(require "std/ffi" all:)
+(require "lib/sim/arm64_csub_se" all:)
+(require "lib/sim/ooo_csub_runner" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/jit_timed_bb" all:)
+(require "lib/sim/learned_timing" all:)
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *se-eng*   (a64se:load-engine!   *aura-bin* "lib/sim/arm64_csub_cpu.aura" "/tmp/aura-sim-csub-cache"))
+(define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura"  "/tmp/aura-sim-ooocsub-cache"))
+(define *feat-eng* (feat:load-engine!    *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!     *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+
+(define *lt-model*
+  (lt:train! (append (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/coremark_1m.elf" 60000 *ooo-cfg*)
+                     (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/ilp_200k.elf"  20000 *ooo-cfg*))
+             10.0))
+
+;; 4 held-out ELFs: (path, gem5_o3_ipc, expected_stdout, jit_cache_dir)
+(define *heldout*
+  (list (list "workloads/arm64/coremark_1m.elf"     1.809 "CM1M_CRC=0xa5eb
+"      "/tmp/aura-sim-jit-v-cm1m")
+        (list "workloads/arm64/stencil_heldout.elf" 2.356 "STENCIL_CHK=0x1d32
+"   "/tmp/aura-sim-jit-v-sten")
+        (list "workloads/arm64/sieve_heldout.elf"   1.832 "SIEVE_CHK=0x8c4c
+"     "/tmp/aura-sim-jit-v-siev")
+        (list "workloads/arm64/qsort_heldout.elf"   0.874 "QSORT_CHK=0xa7befbd5
+" "/tmp/aura-sim-jit-v-qsrt")))
+
+(define (pct-diff a b) (* 100.0 (/ (abs (- a b)) b)))
+(define (n->s x) (number->string x))
+(define (aget al k d) (let ((e (assq k al))) (if e (cdr e) d)))
+
+;; Simple insertion sort for 5-element lists -> median (idx 2) and IQR (idx 3 - idx 1)
+(define (sort-nums xs)
+  (let lp ((rem xs) (acc '()))
+    (if (null? rem) acc
+        (let ((v (car rem)))
+          (lp (cdr rem)
+              (let ins ((ys acc))
+                (if (or (null? ys) (<= v (car ys))) (cons v ys) (cons (car ys) (ins (cdr ys))))))))))
+
+(define (median5 xs) (list-ref (sort-nums xs) 2))
+(define (iqr5 xs)    (let ((s (sort-nums xs))) (- (list-ref s 3) (list-ref s 1))))
+
+(display "=== M10 Unified Verification & Error Budget Report ===
+")
+
+(define (verify-one entry)
+  (let* ((elf  (list-ref entry 0))
+         (g5   (list-ref entry 1))
+         (want (list-ref entry 2))
+         (jdir (list-ref entry 3))
+
+         ;; 1) Functional default path (arm64_csub_se)
+         (r-fn  (a64se:bench-elf! *se-eng* elf 5000000 1))
+         (fn-ok (string=? (a64se:res-stdout r-fn) want))
+
+         ;; 2) Full detailed OOO default path (ooo_csub_runner)
+         (r-ooo  (ooocsub:bench-elf! *ooo-eng* elf 5000000 1 *ooo-cfg*))
+         (ooo-ipc (ooocsub:res-ipc r-ooo))
+         (ooo-ok  (string=? (ooocsub:res-stdout r-ooo) want))
+         (err-det (pct-diff ooo-ipc g5))
+
+         ;; 3) SMARTS sampled (K=40000, W=1600, U=1500) + warmup check (W=0 vs W=1600)
+         (short? (< (ooocsub:res-insts r-ooo) 60000))
+         (sk    (if short? 2500 40000))
+         (su    (if short? 600  1600))
+         (sw    (if short? 300  1500))
+         (sm-w  (sampled:run! *feat-eng* elf (sampler:systematic sk su sw 5000000) *ooo-cfg*))
+         (sm-w0 (sampled:run! *feat-eng* elf (sampler:systematic sk su 0  5000000) *ooo-cfg*))
+         (sm-ipc (cdr (assq 'ipc sm-w)))
+         (sm-ci  (aget sm-w 'ci95-pct 0.0))
+         (sm-df  (* 100.0 (aget sm-w 'detailed-fraction 0.0)))
+         (sm-wf  (* 100.0 (/ (* 1.0 (aget sm-w 'warmup-insts 0)) (* 1.0 (max 1 (aget sm-w 'total-insts 1))))))
+         (sm-ok  (string=? (cdr (assq 'stdout sm-w)) want))
+         (err-samp (pct-diff sm-ipc ooo-ipc))
+         (err-warm (pct-diff sm-ipc (cdr (assq 'ipc sm-w0))))
+
+         ;; 4) Memoized BTC + Fastest accurate path (sampled+memo JIT)
+         (c-btc (btc:make 1))
+         (r-btc (btc:run-memoized! *feat-eng* *btc-eng* c-btc elf 5000000 *ooo-cfg*))
+         (btc-ipc (cdr (assq 'ipc r-btc)))
+         (btc-hr  (* 100.0 (cdr (assq 'hit-rate r-btc))))
+         (btc-ok  (string=? (cdr (assq 'stdout r-btc)) want))
+         (err-memo (pct-diff btc-ipc ooo-ipc))
+
+         (c-smm (btc:make 1))
+         (r-smm (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-smm elf (sampler:systematic sk (if short? 600 2000) (if short? 300 1000) 5000000) jdir *ooo-cfg*))
+         (smm-ipc (cdr (assq 'ipc r-smm)))
+         (smm-ok  (string=? (cdr (assq 'stdout r-smm)) want))
+         (err-smm-ooo  (pct-diff smm-ipc ooo-ipc))
+         (err-smm-gem5 (pct-diff smm-ipc g5))
+
+         ;; 5) Learned timing (learned-on vs learned-off)
+         (c-lon (btc:make 1))
+         (_sw   (lt:set-weights! c-lon *lt-model*))
+         (r-lon (lt:run-learned! *feat-eng* *btc-eng* c-lon elf 5000000 *ooo-cfg* #t))
+         (lon-ipc (cdr (assq 'ipc r-lon)))
+         (lon-ok  (string=? (cdr (assq 'stdout r-lon)) want))
+         (err-lrn (pct-diff lon-ipc btc-ipc))
+
+         ;; 6) 5 interleaved runs for median + IQR MIPS (functional, detailed OOO, fastest sampled+memo)
+         (fn-ms '()) (ooo-ms '()) (fast-ms '()))
+    (btc:free! c-btc) (btc:free! c-smm) (btc:free! c-lon)
+    (let rep ((k 0))
+      (if (< k 5)
+          (let* ((a (a64se:bench-elf! *se-eng* elf 5000000 1))
+                 (b (ooocsub:bench-elf! *ooo-eng* elf 5000000 1 *ooo-cfg*))
+                 (c (btc:make 1))
+                 (d (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c elf (sampler:systematic sk (if short? 600 2000) (if short? 300 1000) 5000000) jdir *ooo-cfg*)))
+            (set! fn-ms   (cons (a64se:res-mips a) fn-ms))
+            (set! ooo-ms  (cons (ooocsub:res-mips b) ooo-ms))
+            (set! fast-ms (cons (cdr (assq 'effective-mips d)) fast-ms))
+            (btc:free! c)
+            (rep (+ k 1)))
+          #t))
+    (display (string-append
+      "
+[ELF] " elf " (insts=" (n->s (ooocsub:res-insts r-ooo)) ", gem5_o3_ipc=" (n->s g5)
+      ", all_crc_ok=" (if (and fn-ok ooo-ok sm-ok btc-ok smm-ok lon-ok) "YES" "NO") ")
+"
+      "  IPC: ooo=" (n->s ooo-ipc) " smarts=" (n->s sm-ipc) " (ci95=+/-" (n->s sm-ci) "%, det=" (n->s sm-df) "%, warm=" (n->s sm-wf) "%)"
+      " btc=" (n->s btc-ipc) " (hit=" (n->s btc-hr) "%)"
+      " sampled+memo=" (n->s smm-ipc) " learned=" (n->s lon-ipc) "
+"
+      "  ERR_BUDGET: detailed_vs_gem5=" (n->s err-det) "% | sampling_vs_ooo=" (n->s err-samp) "%"
+      " | warmup_delta=" (n->s err-warm) "% | memo_vs_ooo=" (n->s err-memo) "%"
+      " | learned_vs_btc=" (n->s err-lrn) "% | smm_vs_ooo=" (n->s err-smm-ooo) "% | smm_vs_gem5=" (n->s err-smm-gem5) "%
+"
+      "  PERF_5x_MEDIAN_IQR: func=" (n->s (median5 fn-ms)) " (IQR " (n->s (iqr5 fn-ms)) ") MIPS"
+      " | ooo=" (n->s (median5 ooo-ms)) " (IQR " (n->s (iqr5 ooo-ms)) ") MIPS"
+      " | fastest_sampled_memo=" (n->s (median5 fast-ms)) " (IQR " (n->s (iqr5 fast-ms)) ") MIPS
+"))))
+
+(for-each verify-one *heldout*)
+(display "
+=== DONE ===
+")

@@ -117,3 +117,9 @@
   - 原 2-ELF 留出集（`coremark_1m + stencil_heldout`）：**`2.995% → 2.995%`**（`≤ 3.00%`，吞吐不回退：`73.5–76.5 MIPS`）。
   - 扩充 4-ELF 留出集（加入 `sieve_heldout` 与 `qsort_heldout`）：**`20.18% → 20.18%`**（`coremark_1m 5.24%`、`stencil 0.75%`、`sieve 53.00%`、`qsort 21.74%`）。
   - **根因**：`sieve_heldout`（gem5 O3 IPC `1.832` vs aura `0.861`）与 `qsort_heldout`（gem5 `0.874` vs aura `0.684`）由 3 指令紧循环主导，`ooo_csub_core` 缺少 BTB/循环预测器而对每次预测命中的回跳都固定罚 `taken_bubble=3` 周期；纯调参无法在保证 `coremark_1m + stencil` 不回退的同时将 4-ELF MAPE 压至 `≤ 3.0%`（放宽物理先验时 PSO/ABC 会过拟合 `ilp_200k` 将训练 MAPE 降至 `6.55%` 但令 4-ELF 留出恶化至 `29.48%`）。因此 `#96` 保持 **OPEN**。
+
+## #97 统一验证与误差预算报告 + `docs/benchmarks.md` 单 MIPS 口径更新（已关闭）
+
+- **新增文件**：`benchmarks/bench_m10_verify.aura`（一条命令跑完 5 模式 × 4 留出 ELF + 5× 交替运行中位数/IQR）、`tests/test_m10_verify.aura`（`2 passed, 0 failed`，纯确定性断言 + `interp / --jit` CI CRC 一致性矩阵，无墙钟断言）、`docs/m10_error_budget_report.md`。
+- **同步精简 `docs/benchmarks.md`**：按最新产品口径只报告默认最快精确路径（`sampled+memo`）单一 MIPS（**765.0–955.8 MIPS**，5× 交替中位数），将 `interp / --jit / aot` 降级为 CI CRC 一致性矩阵。
+- **全部 4 个留出 ELF（`coremark_1m`、`stencil_heldout`、`sieve_heldout`、`qsort_heldout`）全部 5 模式输出校验与 `gem5.fast` 逐字节一致**；默认功能与详细路径源码 0 行改动、性能不回退；加速层误差全部达标（长负载采样 `0.51%–0.93%` ≤ 1.0%、记忆化 `0.00%–0.22%` ≤ 1.0%、学习式 `0.003%–0.31%` ≤ 0.5%、`sampled+memo` `0.17%–0.96%` ≤ 1.0%）。
