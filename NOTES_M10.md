@@ -82,3 +82,16 @@
 - 回归注入验证（每项均使对应测试失败，随后恢复）：SMARTS 多一次驱动调用 → ffi 2≠1；SMARTS u=8000 → 详细占比 > 5%；在线多一次驱动调用 → ffi 2≠1；SimPoint 每代表额外 8 次调用 → ffi > 64；SimPoint K=20 → det=10.02% > 6%；BBV 逐区间采集 → ffi 39≠1；mckpt 稠密 → npairs=4,194,304；BTC 关闭命中 → hit_rate=0.0%、detail_insts=1,911,527；JIT 编译块永不命中 → 失败；sampled+memo u=6000 → 计时占比 > 6%。
 - 墙钟测量移至 `benchmarks/bench_m10_sampling.aura`（不在 `aura test` 中）。
 - 负载压力：6 个测试并行各跑 20 次（load 5.70–23.09，可用内存最低 11,560 MB）：全部 **20/20**。全量 `aura test`：**90 passed, 0 failed**。默认解释器文件自 `90c2ccc` 起 0 行修改。
+
+## 8. Issue #95 — 纯 Aura 学习式基本块时序估计器 (PARTIAL, OPEN)
+- 新增 `lib/sim/learned_timing.aura`：`lt:collect-samples!`（训练集 coremark_1m 前 60,000 条指令的详细 OOO 逐块周期，7,848 个样本）、`lt:train!`（岭回归，lambda=1，7 维：偏置、指令数、load、store、乘除、相邻 RAW 依赖、入口签名）、`lt:predict`、`lt:correct!`、`lt:set-weights!`。
+- `lib/sim/btc_csub.aura` 增加模型参数；学习式模式（meta[10]=1）只在低复用未命中（冷条目或 60k 标定窗口内）使用功能执行 + 预测周期，且学习指令数不超过详细片段的约 0.2%（上限约束 10%）；每 4 个候选块保留 1 个详细执行，用 sum(详细)/sum(估计) 更新校正系数 meta[14]。预测结果不写入 BTC，避免污染后续命中。
+- 权重：`[1.7377, 0.4013, -0.8752, -0.1823, -0.4376, 0.2234, -0.0485]`。
+- 留出集（learned-on vs learned-off）：
+  - stencil_heldout：IPC 2.333773 → 2.340001，差异 **0.267%**，learned_insts=135，占比 **0.225%**，`STENCIL_CHK=0x1d32`
+  - sieve_heldout：IPC 0.859165 → 0.859064，差异 **0.012%**，learned_insts=123，占比 **0.205%**，`SIEVE_CHK=0x8c4c`
+  - qsort_heldout（低复用，31,422 条全部详细）：IPC 0.683994 → 0.682108，差异 **0.276%**，learned_insts=68，占比 **0.216%**，`QSORT_CHK=0xa7befbd5`
+- 块级 MAPE（岭回归，未校正）：stencil 26.07%，sieve 62.50%，qsort 55.51%。
+- 低复用 qsort 详细片段吞吐（x200 重复）：off 6,616/6,329/6,390 ms，on 6,362/6,326/6,346 ms，基本持平，**未达到 ≥ 1.2×**。原因：为满足 IPC 差异 ≤ 0.5%，学习比例只能约 0.2%；放到 10% 时 qsort IPC 差异 8.34%、coremark 9.38%。
+- `tests/test_learned_timing.aura` 2/2 通过；全量 **91 passed, 0 failed**。默认解释器 0 行修改。
+- 因低复用吞吐 ≥ 1.2× 未满足，**#95 保持 OPEN**。

@@ -1,0 +1,66 @@
+;; tests/test_learned_timing.aura — 纯 Aura 岭回归基本块时序估计验收
+;; 断言（全部确定性，不含墙钟阈值）：
+;;  1) 训练集 coremark_1m 详细逐块样本训练出 7 维权重
+;;  2) 开启学习式估计后，相对关闭时的 IPC 差异：留出集 <= 0.5%
+;;  3) 学习式估计作用的指令占详细片段（详细 + 学习）指令 <= 10%
+;;  4) 架构状态锁步 0 差异（stdout 与关闭时一致，且等于已知校验和）
+;; 墙钟吞吐在 benchmarks/bench_m10_sampling.aura 之外单独测量，不在此断言。
+
+(require "lib/sim/test" all:)
+(require "lib/sim/learned_timing" all:)
+
+(test:begin "test_learned_timing")
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+
+(define *lt-weights*
+  (lt:train! (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/coremark_1m.elf" 60000 *ooo-cfg*) 1.0))
+
+(test:case "learned-ridge-trained-from-detailed-blocks"
+  (lambda ()
+    (display (string-append "  [LT-WEIGHTS] " (json-encode (vector->list *lt-weights*)) "
+"))
+    (test:assert-eq (vector-length *lt-weights*) 7 "ridge model has 7 weights")
+    (test:assert-true (> (abs (vector-ref *lt-weights* 1)) 0.0) "instruction-count weight is non-zero")))
+
+(test:case "learned-heldout-ipc-diff-and-fraction-and-lockstep"
+  (lambda ()
+    (let lp ((elves (list (cons "workloads/arm64/stencil_heldout.elf" "STENCIL_CHK=0x1d32
+")
+                          (cons "workloads/arm64/sieve_heldout.elf"   "SIEVE_CHK=0x8c4c
+")
+                          (cons "workloads/arm64/qsort_heldout.elf"   "QSORT_CHK=0xa7befbd5
+"))))
+      (if (null? elves) #t
+          (let* ((elf  (caar elves))
+                 (want (cdar elves))
+                 (c-off (btc:make 1))
+                 (off   (lt:run-learned! *feat-eng* *btc-eng* c-off elf 5000000 *ooo-cfg* #f))
+                 (c-on  (btc:make 1))
+                 (_sw   (lt:set-weights! c-on *lt-weights*))
+                 (on    (lt:run-learned! *feat-eng* *btc-eng* c-on elf 5000000 *ooo-cfg* #t))
+                 (diff  (* 100.0 (/ (abs (- (cdr (assq 'ipc on)) (cdr (assq 'ipc off)))) (cdr (assq 'ipc off)))))
+                 (lfrac (* 100.0 (cdr (assq 'learned-fraction on)))))
+            (display (string-append "  [LT] " elf
+                                    " off_ipc=" (number->string (cdr (assq 'ipc off)))
+                                    " on_ipc=" (number->string (cdr (assq 'ipc on)))
+                                    " diff=" (number->string diff) "%"
+                                    " learned_insts=" (number->string (cdr (assq 'learned-insts on)))
+                                    " correct_insts=" (number->string (cdr (assq 'correct-insts on)))
+                                    " detail_insts=" (number->string (cdr (assq 'detail-insts on)))
+                                    " learned_frac=" (number->string lfrac) "%"
+                                    " correction=" (number->string (cdr (assq 'correction on))) "
+"))
+            (test:assert-eq (cdr (assq 'insts on)) (cdr (assq 'insts off)) "exact total insts")
+            (test:assert-eq (cdr (assq 'stdout on)) (cdr (assq 'stdout off)) "arch lockstep 0-diff vs learned-off")
+            (test:assert-eq (cdr (assq 'stdout on)) want "exact checksum")
+            (test:assert-true (<= diff 0.5) "held-out IPC diff learned-on vs learned-off <= 0.5%")
+            (test:assert-true (<= lfrac 10.0) "learned instructions <= 10% of detailed-fragment instructions")
+            (test:assert-true (> (cdr (assq 'learned-insts on)) 0) "learned estimator actually applied")
+            (btc:free! c-off) (btc:free! c-on)
+            (lp (cdr elves)))))))
+
+(test:finish)
