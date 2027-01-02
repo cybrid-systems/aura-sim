@@ -15,7 +15,7 @@
         cpu:halted? cpu:halt! cpu:unhalt! cpu:halt-reason cpu:inst-count cpu:exception
         cpu:sys cpu:set-sys!
         cpu:get-x-lo cpu:get-x-hi cpu:get-x-sp-lo cpu:get-x-sp-hi cpu:get-x-int
-        cpu:set-x! cpu:set-x-sp! cpu:set-x-int! cpu:set-w!
+        cpu:set-x! cpu:set-x-sp! cpu:set-x-int! cpu:set-w! cpu-writeback-offset!
         cpu:get-sp cpu:set-sp!
         cpu:get-vreg cpu:fpcr cpu:set-fpcr! cpu:fpsr cpu:set-fpsr!
         cpu:tpidr-el0 cpu:set-tpidr-el0!
@@ -134,6 +134,14 @@
         (vector-set! (vector-ref c 2) r (u64:u32 hi)))))
 
 ;; X0..X30 or SP (r=31)
+;; Write back base + signed offset with full 64-bit precision (pre/post-index).
+;; Going through u64:to-addr would drop bits 63:48 of the base register.
+(define (cpu-writeback-offset! c rn off)
+  (let* ((olo (bitwise-and off 4294967295))
+         (ohi (if (< off 0) 4294967295 0))
+         (s (u64:add-with-carry (cpu:get-x-sp-lo c rn) (cpu:get-x-sp-hi c rn) olo ohi 0)))
+    (cpu:set-x-sp! c rn (vector-ref s 0) (vector-ref s 1))))
+
 (define (cpu:set-x-sp! c r lo hi)
   (vector-set! (vector-ref c 1) r (u64:u32 lo))
   (vector-set! (vector-ref c 2) r (u64:u32 hi)))
@@ -889,8 +897,7 @@
         ((eq? kind 'ldrsh) (cpu-mem-load-s! c mem addr 2 (isa:operand d 'sf) rt))
         (else              (cpu-mem-load-s! c mem addr 4 0 rt)))
       (if (not (eq? mode 'unscaled))
-          (let ((nv (u64:from-int new-base)))
-            (cpu:set-x-sp! c rn (vector-ref nv 0) (vector-ref nv 1)))
+          (cpu-writeback-offset! c rn off)
           #f))))
 
 (cpu:register-semantics! 'a64-stur       (make-imm9-ls 'str   'unscaled 0))
@@ -976,8 +983,7 @@
                 (mem:write-u32! mem addr (cpu:get-x-lo c rt))
                 (mem:write-u32! mem (+ addr 4) (cpu:get-x-lo c rt2)))))
       (if (or (eq? mode 'pre) (eq? mode 'post))
-          (let ((nv (u64:from-int new-base)))
-            (cpu:set-x-sp! c rn (vector-ref nv 0) (vector-ref nv 1)))
+          (cpu-writeback-offset! c rn off)
           #f))))
 
 (cpu:register-semantics! 'a64-stnp     (make-pair-ls #f 'signed))

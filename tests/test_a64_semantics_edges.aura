@@ -243,4 +243,30 @@
       (test:assert-true (cpu:halted? cpu) "udf #0 stops the CPU")
       (test:assert-eq 'undefined-instruction (car (cpu:exception cpu)) "exception kind"))))
 
+;; Pre/post-index writeback must keep bits 63:48 of the base register.
+(test:case "writeback-preserves-base-high-bits"
+  (lambda ()
+    (let ((cpu (mk (list 4164977729 4164979777 2831223873))))
+      ;; ldr x1, [x2], #8 ; ldr x1, [x2, #8]! ; ldp x1, x3, [x2], #16
+      (cpu:set-x! cpu 2 8192 4294901760) ;; 0xffff000000002000
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8200 4294901760) "post-index ldr keeps bits 63:48")
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8208 4294901760) "pre-index ldr keeps bits 63:48")
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8224 4294901760) "post-index ldp keeps bits 63:48"))
+    (let ((cpu (mk (list 4232086593 1289711681))))
+      ;; ldr d1, [x2], #8 ; ld1 {v1.16b}, [x2], #16
+      (cpu:set-x! cpu 2 8192 4294901760)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8200 4294901760) "FP post-index keeps bits 63:48")
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8216 4294901760) "LD1 post-index immediate keeps bits 63:48"))
+    (let ((cpu (mk (list 1287876673))))
+      ;; ld1 {v1.16b}, [x2], x3 with x3 = 0x0000000100000010 (increment above 32 bits)
+      (cpu:set-x! cpu 2 8192 4294901760)
+      (cpu:set-x! cpu 3 16 1)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 2 8208 4294901761) "LD1 post-index register adds full 64-bit increment"))))
+
 (test:finish)
