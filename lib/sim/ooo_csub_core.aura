@@ -348,6 +348,51 @@
 
 ;; Charge front-end fetch/decode/rename + ROB & IQ backpressure + 2-port LSU + BTB/Loop BP + ROB commit
 ;; is-br: 0=none, 1=cond-br, 2=uncond-br; taken: 0/1; is-mem: 0=none, 1=load, 2=store
+;; Fast-path accounting for pure ALU instructions (is-br=0, is-mem=0, lat=1) — skips SQ/LSU/L1D/BTB/BP checks!
+(c-sig ooo-account-alu ((Ptr (Array Int 2048)) Int Int Int) -> Int)
+(define (ooo-account-alu ooo src1 src2 dst)
+  (let* ((fw      (aref ooo 9))
+         (rob-sz  (aref ooo 10))
+         (iq-sz   (let ((q (shift-right rob-sz 1))) (if (< q 8) 8 (if (> q 64) 64 q))))
+         (fe-cyc  (aref ooo 8))
+         (fe-used (aref ooo 16))
+         (disp0   (if (>= fe-used fw) (+ fe-cyc 1) fe-cyc))
+         (nused   (if (>= fe-used fw) 1 (+ fe-used 1)))
+         (r-head  (aref ooo 6))
+         (r-tail  (aref ooo 7))
+         (disp1   (if (>= (- r-tail r-head) rob-sz)
+                      (let ((old-done (aref ooo (+ 64 (bitwise-and r-head 127)))))
+                        (aset! ooo 6 (+ r-head 1))
+                        (ooo-max2 disp0 old-done))
+                      disp0))
+         (iq-h    (aref ooo 25))
+         (iq-t    (aref ooo 26))
+         (disp    (if (>= (- iq-t iq-h) iq-sz)
+                      (let ((old-iss (aref ooo (+ 1952 (bitwise-and iq-h 63)))))
+                        (aset! ooo 25 (+ iq-h 1))
+                        (ooo-max2 disp1 old-iss))
+                      disp1))
+         (r1-cyc  (if (= src1 32) (aref ooo 27) (if (>= src1 0) (aref ooo (+ 32 src1)) 0)))
+         (r2-cyc  (if (= src2 32) (aref ooo 27) (if (>= src2 0) (aref ooo (+ 32 src2)) 0)))
+         (issue   (ooo-max3 disp r1-cyc r2-cyc))
+         (done-c  (+ issue 1)))
+    (aset! ooo (+ 1952 (bitwise-and iq-t 63)) done-c)
+    (aset! ooo 26 (+ iq-t 1))
+    (if (= dst 32)
+        (aset! ooo 27 done-c)
+        (if (and (>= dst 0) (< dst 32))
+            (aset! ooo (+ 32 dst) done-c)
+            0))
+    (let* ((prev-done (if (> r-tail r-head) (aref ooo (+ 64 (bitwise-and (- r-tail 1) 127))) 0))
+           (retire-c  (ooo-max2 done-c prev-done)))
+      (aset! ooo (+ 64 (bitwise-and r-tail 127)) retire-c)
+      (aset! ooo 7 (+ r-tail 1))
+      (aset! ooo 1 (+ (aref ooo 1) 1))
+      (if (> retire-c (aref ooo 0)) (aset! ooo 0 retire-c) 0)
+      (aset! ooo 8 disp)
+      (aset! ooo 16 nused)
+      0)))
+
 (c-sig ooo-account-uop ((Ptr (Array Int 2048)) Int Int Int Int Int Int Int Int Int) -> Int)
 (define (ooo-account-uop ooo pc src1 src2 dst lat is-br taken is-mem mem-addr)
   (let* ((fw       (aref ooo 9))
@@ -466,8 +511,35 @@
           (cond
             ;; NOP / HINT
             ((= (bitwise-and w 4294963231) 3573751839)
-             (ooo-account-uop ooo pc -1 -1 -1 1 0 0 0 0)
+             (ooo-account-alu ooo -1 -1 -1)
              (aset! gs 32 npc) (loop (+ done 1)))
+
+            ;; DMB / DSB / ISB barrier (serializing memory-ordering barrier in ArmO3CPU)
+            ((= (bitwise-and w 4294963359) 3573756063)
+             (ooo-account-uop ooo pc -1 -1 -1 12 0 0 0 0)
+             (aset! gs 32 npc) (loop (+ done 1)))
+
+            ;; LDAXR Wd, [Xn] (32-bit load-acquire exclusive: (w & 0xFFE07C00) == 0x885F7C00 -> 2287959040)
+            ((= (bitwise-and w 4294966272) 2287991808)
+             (let* ((addr (a64-get-reg gs rn 1))
+                    (val  (a64-r32 ram addr)))
+               (a64-set-reg gs rd val 0)
+               (begin (ooo-l1d-access ooo addr) (ooo-account-uop ooo pc rn -1 (if (= rd 31) -1 rd) 20 0 0 0 addr))
+               (aset! gs 32 npc))
+             (loop (+ done 1)))
+
+            ;; STLXR Ws, Wt, [Xn] (32-bit store-release exclusive: (w & 0xFFE07C00) == 0x88007C00 -> 2281733120)
+            ((= (bitwise-and w 4292934656) 2281765888)
+             (let* ((rs   (bitwise-and (shift-right w 16) 31))
+                    (addr (a64-get-reg gs rn 1))
+                    (val  (a64-u32 (a64-get-reg gs rd 0))))
+               (a64-w32 ram addr val)
+               (a64-set-reg gs rs 0 0) ;; exclusive store succeeds
+               (begin (ooo-l1d-access ooo addr) (aset! ooo 18 addr) (ooo-account-uop ooo pc rn rd (if (= rs 31) -1 rs) 20 0 0 0 addr))
+               (aset! gs 32 npc))
+             (loop (+ done 1)))
+
+
 
             ;; SVC #imm16
             ((= (bitwise-and w 4292870175) 3556769793)
@@ -486,8 +558,9 @@
                             (cp (+ i 1)))
                           0))
                     (aset! gs 0 cnt) (aset! gs 32 npc)))
-                 ((or (= nr 93) (= nr 94))
-                  (aset! gs 36 (aref gs 0)) (aset! gs 34 1) (aset! gs 32 npc))
+                 ((= nr 93) (aset! gs 36 (aref gs 0)) (aset! gs 34 1) (aset! gs 32 npc))
+                 ((= nr 94) (aset! gs 36 (aref gs 0)) (aset! gs 34 11) (aset! gs 32 npc))
+                 ((= nr 220) (aset! gs 34 10) (aset! gs 32 npc))
                  (else (aset! gs 0 0) (aset! gs 32 npc))))
              (loop (+ done 1)))
 
@@ -546,7 +619,7 @@
                     (imm   (a64-sext (bitwise-ior (shift-left immhi 2) immlo) 21))
                     (res   (if (= sf 1) (+ (bitwise-and pc -4096) (shift-left imm 12)) (+ pc imm))))
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc -1 -1 (if (= rd 31) -1 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo -1 -1 (if (= rd 31) -1 rd))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -566,7 +639,7 @@
                                 (if (= sf 0) (a64-u32 nv) nv)))
                              (else 0))))
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc (if (= opc 3) rd -1) -1 (if (= rd 31) -1 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= opc 3) rd -1) -1 (if (= rd 31) -1 rd))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -582,7 +655,7 @@
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a imm is-sub)) 0)
                (a64-set-reg gs rd res (if (= set-f 1) 0 1))
-               (ooo-account-uop ooo pc rn -1 (if (= set-f 1) 32 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo rn -1 (if (= set-f 1) 32 rd))
                (if (and (= set-f 1) (< rd 31)) (aset! ooo (+ 32 rd) (aref ooo 27)) 0)
                (aset! gs 32 npc))
              (loop (+ done 1)))
@@ -607,7 +680,7 @@
                      (aset! gs 35 (bitwise-ior nf zf)))
                    0)
                (a64-set-reg gs rd res (if (= opc 3) 0 1))
-               (ooo-account-uop ooo pc (if (= rn 31) -1 rn) -1 (if (= opc 3) 32 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= rn 31) -1 rn) -1 (if (= opc 3) 32 rd))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -650,7 +723,7 @@
                                  (if (= sf 0) (a64-u32 mv) mv))
                                (if (= sf 0) (a64-u32 uval) uval))))))
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc (if (= rn 31) -1 rn) -1 (if (= rd 31) -1 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= rn 31) -1 rn) -1 (if (= rd 31) -1 rd))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -666,12 +739,12 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (raw    (if (= is-sub 1) (a64-sub a b) (a64-add a b)))
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a b is-sub)) 0)
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= set-f 1) 32 (if (= rd 31) -1 rd)) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= set-f 1) 32 (if (= rd 31) -1 rd)))
                (if (and (= set-f 1) (< rd 31)) (aset! ooo (+ 32 rd) (aref ooo 27)) 0)
                (aset! gs 32 npc))
              (loop (+ done 1)))
@@ -698,7 +771,7 @@
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a b is-sub)) 0)
                (a64-set-reg gs rd res (if (= set-f 1) 0 1))
-               (ooo-account-uop ooo pc (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= set-f 1) 32 (if (= rd 31) -1 rd)) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= set-f 1) 32 (if (= rd 31) -1 rd)))
                (if (and (= set-f 1) (< rd 31)) (aset! ooo (+ 32 rd) (aref ooo 27)) 0)
                (aset! gs 32 npc))
              (loop (+ done 1)))
@@ -715,7 +788,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (b      (if (= inv-n 1) (bitwise-not b1) b1))
                     (raw    (cond
                               ((= opc 0) (bitwise-and a b))
@@ -729,7 +802,7 @@
                      (aset! gs 35 (bitwise-ior nf zf)))
                    0)
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= opc 3) 32 (if (= rd 31) -1 rd)) 1 0 0 0 0)
+               (ooo-account-alu ooo (if (= rn 31) -1 rn) (if (= rm 31) -1 rm) (if (= opc 3) 32 (if (= rd 31) -1 rd)))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -749,7 +822,7 @@
                                 (else (a64-sub 0 b)))))
                     (res  (if (= sf 0) (a64-u32 raw) raw)))
                (a64-set-reg gs rd res 0)
-               (ooo-account-uop ooo pc 32 (if (= rn 31) -1 rn) (if (= rd 31) -1 rd) 1 0 0 0 0)
+               (ooo-account-alu ooo 32 (if (= rn 31) -1 rn) (if (= rd 31) -1 rd))
                (aset! gs 32 npc))
              (loop (+ done 1)))
 
@@ -971,6 +1044,41 @@
             ;; NOP / HINT (0xD503201F..0xD50323FF)
             ((= (bitwise-and w 4294963231) 3573751839)
              (aset! gs 32 npc) (loop (+ done 1)))
+            ;; DMB / DSB / ISB
+            ((= (bitwise-and w 4294963359) 3573756063)
+             (aset! gs 32 npc) (loop (+ done 1)))
+            ;; LDAXR Wd, [Xn]
+            ((= (bitwise-and w 4294966272) 2287991808)
+             (let* ((addr (a64-get-reg gs rn 1)) (val (a64-r32 ram addr)))
+               (a64-set-reg gs rd val 0) (aset! gs 32 npc)) (loop (+ done 1)))
+            ;; STLXR Ws, Wt, [Xn]
+            ((= (bitwise-and w 4292934656) 2281765888)
+             (let* ((rs (bitwise-and (shift-right w 16) 31)) (addr (a64-get-reg gs rn 1)) (val (a64-u32 (a64-get-reg gs rd 0))))
+               (a64-w32 ram addr val) (a64-set-reg gs rs 0 0) (aset! gs 32 npc)) (loop (+ done 1)))
+
+            ;; DMB / DSB / ISB barrier
+            ((= (bitwise-and w 4294963359) 3573756063)
+             (aset! gs 32 npc) (loop (+ done 1)))
+
+            ;; LDAXR Wd, [Xn]
+            ((= (bitwise-and w 4294966272) 2287991808)
+             (let* ((addr (a64-get-reg gs rn 1))
+                    (val  (a64-r32 ram addr)))
+               (a64-set-reg gs rd val 0)
+               (aset! gs 32 npc))
+             (loop (+ done 1)))
+
+            ;; STLXR Ws, Wt, [Xn]
+            ((= (bitwise-and w 4292934656) 2281765888)
+             (let* ((rs   (bitwise-and (shift-right w 16) 31))
+                    (addr (a64-get-reg gs rn 1))
+                    (val  (a64-u32 (a64-get-reg gs rd 0))))
+               (a64-w32 ram addr val)
+               (a64-set-reg gs rs 0 0)
+               (aset! gs 32 npc))
+             (loop (+ done 1)))
+
+
 
             ;; SVC #imm16 (Linux AArch64 SE syscalls: write=64, exit=93, exit_group=94)
             ((= (bitwise-and w 4292870175) 3556769793)
@@ -989,10 +1097,9 @@
                           0))
                     (aset! gs 0 cnt)
                     (aset! gs 32 npc)))
-                 ((or (= nr 93) (= nr 94)) ;; exit / exit_group
-                  (aset! gs 36 (aref gs 0))
-                  (aset! gs 34 1)
-                  (aset! gs 32 npc))
+                 ((= nr 93) (aset! gs 36 (aref gs 0)) (aset! gs 34 1) (aset! gs 32 npc))
+                 ((= nr 94) (aset! gs 36 (aref gs 0)) (aset! gs 34 11) (aset! gs 32 npc))
+                 ((= nr 220) (aset! gs 34 10) (aset! gs 32 npc))
                  (else
                   (aset! gs 0 0)
                   (aset! gs 32 npc))))
@@ -1165,7 +1272,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (raw    (if (= is-sub 1) (a64-sub a b) (a64-add a b)))
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a b is-sub)) 0)
@@ -1210,7 +1317,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (b      (if (= inv-n 1) (bitwise-not b1) b1))
                     (raw    (cond
                               ((= opc 0) (bitwise-and a b))
@@ -1484,6 +1591,17 @@
             ;; NOP / HINT (0xD503201F..0xD50323FF)
             ((= (bitwise-and w 4294963231) 3573751839)
              (aset! gs 32 npc) (loop (+ done 1)))
+            ;; DMB / DSB / ISB
+            ((= (bitwise-and w 4294963359) 3573756063)
+             (aset! gs 32 npc) (loop (+ done 1)))
+            ;; LDAXR Wd, [Xn]
+            ((= (bitwise-and w 4294966272) 2287991808)
+             (let* ((addr (a64-get-reg gs rn 1)) (val (a64-r32 ram addr)))
+               (a64-set-reg gs rd val 0) (ooo-l1d-access ooo addr) (aset! gs 32 npc)) (loop (+ done 1)))
+            ;; STLXR Ws, Wt, [Xn]
+            ((= (bitwise-and w 4292934656) 2281765888)
+             (let* ((rs (bitwise-and (shift-right w 16) 31)) (addr (a64-get-reg gs rn 1)) (val (a64-u32 (a64-get-reg gs rd 0))))
+               (a64-w32 ram addr val) (a64-set-reg gs rs 0 0) (ooo-l1d-access ooo addr) (aset! ooo 18 addr) (aset! gs 32 npc)) (loop (+ done 1)))
 
             ;; SVC #imm16 (Linux AArch64 SE syscalls: write=64, exit=93, exit_group=94)
             ((= (bitwise-and w 4292870175) 3556769793)
@@ -1502,10 +1620,9 @@
                           0))
                     (aset! gs 0 cnt)
                     (aset! gs 32 npc)))
-                 ((or (= nr 93) (= nr 94)) ;; exit / exit_group
-                  (aset! gs 36 (aref gs 0))
-                  (aset! gs 34 1)
-                  (aset! gs 32 npc))
+                 ((= nr 93) (aset! gs 36 (aref gs 0)) (aset! gs 34 1) (aset! gs 32 npc))
+                 ((= nr 94) (aset! gs 36 (aref gs 0)) (aset! gs 34 11) (aset! gs 32 npc))
+                 ((= nr 220) (aset! gs 34 10) (aset! gs 32 npc))
                  (else
                   (aset! gs 0 0)
                   (aset! gs 32 npc))))
@@ -1680,7 +1797,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (raw    (if (= is-sub 1) (a64-sub a b) (a64-add a b)))
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a b is-sub)) 0)
@@ -1725,7 +1842,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (b      (if (= inv-n 1) (bitwise-not b1) b1))
                     (raw    (cond
                               ((= opc 0) (bitwise-and a b))
@@ -1834,9 +1951,9 @@
                        (begin (a64-set-reg gs rd  (a64-r32 ram addr) 0) (smarts-warm-l1d ooo addr)
                               (a64-set-reg gs rt2 (a64-r32 ram (+ addr step)) 0)))
                    (if (= opc 2)
-                       (begin (a64-store64-reg ram gs rd addr) (smarts-warm-l1d ooo addr)
+                       (begin (a64-store64-reg ram gs rd addr) (smarts-warm-l1d ooo addr) (aset! ooo 18 addr)
                               (a64-store64-reg ram gs rt2 (+ addr step)))
-                       (begin (a64-w32 ram addr (a64-get-reg gs rd 0)) (smarts-warm-l1d ooo addr)
+                       (begin (a64-w32 ram addr (a64-get-reg gs rd 0)) (smarts-warm-l1d ooo addr) (aset! ooo 18 addr)
                               (a64-w32 ram (+ addr step) (a64-get-reg gs rt2 0)))))
                (if (or (= mode 1) (= mode 3)) (a64-set-reg gs rn (+ base off) 1) 0)
                (aset! gs 32 npc))
@@ -1850,7 +1967,7 @@
                     (addr  (+ (a64-get-reg gs rn 1) (shift-left imm12 size))))
                (cond
                  ((= opc 0) ;; STRB / STRH / STR(32) / STR(64)
-                   (smarts-warm-l1d ooo addr)
+                   (smarts-warm-l1d ooo addr) (aset! ooo 18 addr)
                   (let ((v (a64-get-reg gs rd 0)))
                     (cond
                       ((= size 0) (a64-w8  ram addr v))
@@ -1883,7 +2000,7 @@
                     (base (a64-get-reg gs rn 1))
                     (addr (if (= idxm 1) base (+ base imm9))))
                (cond
-                 ((= opc 0) (smarts-warm-l1d ooo addr)
+                 ((= opc 0) (smarts-warm-l1d ooo addr) (aset! ooo 18 addr)
                   (let ((v (a64-get-reg gs rd 0)))
                     (cond
                       ((= size 0) (a64-w8  ram addr v))
@@ -1920,7 +2037,7 @@
                     (off  (if (= sbit 1) (shift-left ext size) ext))
                     (addr (+ (a64-get-reg gs rn 1) off)))
                (cond
-                 ((= opc 0) (smarts-warm-l1d ooo addr)
+                 ((= opc 0) (smarts-warm-l1d ooo addr) (aset! ooo 18 addr)
                   (let ((v (a64-get-reg gs rd 0)))
                     (cond
                       ((= size 0) (a64-w8  ram addr v))
@@ -2052,10 +2169,9 @@
                           0))
                     (aset! gs 0 cnt)
                     (aset! gs 32 npc)))
-                 ((or (= nr 93) (= nr 94)) ;; exit / exit_group
-                  (aset! gs 36 (aref gs 0))
-                  (aset! gs 34 1)
-                  (aset! gs 32 npc))
+                 ((= nr 93) (aset! gs 36 (aref gs 0)) (aset! gs 34 1) (aset! gs 32 npc))
+                 ((= nr 94) (aset! gs 36 (aref gs 0)) (aset! gs 34 11) (aset! gs 32 npc))
+                 ((= nr 220) (aset! gs 34 10) (aset! gs 32 npc))
                  (else
                   (aset! gs 0 0)
                   (aset! gs 32 npc))))
@@ -2233,7 +2349,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (raw    (if (= is-sub 1) (a64-sub a b) (a64-add a b)))
                     (res    (if (= sf 0) (a64-u32 raw) raw)))
                (if (= set-f 1) (aset! gs 35 (a64-flags-addsub sf a b is-sub)) 0)
@@ -2278,7 +2394,7 @@
                               ((= shtype 0) (a64-shl b0 shamt))
                               ((= shtype 1) (a64-shr-u b0 shamt))
                               ((= shtype 2) (if (= sf 0) (a64-u32 (shift-right (a64-sext32 b0) shamt)) (shift-right b0 shamt)))
-                              (else b0)))
+                              (else (if (= shamt 0) b0 (let ((wbits (if (= sf 0) 32 64))) (let ((r (bitwise-ior (a64-shr-u b0 shamt) (a64-shl b0 (- wbits shamt))))) (if (= sf 0) (a64-u32 r) r)))))))
                     (b      (if (= inv-n 1) (bitwise-not b1) b1))
                     (raw    (cond
                               ((= opc 0) (bitwise-and a b))
@@ -2634,4 +2750,4 @@
                           (lp (+ seg 1) tot3 (+ tot-cyc-1e6 seg-cyc-1e6)
                               (+ ff-acc done) (+ w-acc n-w) (+ u-acc n-u) hits nlib cur-el (+ el-sw el-changed))))))))))))
 
-(c-export a64-ooo-run-batch a64-ooo-init a64-smarts-run-all a64-online-run-all)
+(c-export a64-ooo-run-batch a64-ooo-init a64-smarts-run-all a64-online-run-all a64-ff-run-batch a64-smarts-warm-batch)

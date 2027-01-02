@@ -712,7 +712,7 @@ static inline uint64_t a64_dp2(int sf, int op2, uint64_t a, uint64_t b){
               "  return wid;\n"
               "}\n"))
            (t0  (current-time-ms))
-           (obj (cbuild-object! c-src "-O3 -fPIC"))
+           (obj (cbuild-object! c-src "-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC"))
            (so  (cbuild-link! (list obj) 'so))
            (t1  (current-time-ms))
            (lib (c-load so)))

@@ -30,7 +30,7 @@
           (error "ooocsub: aura --emit-c --no-runtime failed on ooo_csub_core.aura")
           #t))
     (let* ((c-src (read-file tmp-c))
-           (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'")))
+           (obj   (cbuild-object! c-src (string-append "-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
            (so    (cbuild-link! (list obj) 'so))
            (lib   (c-load so))
            (libc  (c-load "libc.so.6")))

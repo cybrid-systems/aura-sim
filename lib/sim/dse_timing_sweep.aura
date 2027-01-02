@@ -29,7 +29,7 @@
                                         "mv lib/sim/dse_sweep_csub.c '" c-out "' && mv lib/sim/dse_sweep_csub.h '" cache-dir "/dse_sweep_csub.h' && rm -f lib/sim/dse_sweep_csub.map.json)"))))
           (if (not (= rc 0))
               (error "dse: aura --emit-c failed on lib/sim/dse_sweep_csub.aura")
-              (let ((rc2 (shell (string-append "gcc -O3 -shared -fPIC '" c-out "' -o '" so-out "'"))))
+              (let ((rc2 (shell (string-append "gcc -O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -shared '" c-out "' -o '" so-out "'"))))
                 (if (not (= rc2 0)) (error "dse: gcc failed on dse_sweep_csub.c") #t))))
         #t)
     (let ((lib (c-load so-out)))

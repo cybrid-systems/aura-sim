@@ -55,7 +55,7 @@
             (error (string-append "feat: aura --emit-c failed on " src-path))
             #t))
       (let* ((c-src (read-file tmp-c))
-             (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'"))))
+             (obj   (cbuild-object! c-src (string-append "-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
         (cbuild-link! (list obj) 'so))))
   (let* ((se-so   (compile-one "lib/sim/arm64_csub_cpu.aura" "arm64_csub_cpu"))
          (feat-so (compile-one "lib/sim/feature_csub.aura"   "feature_csub"))
