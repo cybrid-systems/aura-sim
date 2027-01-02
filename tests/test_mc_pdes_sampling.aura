@@ -1,0 +1,78 @@
+;; Deterministic CI test for Multicore Sampling + Conservative Lookahead PDES + Parallel Segments.
+;; Zero wall-clock assertions: verifies coherence-correct CRCs vs gem5 v24.1, bit-exact determinism across
+;; T=1/2/4 host threads, Aura fiber/channel PDES serial==parallel equivalence, and sampling accuracy.
+
+(require "lib/sim/mc_pdes_sim" all:)
+
+(define *ab*  (let ((b (getenv "AURA_BIN"))) (if (and (string? b) (> (string-length b) 0)) b "aura")))
+(define *eng* (mcs:load-engine! *ab* "/tmp/aura-sim-mc-cache"))
+(define *cfg* (list 4 32 3 12 6 60))
+
+(define *pass* 0)
+(define *fail* 0)
+
+(define (check! name ok? detail)
+  (if ok?
+      (begin (set! *pass* (+ *pass* 1))
+             (display (string-append "  [PASS] " name " (" detail ")
+")))
+      (begin (set! *fail* (+ *fail* 1))
+             (display (string-append "  [FAIL] " name " (" detail ")
+")))))
+
+(define (str-contains? hay needle)
+  (let ((hl (string-length hay)) (nl (string-length needle)))
+    (let lp ((i 0))
+      (cond ((> (+ i nl) hl) #f)
+            ((string=? (substring hay i (+ i nl)) needle) #t)
+            (else (lp (+ i 1)))))))
+
+(display "=== Multicore Sampling + Fiber PDES CI ===
+")
+
+(check! "Aura fiber/channel conservative lookahead PDES serial == parallel (4 LPs)"
+        (mcs:verify-pdes-order! 4 64 12)
+        "byte-exact per-LP trace match")
+
+(for-each
+  (lambda (item)
+    (let* ((elf    (list-ref item 0))
+           (nc     (list-ref item 1))
+           (g5-agg (list-ref item 2))
+           (g5-crc (list-ref item 3))
+           (full   (mcs:run-full-ooo! *eng* elf nc 64 *cfg*))
+           (plan   (mcs:plan nc 64 16000 256 2048 104 *cfg*))
+           (s1     (mcs:run-parallel! *eng* elf plan 1))
+           (s2     (mcs:run-parallel! *eng* elf plan 2))
+           (s4     (mcs:run-parallel! *eng* elf plan 4))
+           (f-agg  (cdr (assq 'agg-ipc full)))
+           (s-agg  (cdr (assq 'agg-ipc s4)))
+           (err-fo (* 100.0 (/ (abs (- s-agg f-agg)) f-agg)))
+           (err-g5 (* 100.0 (/ (abs (- f-agg g5-agg)) g5-agg))))
+      (display (string-append "-- " elf " (" (number->string nc) " cores) --
+"))
+      (check! (string-append elf ": >= 1M dynamic insts")
+              (>= (cdr (assq 'insts full)) 1000000)
+              (string-append "insts=" (number->string (cdr (assq 'insts full)))))
+      (check! (string-append elf ": coherence-correct CRC matches gem5 v24.1 byte-exact")
+              (and (str-contains? (cdr (assq 'stdout full)) g5-crc)
+                   (str-contains? (cdr (assq 'stdout s4))   g5-crc))
+              (string-append "expected=" g5-crc " coh_inv=" (number->string (cdr (assq 'coh-invalidations full)))))
+      (check! (string-append elf ": bit-exact determinism across T=1, 2, 4 host threads")
+              (and (= (cdr (assq 'event-hash s1))     (cdr (assq 'event-hash s2)))
+                   (= (cdr (assq 'event-hash s1))     (cdr (assq 'event-hash s4)))
+                   (= (cdr (assq 'det-max-cycles s1)) (cdr (assq 'det-max-cycles s4)))
+                   (= (cdr (assq 'det-insts s1))      (cdr (assq 'det-insts s4))))
+              (string-append "hash=" (number->string (cdr (assq 'event-hash s4)))
+                             " cyc=" (number->string (cdr (assq 'det-max-cycles s4)))))
+      (check! (string-append elf ": sampled IPC vs full multicore OOO <= 2.0%")
+              (<= err-fo 2.0)
+              (string-append "samp=" (number->string s-agg) " full=" (number->string f-agg)
+                             " err=" (number->string err-fo) "% vs_gem5=" (number->string err-g5) "%"))))
+  (list (list "workloads/arm64/mc_dot_1m.elf"     4 5.8837 "MC_DOT_CRC=0x706cab13")
+        (list "workloads/arm64/mc_dot_2c_1m.elf"  2 3.8913 "MC_DOT_CRC=0x7632f57c")
+        (list "workloads/arm64/mc_stencil_1m.elf" 4 6.1367 "MC_STENCIL_CRC=0x76fb90aa")))
+
+(display (string-append "SUMMARY: " (number->string *pass*) " passed, " (number->string *fail*) " failed
+"))
+(if (> *fail* 0) (error "test_mc_pdes_sampling failed") #t)

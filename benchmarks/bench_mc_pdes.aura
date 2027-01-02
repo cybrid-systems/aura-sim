@@ -1,0 +1,33 @@
+;; benchmarks/bench_mc_pdes.aura — Wall-clock parallel speedup benchmark (T=1 vs T=2 vs T=4 host threads)
+(require "lib/sim/mc_pdes_sim" all:)
+
+(define *ab*  (let ((b (getenv "AURA_BIN"))) (if (and (string? b) (> (string-length b) 0)) b "aura")))
+(define *eng* (mcs:load-engine! *ab* "/tmp/aura-sim-mc-cache"))
+(define *cfg* (list 4 32 3 12 6 60))
+
+(display "=== Multicore Parallel Detailed Segments Benchmark (T=1 vs T=2 vs T=4) ===
+")
+(for-each
+  (lambda (item)
+    (let* ((elf  (list-ref item 0))
+           (nc   (list-ref item 1))
+           (plan (mcs:plan nc 64 16000 256 2048 104 *cfg*))
+           ;; 3x batched replay measurement to reduce 1 ms timer quantization
+           (run-t (lambda (nt)
+                    (let lp ((i 0) (acc 0))
+                      (if (= i 3) acc
+                          (let ((r (mcs:run-parallel! *eng* elf plan nt)))
+                            (lp (+ i 1) (+ acc (cdr (assq 'replay-ms r)))))))))
+           (ms1 (run-t 1))
+           (ms2 (run-t 2))
+           (ms4 (run-t 4))
+           (sp2 (/ (* 1.0 ms1) (* 1.0 ms2)))
+           (sp4 (/ (* 1.0 ms1) (* 1.0 ms4))))
+      (display (string-append "  " elf " (" (number->string nc) "c)"
+                              " | 3xReplay: T1=" (number->string ms1) "ms"
+                              " T2=" (number->string ms2) "ms (" (number->string sp2) "x)"
+                              " T4=" (number->string ms4) "ms (" (number->string sp4) "x)
+"))))
+  (list (list "workloads/arm64/mc_dot_1m.elf"     4)
+        (list "workloads/arm64/mc_dot_2c_1m.elf"  2)
+        (list "workloads/arm64/mc_stencil_1m.elf" 4)))
