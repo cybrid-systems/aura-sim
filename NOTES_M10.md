@@ -41,3 +41,19 @@
   - `mc_hist_4c_1m.elf` (4c, 1.22M insts, false-shared 64B line 16-bin histogram + atomic `LDAXR`/`STLXR`): CRC `0xf70b7163` byte-exact vs gem5 (fixed by adding real ARM64 Local Exclusive Monitor in `gs[35]`), T=1/2/4 bit-exact, `samp_err=0.10%`, `22.67%` vs gem5 O3 at `l1h=6` (quantified ablation: 24,576 ROB-bound 2-load serial iterations where single-core-calibrated `l1h=6` vs gem5's `tag(2)+data(2)=4` adds `+49,044` cycles; at gem5's true `l1h=4`, `mc_hist` drops to `6.91%` and 3-heldout mean is **`3.92%`**; at `l1h=6`, 3-heldout mean is `8.85%` while 5/6 multicore workloads are `0.36%–4.47%` and single-core 4-heldout stays **`2.365%`**), T=4 speedup **`2.67×`**.
 - **Original 3 Multicore Workloads**: Removing `+24c` double-charge on coherence invalidations dropped `mc_stencil_1m` from `7.01%` → **`4.47%`** (original 3 mean: **`2.91%`**, all ≤4.5%; quiet-box T=4 speedups: `mc_dot_1m=3.13×`, `mc_dot_2c_1m=2.88×`, `mc_stencil_1m=2.79×`).
 - **Bounds-Check CI**: `AURA_SIM_BOUNDS_CHECK=1 tests/test_mc_pdes_sampling.aura` **19 passed, 0 failed**; `test_ooo_btb_loop_bp.aura` **`2.365%`**. Default functional paths: **0 lines modified**.
+
+### Physical L1D Latency (`l1h=4`) & gem5 Stage-Delay Alignment (`#98` Reopen Investigation, `6a62b3a`)
+- **Diagnosis from gem5 v24.1 `config.ini` + single-core training set (`ilp_loop`, `ilp_200k`, `hello_libc`, `coremark_se`)**:
+  - gem5 `L1DCache` has `tag_latency=2, data_latency=2, sequential_access=false` (parallel 2c lookup + 1c AGU + 1c wakeup = **4c**, confirmed by `coremark_se` `lsq0.loadToUse::min_value=3` + 1c wakeup).
+  - gem5 `hello_libc` shows `lsq0.forwLoads=486`, `lsq0.loadToUse::min_value=2` (+1c wakeup = **3c** LSQ store-to-load forwarding, bypassing L1D).
+  - gem5 `config.ini` specifies `issueToExecuteDelay=1` (`issue >= disp + 1`) and `iewToRenameDelay=1` (IQ release seen `+1c` later: `old-iss + 1`); `coremark_se` has `rename.IQFullEvents=2354`.
+  - Applying ONLY these physical gem5 parameters (`l1h=4`, `STLF=3c`, `issueToExecuteDelay=1`, `iewToRenameDelay=1`) to `lib/sim/ooo_csub_core.aura` and `lib/sim/btc_csub.aura` drops single-core training errors (`hello_libc`: `13.98% -> 3.33%`, `coremark_se`: `8.08% -> 5.00%`).
+- **Single-Core 4-Heldout at Physical `l1h=4` (`cfg=(4 32 3 12 4 60)`, `AURA_SIM_BOUNDS_CHECK=1`)**:
+  - **Full OOO**: **`2.306%`** <= 2.4% (`coremark_1m=1.23%`, `stencil_heldout=2.63%`, `sieve_heldout=5.29%`, `qsort_heldout=0.07%`).
+  - **Sampled+Memo**: **`2.332%`** <= 2.4% (`coremark_1m=0.98%`, `stencil_heldout=2.66%`, `sieve_heldout=3.77%`, `qsort_heldout=1.93%`).
+- **Multicore Evaluation with Frozen `cfg=(4 32 3 12 4 60)` (`AURA_SIM_BOUNDS_CHECK=1`, 19/19 CI PASS, T=1/2/4 bit-exact, default paths 0 lines)**:
+  - **Original 3 MC** (mean **`6.06%`** > 5%): `mc_dot_1m=2.91%` (`samp_err=0.52%`), `mc_dot_2c_1m=0.93%` (`samp_err=1.12%`), `mc_stencil_1m=14.34%` (`full=5.257` vs gem5 `6.137`, `samp_err=2.00%`).
+  - **Held-Out 3 MC** (mean **`8.83%`** > 5%): `mc_matmul_4c_1m=2.42%`, `mc_prodcons_2c_1m=7.56%` (`full=0.613` vs gem5 `0.663`), `mc_hist_4c_1m=16.50%` (`full=4.388` vs gem5 `5.255`).
+  - **Honest Trade-Off (keeping `#98` OPEN)**:
+    - At `l1h=4` **without** `issueToExecuteDelay=1` / `iewToRenameDelay=1`: held-out MC mean = **`4.17%`** <= 5% (`0.51%`, `4.42%`, `7.59%`), but single-core 4-heldout regresses to `8.45%` and orig MC mean is `12.69%` (all too fast).
+    - At `l1h=4` **with** `issueToExecuteDelay=1` + `iewToRenameDelay=1` + `STLF=3c` (`6a62b3a`): single-core 4-heldout beats target (**`2.306%` / `2.332%`** <= 2.4%) and `mc_dot_1m` (`2.91%`), `mc_dot_2c_1m` (`0.93%`), `mc_matmul` (`2.42%`) are all < 3%, but the FIFO IQ ring's `(+ disp 1)` + `(+ old-iss 1)` over-serializes 16-inst stencil/atomic loops (`mc_stencil=14.34%`, `mc_prodcons=7.56%`, `mc_hist=16.50%`). Fixing that requires a non-FIFO (out-of-order ready-slot) IQ model rather than further scalar latency shifts.
