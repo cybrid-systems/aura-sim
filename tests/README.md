@@ -26,3 +26,6 @@ aura test --grant ffi,exec,write:/tmp/            # 与 CI 相同的命令
 | `test_fs_smoke.aura` | ARM64 与 RV64 csub 全系统引擎的快速冒烟：裸机程序经 MMIO 输出 `OK`、PSCI 停机、指令预算、两次运行逐项一致；不需要内核镜像 |
 
 完整的 Linux 启动测试（`test_arm64_fs`、`test_arm64_ub_fs`、`test_rv64_fs`）每个约 15–20 秒。
+| `test_rv64_bit63.aura` | RV64 寄存器按 (lo32, hi32) 存储后的精确 64 位行为：bit 63 置位的值（`srli -1,1 = 0x7fffffffffffffff`、负数的 sra/srl）、加减溢出回绕、MULH/MULHU/MULHSU 已知向量、DIV/REM 溢出、SLTU/SLTIU、OP-32/OP-IMM-32 的 W 指令与 DIVW/REMW 边界、64 位 ld/sd |
+
+`test_a64_semantics_edges.aura` 另含 pre/post-index 写回保留基址寄存器 bits 63:48 的用例。
