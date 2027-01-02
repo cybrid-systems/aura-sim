@@ -34,8 +34,8 @@
     (list fw rob tb mp l1h 14)))
 
 (define (evo-algos:run-all-benchmarks)
-  (let* ((eng (ooocsub:load-engine! "/workspace/ad310-ci/aura/build/aura"
-                                    "/workspace/aura-sim/lib/sim/ooo_csub_core.aura"
+  (let* ((eng (ooocsub:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
+                                    "lib/sim/ooo_csub_core.aura"
                                     "/tmp/aura-sim-ooocsub-cache"))
          ;; Real simulator evaluation on workloads/arm64/coremark_se.elf (gem5 O3 ref IPC = 1.680)
          ;; Returns accuracy score 100 / (1 + IPC_err_pct) ONLY if real guest emits exact COREMARK_CRC=0xa745!
