@@ -4,6 +4,7 @@
 ;;   2) Real Debian OpenSBI v1.6 -> Real Debian Linux 6.12.107+deb13-riscv64 -> Real U-mode /init (PID 1)
 
 (load "lib/sim/rv64_fs.aura")
+(load "lib/sim/fs_images.aura")
 
 (define (assert-true! name cond)
   (if cond #t (error (string-append "FAIL: " name))))
@@ -15,7 +16,7 @@
             (else (lp (+ i 1)))))))
 
 (define eng (rv64fs:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
-                                 "/workspace/aura-sim/lib/sim/rv64_csub_cpu.aura"
+                                 "lib/sim/rv64_csub_cpu.aura"
                                  "/tmp/aura-sim-rv64fs-cache"))
 
 ;; 1. Self-contained real RV64 machine-code program writing "OK" + LF strictly via SB to 0x10000000
@@ -25,10 +26,10 @@
 
 ;; 2. Real Debian OpenSBI v1.6 -> Real Debian Linux 6.12.107 -> Real U-mode /init (PID 1)
 (define r-usr (rv64fs:boot-real-initrd! eng
-                                        "/workspace/rv64-images/fw_jump.bin"
-                                        "/workspace/rv64-images/Image"
-                                        "/workspace/rv64-images/virt.dtb"
-                                        "/workspace/rv64-images/initramfs.cpio"
+                                        (sim:fs-image "rv64" "fw_jump.bin")
+                                        (sim:fs-image "rv64" "Image")
+                                        (sim:fs-image "rv64" "virt.dtb")
+                                        (sim:fs-image "rv64" "initramfs.cpio")
                                         1350000000))
 (define u-out (rv64fs:res-uart r-usr))
 (assert-true! "real OpenSBI v1.6 banner from guest MMIO"        (str-contains? u-out "OpenSBI v1.6"))

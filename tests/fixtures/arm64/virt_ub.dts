@@ -1,0 +1,83 @@
+/dts-v1/;
+
+/ {
+	compatible = "linux,dummy-virt";
+	model = "arm64-virt,aura-sim";
+	#address-cells = <0x02>;
+	#size-cells = <0x02>;
+	interrupt-parent = <0x01>;
+
+	ub-controller@a000000 {
+		compatible = "huawei,ub-urma", "aura-sim,ub-urma";
+		reg = <0x00 0xa000000 0x00 0x1000>;
+		interrupts = <0x00 0x30 0x04>;
+		ub,remote-base = <0x00 0x60000000>;
+		ub,remote-size = <0x00 0x4000>;
+	};
+
+	ub-remote-mem@60000000 {
+		compatible = "huawei,ub-remote-mem", "mmio-sram";
+		reg = <0x00 0x60000000 0x00 0x4000>;
+	};
+
+	chosen {
+		bootargs = "console=ttyAMA0,115200 earlycon=pl011,0x09000000 nokaslr";
+		stdout-path = "/pl011@9000000";
+		linux,initrd-start = <0x00 0x48100000>;
+		linux,initrd-end = <0x00 0x4815cc78>;
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x00 0x40000000 0x00 0x10000000>;
+	};
+
+	cpus {
+		#address-cells = <0x01>;
+		#size-cells = <0x00>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a57";
+			reg = <0x00>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-0.2", "arm,psci";
+		method = "hvc";
+	};
+
+	apb-pclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0x00>;
+		clock-frequency = <0x16e3600>;
+		clock-output-names = "clk24mhz";
+		phandle = <0x02>;
+	};
+
+	intc@8000000 {
+		compatible = "arm,gic-v3";
+		#interrupt-cells = <0x03>;
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		interrupt-controller;
+		reg = <0x00 0x8000000 0x00 0x10000 0x00 0x80a0000 0x00 0xf60000>;
+		phandle = <0x01>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		always-on;
+		interrupts = <0x01 0x0d 0x04 0x01 0x0e 0x04 0x01 0x0b 0x04 0x01 0x0a 0x04>;
+	};
+
+	pl011@9000000 {
+		compatible = "arm,pl011", "arm,primecell";
+		reg = <0x00 0x9000000 0x00 0x1000>;
+		interrupts = <0x00 0x01 0x04>;
+		clocks = <0x02 0x02>;
+		clock-names = "uartclk", "apb_pclk";
+	};
+};

@@ -7,6 +7,7 @@
 ;;      IRQ-driven async URMA DMA_COPY & REMOTE_ATOMIC_ADD via ioctl (wait_for_completion)
 
 (load "lib/sim/arm64_fs.aura")
+(load "lib/sim/fs_images.aura")
 
 (define (assert-true! name cond)
   (if cond #t (error (string-append "FAIL: " name))))
@@ -18,13 +19,13 @@
             (else (lp (+ i 1)))))))
 
 (define eng (arm64fs:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
-                                  "/workspace/aura-sim/lib/sim/arm64_fs_cpu.aura"
+                                  "lib/sim/arm64_fs_cpu.aura"
                                   "/tmp/aura-sim-arm64fs-cache"))
 
 (define r (arm64fs:boot-real! eng
-                              "/workspace/arm64-images/Image"
-                              "/workspace/arm64-images/virt_ub.dtb"
-                              "/workspace/arm64-images/initramfs_ub.cpio"
+                              (sim:fs-image "arm64" "Image")
+                              (sim:fs-image "arm64" "virt_ub.dtb")
+                              (sim:fs-image "arm64" "initramfs_ub.cpio")
                               1220000000))
 (define u (arm64fs:res-uart r))
 (assert-true! "real Linux 6.12.107 arm64 kernel banner"      (str-contains? u "Linux version 6.12.107+deb13-arm64"))

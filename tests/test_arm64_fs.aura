@@ -4,6 +4,7 @@
 ;;   2) Real Debian Linux 6.12.107+deb13-arm64 (unmodified Image) + DTB -> Real EL0 /init (PID 1)
 
 (load "lib/sim/arm64_fs.aura")
+(load "lib/sim/fs_images.aura")
 
 (define (assert-true! name cond)
   (if cond #t (error (string-append "FAIL: " name))))
@@ -15,7 +16,7 @@
             (else (lp (+ i 1)))))))
 
 (define eng (arm64fs:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
-                                  "/workspace/aura-sim/lib/sim/arm64_fs_cpu.aura"
+                                  "lib/sim/arm64_fs_cpu.aura"
                                   "/tmp/aura-sim-arm64fs-cache"))
 
 ;; 1. Self-contained raw AArch64 machine-code program writing "OK" + LF strictly via STRB to 0x09000000
@@ -28,9 +29,9 @@
 
 ;; 2. Real Debian ARM64 Linux 6.12.107 -> Real EL0 /init (PID 1)
 (define r-usr (arm64fs:boot-real! eng
-                                        "/workspace/arm64-images/Image"
-                                        "/workspace/arm64-images/virt.dtb"
-                                        "/workspace/arm64-images/initramfs.cpio"
+                                        (sim:fs-image "arm64" "Image")
+                                        (sim:fs-image "arm64" "virt.dtb")
+                                        (sim:fs-image "arm64" "initramfs.cpio")
                                         1150000000))
 (define u-out (arm64fs:res-uart r-usr))
 (assert-true! "real ARM64 Linux CPU0 boot banner from PL011"     (str-contains? u-out "Booting Linux on physical CPU"))

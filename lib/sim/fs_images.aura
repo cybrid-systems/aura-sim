@@ -1,0 +1,29 @@
+;; lib/sim/fs_images.aura — Locate full-system boot images without machine-specific absolute paths.
+;; Lookup order for a boot image `name` of architecture `arch` ("arm64" | "rv64"):
+;;   1. $AURA_SIM_IMAGES/<arch>/<name>            (explicit override)
+;;   2. images/<arch>/<name>                     (scripts/ci_setup.sh downloads kernels/firmware here; gitignored)
+;;   3. tests/fixtures/<arch>/<name>             (small committed DTB + initramfs fixtures)
+;;   4. /workspace/<arch>-images/<name>          (legacy developer staging directory)
+;; If nothing exists the images/ path is returned so the failure names the place to stage it.
+
+(require "std/io" all:)
+
+(export sim:fs-image
+        sim:fs-image-candidates)
+
+(define (sim:fs-nonempty-env key)
+  (let ((v (getenv key)))
+    (if (and (string? v) (> (string-length v) 0)) v #f)))
+
+(define (sim:fs-image-candidates arch name)
+  (let ((base (sim:fs-nonempty-env "AURA_SIM_IMAGES")))
+    (append (if base (list (string-append base "/" arch "/" name)) '())
+            (list (string-append "images/" arch "/" name)
+                  (string-append "tests/fixtures/" arch "/" name)
+                  (string-append "/workspace/" arch "-images/" name)))))
+
+(define (sim:fs-image arch name)
+  (let lp ((ps (sim:fs-image-candidates arch name)))
+    (cond ((null? (cdr ps)) (car ps))
+          ((file-exists? (car ps)) (car ps))
+          (else (lp (cdr ps))))))
