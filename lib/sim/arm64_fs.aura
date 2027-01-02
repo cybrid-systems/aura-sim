@@ -42,7 +42,7 @@
           (error "arm64fs: aura --emit-c --no-runtime failed on arm64_fs_cpu.aura")
           #t))
     (let* ((c-src    (read-file tmp-c))
-           (cpu-obj  (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
+           (cpu-obj  (cbuild-object! c-src (string-append "-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
            (stub-obj (arm64dbt:compile-stub! aura-bin cache-dir))
            (so       (cbuild-link! (list cpu-obj stub-obj) 'so))
            (lib      (c-load so))
@@ -140,7 +140,7 @@
          (set-meta  (vector-ref eng 13))
          (get-bgen  (vector-ref eng 14))
          (reg-blk   (vector-ref eng 21))
-         (ram-bytes 269500000)
+         (ram-bytes 274000000)
          (ram       (c-alloc ram-bytes))
          (uart      (c-alloc 65536))
          (gs        (c-alloc (* 128 8)))
@@ -159,8 +159,8 @@
     (if dbt?
         (begin
           (set-meta ram 0 2)    ;; dbt_enabled = 2 (MMU-on steady-state profiling)
-          (set-meta ram 1 65536) ;; hot_threshold = 65536 hits
-          (set-meta ram 2 24))  ;; batch_size = 24 hot guest blocks
+          (set-meta ram 1 4096) ;; hot_threshold = 65536 hits
+          (set-meta ram 2 32))  ;; batch_size = 32 hot guest blocks
         (set-meta ram 0 0))
     (let ((gv (c-view gs 0 128 'i64))
           (dbt-st (if dbt? (arm64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)) #f))
@@ -179,7 +179,7 @@
                      tot
                      (let* ((got (run-fn ram uart gs sysr (- max-insts tot)))
                             (ntot (+ tot got)))
-                       (if (and dbt? (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 8))
+                       (if (and dbt? (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 4))
                            (let* ((qlen    (get-meta ram 3))
                                   (entries (arm64fs:harvest-hot-batch eng ram gs qlen seen)))
                              (set-meta ram 3 0)
@@ -212,7 +212,7 @@
                                            (reg-blk ram pa el jid bgen)
                                            (set! all-cb (cons (vector pa el jid (vector-ref e 4)) all-cb))
                                            (rlp (cdr es) (+ i 1)))))
-                                   (if (>= (arm64dbt:state-batches dbt-st) 8) (set-meta ram 0 0) 0)
+                                   (if (>= (arm64dbt:state-batches dbt-st) 4) (set-meta ram 0 0) 0)
                                    (bloop new-fn ntot))))
                            ntot)))))
              (t1         (current-time-ms))
@@ -243,7 +243,7 @@
 (define (arm64fs:boot-raw-program! eng words max-insts)
   (let* ((run-batch (vector-ref eng 3))
          (c-memset  (vector-ref eng 8))
-         (ram-bytes 269500000)
+         (ram-bytes 274000000)
          (ram       (c-alloc ram-bytes))
          (uart      (c-alloc 65536))
          (gs        (c-alloc (* 128 8)))
