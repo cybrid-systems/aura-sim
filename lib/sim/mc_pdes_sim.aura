@@ -124,6 +124,7 @@
     (c-view-set! pv 6 (list-ref cfg 3))
     (c-view-set! pv 7 (list-ref cfg 4))
     (c-view-set! pv 8 (list-ref cfg 5))
+    (c-view-set! pv 9 (if (> (length cfg) 6) (list-ref cfg 6) 0))
     (let* ((t0  (current-time-ms))
            (_n  (run-full ws params stats))
            (t1  (current-time-ms))
