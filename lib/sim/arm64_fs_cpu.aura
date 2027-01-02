@@ -1962,7 +1962,7 @@
                                             (= (aref (Ram256-bb-tag ram) blk) tag)))
                                   (a64-bb-fill ram gs cpa el bgen blk tag)
                                   0)
-                              (if (and (= (bitwise-and done 15) 0) (or (= (aref (Ram256-dbt-meta ram) 0) 1) (and (= (aref (Ram256-dbt-meta ram) 0) 2) (= bare-i 0))))
+                              (if (or (= (aref (Ram256-dbt-meta ram) 0) 1) (and (= (aref (Ram256-dbt-meta ram) 0) 2) (= bare-i 0)))
                                   (let ((h (+ (aref (Ram256-bb-hits ram) blk) 1)))
                                     (aset! (Ram256-bb-hits ram) blk h)
                                     (if (and (= h (aref (Ram256-dbt-meta ram) 1)) (>= (aref (Ram256-bb-len ram) blk) 2))

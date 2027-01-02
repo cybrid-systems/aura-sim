@@ -303,7 +303,7 @@
         0)
     (set-meta ram 0 2)     ;; dbt_enabled = 2 (Sv39 MMU-on steady-state profiling)
     (set-meta ram 1 65536) ;; hot_threshold = 65536 hits
-    (set-meta ram 2 16)    ;; batch_size = 16 hot guest blocks
+    (set-meta ram 2 64)    ;; batch_size = 64 hot guest blocks
     (let ((gv      (c-view gs 0 96 'i64))
           (cv      (c-view csrs 0 8192 'i64))
           (dbt-st  (rv64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)))
@@ -322,7 +322,7 @@
                      tot
                      (let* ((got  (run-fn ram uart gs csrs (- max-insts tot)))
                             (ntot (+ tot got)))
-                       (if (and (not (= (get-meta ram 4) 0)) (< (rv64dbt:state-batches dbt-st) 8))
+                       (if (and (not (= (get-meta ram 4) 0)) (< (rv64dbt:state-batches dbt-st) 2))
                            (let* ((qlen    (get-meta ram 3))
                                   (entries (rv64fs:harvest-hot-batch eng ram qlen seen)))
                              (set-meta ram 3 0)
@@ -349,7 +349,7 @@
                                            (reg-blk ram pa pr jid cgen)
                                            (set! all-cb (cons (vector pa pr jid (car (vector-ref e 4))) all-cb))
                                            (rlp (cdr es) (+ i 1)))))
-                                   (if (>= (rv64dbt:state-batches dbt-st) 8) (set-meta ram 0 0) 0)
+                                   (if (>= (rv64dbt:state-batches dbt-st) 2) (set-meta ram 0 0) 0)
                                    (bloop new-fn ntot))))
                            ntot)))))
              (t1         (current-time-ms))

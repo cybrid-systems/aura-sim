@@ -266,8 +266,8 @@
         (arm64fs:load-file-at! eng ram 135266304 initrd-path 8388608)
         0)
     (set-meta ram 0 2)    ;; dbt_enabled = 2 (MMU-on steady-state profiling)
-    (set-meta ram 1 2048) ;; hot_threshold
-    (set-meta ram 2 32)   ;; batch_size = 32 hot guest blocks
+    (set-meta ram 1 4096) ;; hot_threshold
+    (set-meta ram 2 64)   ;; batch_size = 64 hot guest blocks
     (let ((gv (c-view gs 0 128 'i64))
           (dbt-st (arm64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)))
           (seen   (make-hash))
@@ -285,7 +285,7 @@
                      tot
                      (let* ((got (run-fn ram uart gs sysr (- max-insts tot)))
                             (ntot (+ tot got)))
-                       (if (and (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 4))
+                       (if (and (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 2))
                            (let* ((qlen    (get-meta ram 3))
                                   (entries (arm64fs:harvest-hot-batch eng ram gs qlen seen)))
                              (set-meta ram 3 0)
@@ -316,7 +316,7 @@
                                            (reg-blk ram pa el jid bgen)
                                            (set! all-cb (cons (vector pa el jid (vector-ref e 4)) all-cb))
                                            (rlp (cdr es) (+ i 1)))))
-                                   (if (>= (arm64dbt:state-batches dbt-st) 4) (set-meta ram 0 0) 0)
+                                   (if (>= (arm64dbt:state-batches dbt-st) 2) (set-meta ram 0 0) 0)
                                    (bloop new-fn ntot))))
                            ntot)))))
              (t1         (current-time-ms))

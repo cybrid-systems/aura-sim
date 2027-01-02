@@ -53,45 +53,25 @@
       (if (not (= rc 0)) (error "rv64dbt: stub --emit-c failed") #t))
     (cbuild-object! (read-file s-c) (string-append "-O2 -march=native -fPIC -I'" cache-dir "'"))))
 
-(define (rv64dbt:batch-header)
-  (string-append
-    "(require \"std/csub\" all:)
-"
-    "(c-struct Ram256
-"
-    "  (b0 (Array U32 16777216)) (b1 (Array U32 16777216)) (b2 (Array U32 16777216)) (b3 (Array U32 16777216))
-"
-    "  (tlb-vlo (Array U32 1024)) (tlb-vhi (Array U32 1024)) (tlb-ppn (Array U32 1024)) (tlb-gen (Array U32 1024))
-"
-    "  (tlb-meta (Array U32 8)) (bb-tag (Array U32 4096)) (bb-gen (Array U32 4096)) (bb-len (Array U8 4096))
-"
-    "  (bb-code (Array U32 131072)) (bb-imm (Array U32 131072)) (code-bm (Array U32 2048))
-"
-    "  (dbt-meta (Array U32 16)) (bb-hits (Array U32 4096)) (bb-jit-tag (Array U32 4096)) (bb-jit-gen (Array U32 4096))
-"
-    "  (bb-jit-id (Array U32 4096)) (hot-q-pa (Array U32 128)) (hot-q-priv (Array U32 128)) (dbt-code-bm (Array U32 2048)))
-"
-    "(c-sig d-u32 (Int) -> Int)
-"
-    "(define (d-u32 v) (bitwise-and v 4294967295))
-"
-    "(c-sig d-s32 (Int) -> Int)
-"
-    "(define (d-s32 v) (let ((u (bitwise-and v 4294967295))) (if (>= u 2147483648) (- u 4294967296) u)))
-"
-    "(c-sig d-set-pc ((Ptr (Array Int 96)) Int Int) -> Int)
-"
-    "(define (d-set-pc gs lo hi) (aset! gs 32 lo) (aset! gs 80 hi) 0)
-"
-    "(c-sig d-lt64-u (Int Int Int Int) -> Int)
-"
-    "(define (d-lt64-u alo ahi blo bhi) (if (< ahi bhi) 1 (if (> ahi bhi) 0 (if (< alo blo) 1 0))))
-"
-    "(c-sig d-lt64-s (Int Int Int Int) -> Int)
-"
-    "(define (d-lt64-s alo ahi blo bhi) (let ((sa (d-s32 ahi)) (sb (d-s32 bhi))) (if (< sa sb) 1 (if (> sa sb) 0 (if (< alo blo) 1 0)))))
-"
-    "(c-sig d-shl64 ((Ptr (Array Int 96)) Int Int Int) -> Int)
+(define (rv64dbt:ensure-helpers! aura-bin cache-dir)
+  (let* ((cached-o "/tmp/aura-sim-dbt-cache/rv64_helpers_v5.o")
+         (exists?  (= (shell (string-append "test -f '" cached-o "'")) 0)))
+    (if exists?
+        cached-o
+        (let* ((h-aura (string-append cache-dir "/rv_dbt_helpers.aura"))
+               (h-c    (string-append cache-dir "/rv_dbt_helpers.c"))
+               (h-src
+                 (string-append
+                   "(require \"std/csub\" all:)\n"
+                   "(c-struct Ram256\n"
+                   "  (b0 (Array U32 16777216)) (b1 (Array U32 16777216)) (b2 (Array U32 16777216)) (b3 (Array U32 16777216))\n"
+                   "  (tlb-vlo (Array U32 1024)) (tlb-vhi (Array U32 1024)) (tlb-ppn (Array U32 1024)) (tlb-gen (Array U32 1024))\n"
+                   "  (tlb-meta (Array U32 8)) (bb-tag (Array U32 4096)) (bb-gen (Array U32 4096)) (bb-len (Array U8 4096))\n"
+                   "  (bb-code (Array U32 131072)) (bb-imm (Array U32 131072)) (code-bm (Array U32 2048))\n"
+                   "  (dbt-meta (Array U32 16)) (bb-hits (Array U32 4096)) (bb-jit-tag (Array U32 4096)) (bb-jit-gen (Array U32 4096))\n"
+                   "  (bb-jit-id (Array U32 4096)) (hot-q-pa (Array U32 128)) (hot-q-priv (Array U32 128)) (dbt-code-bm (Array U32 2048)))\n"
+                   "(c-sig d-u32 (Int) -> Int)\n(define (d-u32 v) (bitwise-and v 4294967295))\n"
+                   "(c-sig d-shl64 ((Ptr (Array Int 96)) Int Int Int) -> Int)
 "
     "(define (d-shl64 gs lo hi sh)
 "
@@ -302,7 +282,79 @@
     "               (w (d-r32 ram wi)) (nw (bitwise-ior (bitwise-and w (bitwise-xor (shift-left 255 sh) 4294967295)) (shift-left (bitwise-and val 255) sh))))
 "
     "          (d-w32-ok ram wi nw)) 0)))
-"))
+"
+                   "(c-export d-shl64 d-srl64 d-sra64 d-mul64-lo d-mulhu64 d-ld64 d-st64 d-ld32 d-ld32u d-st32 d-ld8u d-st8)\n")))
+          (write-file h-aura h-src)
+          (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" h-aura "' '" h-c "' >/dev/null 2>&1"))))
+            (if (not (= rc 0)) (error "rv64dbt: helpers --emit-c failed") #t))
+          (let ((obj (cbuild-object! (read-file h-c) (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
+            (shell (string-append "cp '" obj "' '" cached-o "'"))
+            cached-o)))))
+
+(define (rv64dbt:batch-header)
+  (string-append
+    "(require \"std/csub\" all:)\n"
+    "(c-struct Ram256\n"
+    "  (b0 (Array U32 16777216)) (b1 (Array U32 16777216)) (b2 (Array U32 16777216)) (b3 (Array U32 16777216))\n"
+    "  (tlb-vlo (Array U32 1024)) (tlb-vhi (Array U32 1024)) (tlb-ppn (Array U32 1024)) (tlb-gen (Array U32 1024))\n"
+    "  (tlb-meta (Array U32 8)) (bb-tag (Array U32 4096)) (bb-gen (Array U32 4096)) (bb-len (Array U8 4096))\n"
+    "  (bb-code (Array U32 131072)) (bb-imm (Array U32 131072)) (code-bm (Array U32 2048))\n"
+    "  (dbt-meta (Array U32 16)) (bb-hits (Array U32 4096)) (bb-jit-tag (Array U32 4096)) (bb-jit-gen (Array U32 4096))\n"
+    "  (bb-jit-id (Array U32 4096)) (hot-q-pa (Array U32 128)) (hot-q-priv (Array U32 128)) (dbt-code-bm (Array U32 2048)))\n"
+    "(c-extern d-shl64 ((Ptr (Array Int 96)) Int Int Int) -> Int)\n"
+    "(c-extern d-srl64 ((Ptr (Array Int 96)) Int Int Int) -> Int)\n"
+    "(c-extern d-sra64 ((Ptr (Array Int 96)) Int Int Int) -> Int)\n"
+    "(c-extern d-mul64-lo ((Ptr (Array Int 96)) Int Int Int Int) -> Int)\n"
+    "(c-extern d-mulhu64 ((Ptr (Array Int 96)) Int Int Int Int) -> Int)\n"
+    "(c-extern d-ld32u ((Ptr Ram256) (Ptr (Array Int 96)) Int Int Int Int Int) -> Int)\n"
+    "(c-extern d-ld8u ((Ptr Ram256) (Ptr (Array Int 96)) Int Int Int Int Int) -> Int)\n"
+    "(c-extern d-st8 ((Ptr Ram256) Int Int Int Int Int) -> Int)\n"
+    "(c-sig d-u32 (Int) -> Int)\n(define (d-u32 v) (bitwise-and v 4294967295))\n"
+    "(c-sig d-s32 (Int) -> Int)\n(define (d-s32 v) (let ((u (bitwise-and v 4294967295))) (if (>= u 2147483648) (- u 4294967296) u)))\n"
+    "(c-sig d-set-pc ((Ptr (Array Int 96)) Int Int) -> Int)\n(define (d-set-pc gs lo hi) (aset! gs 32 lo) (aset! gs 80 hi) 0)\n"
+    "(c-sig d-lt64-u (Int Int Int Int) -> Int)\n(define (d-lt64-u alo ahi blo bhi) (if (< ahi bhi) 1 (if (> ahi bhi) 0 (if (< alo blo) 1 0))))\n"
+    "(c-sig d-lt64-s (Int Int Int Int) -> Int)\n(define (d-lt64-s alo ahi blo bhi) (let ((sa (d-s32 ahi)) (sb (d-s32 bhi))) (if (< sa sb) 1 (if (> sa sb) 0 (if (< alo blo) 1 0)))))\n"
+    "(c-sig d-tlb ((Ptr Ram256) Int Int Int Int) -> Int)\n"
+    "(define (d-tlb ram bare-i tgen elo ehi)\n"
+    "  (if (= bare-i 1) (bitwise-ior (shift-left (bitwise-and ehi 16777215) 32) elo)\n"
+    "      (let ((ts (bitwise-and (shift-right elo 12) 1023)))\n"
+    "        (if (and (= (aref (Ram256-tlb-gen ram) ts) tgen) (= (aref (Ram256-tlb-vlo ram) ts) (bitwise-and elo 4294963200)) (= (aref (Ram256-tlb-vhi ram) ts) ehi))\n"
+    "            (bitwise-ior (shift-left (aref (Ram256-tlb-ppn ram) ts) 12) (bitwise-and elo 4095)) -1))))\n"
+    "(c-sig d-r32 ((Ptr Ram256) Int) -> Int)\n"
+    "(define (d-r32 ram widx)\n"
+    "  (if (< widx 16777216) (aref (Ram256-b0 ram) widx)\n"
+    "      (let ((bank (shift-right widx 24)) (i (bitwise-and widx 16777215)))\n"
+    "        (cond ((= bank 1) (aref (Ram256-b1 ram) i)) ((= bank 2) (aref (Ram256-b2 ram) i)) ((= bank 3) (aref (Ram256-b3 ram) i)) (else 0)))))\n"
+    "(c-sig d-w32-ok ((Ptr Ram256) Int Int) -> Int)\n"
+    "(define (d-w32-ok ram widx val)\n"
+    "  (let ((pg (shift-right widx 10)))\n"
+    "    (if (and (< pg 65536) (not (= (bitwise-and (aref (Ram256-code-bm ram) (shift-right pg 5)) (shift-left 1 (bitwise-and pg 31))) 0))) 0\n"
+    "        (let ((v (bitwise-and val 4294967295)))\n"
+    "          (if (< widx 16777216) (begin (aset! (Ram256-b0 ram) widx v) 1)\n"
+    "              (let ((bank (shift-right widx 24)) (i (bitwise-and widx 16777215)))\n"
+    "                (cond ((= bank 1) (aset! (Ram256-b1 ram) i v) 1) ((= bank 2) (aset! (Ram256-b2 ram) i v) 1) ((= bank 3) (aset! (Ram256-b3 ram) i v) 1) (else 0))))))))\n"
+    "(c-sig d-ld64 ((Ptr Ram256) (Ptr (Array Int 96)) Int Int Int Int Int) -> Int)\n"
+    "(define (d-ld64 ram gs bare-i tgen elo ehi rd)\n"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))\n"
+    "    (if (and (>= mpa 2147483648) (< mpa 2415919100) (= (bitwise-and mpa 3) 0))\n"
+    "        (let ((wi (shift-right (- mpa 2147483648) 2)))\n"
+    "          (if (not (= rd 0)) (begin (aset! gs rd (d-r32 ram wi)) (aset! gs (+ rd 48) (d-r32 ram (+ wi 1)))) 0) 1) 0)))\n"
+    "(c-sig d-st64 ((Ptr Ram256) Int Int Int Int Int Int) -> Int)\n"
+    "(define (d-st64 ram bare-i tgen elo ehi vlo vhi)\n"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))\n"
+    "    (if (and (>= mpa 2147483648) (< mpa 2415919100) (= (bitwise-and mpa 3) 0))\n"
+    "        (let ((wi (shift-right (- mpa 2147483648) 2)))\n"
+    "          (if (and (= (d-w32-ok ram wi vlo) 1) (= (d-w32-ok ram (+ wi 1) vhi) 1)) 1 0)) 0)))\n"
+    "(c-sig d-ld32 ((Ptr Ram256) (Ptr (Array Int 96)) Int Int Int Int Int) -> Int)\n"
+    "(define (d-ld32 ram gs bare-i tgen elo ehi rd)\n"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))\n"
+    "    (if (and (>= mpa 2147483648) (< mpa 2415919104) (= (bitwise-and mpa 3) 0))\n"
+    "        (let ((v (d-r32 ram (shift-right (- mpa 2147483648) 2))))\n"
+    "          (if (not (= rd 0)) (begin (aset! gs rd v) (aset! gs (+ rd 48) (if (>= v 2147483648) 4294967295 0))) 0) 1) 0)))\n"
+    "(c-sig d-st32 ((Ptr Ram256) Int Int Int Int Int) -> Int)\n"
+    "(define (d-st32 ram bare-i tgen elo ehi vlo)\n"
+    "  (let ((mpa (d-tlb ram bare-i tgen elo ehi)))\n"
+    "    (if (and (>= mpa 2147483648) (< mpa 2415919104) (= (bitwise-and mpa 3) 0) (= (d-w32-ok ram (shift-right (- mpa 2147483648) 2) vlo) 1)) 1 0)))\n"))
 
 (define (rv64dbt:rlo r) (if (= r 0) "0" (string-append "(aref gs " (rv64dbt:n->s r) ")")))
 (define (rv64dbt:rhi r) (if (= r 0) "0" (string-append "(aref gs " (rv64dbt:n->s (+ r 48)) ")")))
@@ -494,6 +546,19 @@
                        (rv64dbt:emit-tree-dispatch prefix lo mid) " "
                        (rv64dbt:emit-tree-dispatch prefix (+ mid 1) hi) ")"))))
 
+(define (rv64dbt:choose-chunks n)
+  (let* ((ok4? (= (shell "awk '/^MemAvailable:/{exit ($2 >= 4000000 ? 0 : 1)}' /proc/meminfo") 0))
+         (ok2? (= (shell "awk '/^MemAvailable:/{exit ($2 >= 2000000 ? 0 : 1)}' /proc/meminfo") 0)))
+    (cond ((and ok4? (>= n 24)) 4) ((and ok2? (>= n 12)) 2) (else 1))))
+
+(define (rv64dbt:sublist lst start count)
+  (let drop ((l lst) (i 0))
+    (if (or (null? l) (>= i start))
+        (let take ((l2 l) (k 0) (acc '()))
+          (if (or (null? l2) (>= k count)) (reverse acc)
+              (take (cdr l2) (+ k 1) (cons (car l2) acc))))
+        (drop (cdr l) (+ i 1)))))
+
 (define (rv64dbt:compile-batch! st entries)
   (let* ((t0        (current-time-ms))
          (aura-bin  (vector-ref st 1))
@@ -510,7 +575,7 @@
                         (h2 (let wlp ((ws (vector-ref e 4)) (hw h1))
                               (if (null? ws) hw (wlp (cdr ws) (rv64dbt:hash-step hw (car ws)))))))
                    (lp (cdr es) h2)))))
-         (cached-o  (string-append "/tmp/aura-sim-dbt-cache/rv64_v3_b" (rv64dbt:n->s bidx) "_" (rv64dbt:n->s hval) ".o"))
+         (cached-o  (string-append "/tmp/aura-sim-dbt-cache/rv64_v6_b" (rv64dbt:n->s bidx) "_" (rv64dbt:n->s hval) ".o"))
          (has-cache (= (shell (string-append "test -f '" cached-o "'")) 0)))
     (if has-cache
         (begin
@@ -519,73 +584,83 @@
           (vector-set! st 6 (+ (vector-ref st 6) n))
           (vector-set! st 8 (+ (vector-ref st 8) 1))
           (cons bidx n))
-        (let* ((b-aura (string-append cache-dir "/rv_dbt_batch_" (rv64dbt:n->s bidx) ".aura"))
-               (b-c    (string-append cache-dir "/rv_dbt_batch_" (rv64dbt:n->s bidx) ".c"))
-               (fns-str
-                 (let lp ((es entries) (i 0) (acc (list (rv64dbt:batch-header))))
-                   (if (null? es) (apply string-append (reverse acc))
-                       (let* ((e   (car es))
-                              (res (rv64dbt:emit-block-fn (string-append b-prefix (rv64dbt:n->s i)) (vector-ref e 3))))
-                         (lp (cdr es) (+ i 1) (cons (cdr res) acc))))))
-               (base-id (+ (* bidx 64) 1))
-               (end-id  (+ base-id n -1))
-               (disp-str
+        (let* ((k-chunks (rv64dbt:choose-chunks n))
+               (base-id  (+ (* bidx 64) 1))
+               (end-id   (+ base-id n -1))
+               (cflags   (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))
+               (disp-body
                  (string-append
-                   "(c-sig " b-fn " ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 96)) (Ptr (Array Int 8192)) Int Int Int Int Int Int Int Int Int) -> Int)
-"
-                   "(define (" b-fn " ram uart gs csrs jid cpa flo fhi priv bare-i tgen rem cgen)
-"
-                   "  (let chain ((lid (- jid " (rv64dbt:n->s base-id) ")) (done 0) (slo flo) (shi fhi) (pc-pg (bitwise-and flo 4294963200)) (pg-hi fhi) (pa-pg (bitwise-and cpa 4294963200)))
-"
-                   "    (let ((nd " (rv64dbt:emit-tree-dispatch b-prefix 0 (- n 1)) "))
-"
-                   "      (if (< nd 0) nd
-"
-                   "          (if (= nd 0) done
-"
-                   "              (if (or (>= nd rem) (not (= (aref (Ram256-tlb-meta ram) 0) tgen)) (not (= (aref (Ram256-dbt-meta ram) 7) cgen))) nd
-"
-                   "                  (let* ((nlo (aref gs 32)) (nhi (aref gs 80)) (nvpg (bitwise-and nlo 4294963200))
-"
-                   "                         (npa-pg (if (and (= nvpg pc-pg) (= nhi pg-hi)) pa-pg
-"
-                   "                                     (let ((tp (d-tlb ram bare-i tgen nvpg nhi))) (if (>= tp 0) (bitwise-and tp 4294963200) -1)))))
-"
-                   "                    (if (or (< npa-pg 2147483648) (>= npa-pg 2415919104)) nd
-"
-                   "                        (let* ((ncpa (bitwise-ior npa-pg (bitwise-and nlo 4095)))
-"
-                   "                               (off0 (- ncpa 2147483648))
-"
-                   "                               (nblk (bitwise-and (bitwise-xor (shift-right off0 1) (shift-right off0 13)) 4095))
-"
-                   "                               (ntag (bitwise-ior (shift-left (shift-right off0 1) 2) priv))
-"
-                   "                               (njid (aref (Ram256-bb-jit-id ram) nblk)))
-"
-                   "                          (if (and (= (aref (Ram256-bb-jit-gen ram) nblk) cgen)
-"
-                   "                                   (= (aref (Ram256-bb-jit-tag ram) nblk) ntag)
-"
-                   "                                   (>= njid " (rv64dbt:n->s base-id) ") (<= njid " (rv64dbt:n->s end-id) "))
-"
-                   "                              (chain (- njid " (rv64dbt:n->s base-id) ") nd nlo nhi nvpg nhi npa-pg)
-"
-                   "                              nd))))))))))
-"
-                   "(c-export " b-fn ")
-")))
-          (write-file b-aura (string-append fns-str disp-str))
-          (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" b-aura "' '" b-c "' >/dev/null 2>&1"))))
-            (if (not (= rc 0)) (error (string-append "rv64dbt: --emit-c failed on " b-aura)) #t))
-          (let ((obj (cbuild-object! (read-file b-c) (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
-            (shell (string-append "cp '" obj "' '" cached-o "'"))
-            (let ((dt (- (current-time-ms) t0)))
-              (vector-set! st 4 (append (vector-ref st 4) (list cached-o)))
-              (vector-set! st 5 (+ bidx 1))
-              (vector-set! st 6 (+ (vector-ref st 6) n))
-              (vector-set! st 7 (+ (vector-ref st 7) dt))
-              (cons bidx n)))))))
+                   "(c-sig " b-fn " ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 96)) (Ptr (Array Int 8192)) Int Int Int Int Int Int Int Int Int) -> Int)\n"
+                   "(define (" b-fn " ram uart gs csrs jid cpa flo fhi priv bare-i tgen rem cgen)\n"
+                   "  (let chain ((lid (- jid " (rv64dbt:n->s base-id) ")) (done 0) (slo flo) (shi fhi) (pc-pg (bitwise-and flo 4294963200)) (pg-hi fhi) (pa-pg (bitwise-and cpa 4294963200)))\n"
+                   "    (let ((nd " (rv64dbt:emit-tree-dispatch b-prefix 0 (- n 1)) "))\n"
+                   "      (if (< nd 0) nd\n"
+                   "          (if (= nd 0) done (if (or (>= nd rem) (not (= (aref (Ram256-tlb-meta ram) 0) tgen)) (not (= (aref (Ram256-dbt-meta ram) 7) cgen))) nd\n"
+                   "              (let* ((nlo (aref gs 32)) (nhi (aref gs 80)) (nvpg (bitwise-and nlo 4294963200))\n"
+                   "                     (npa-pg (if (and (= nvpg pc-pg) (= nhi pg-hi)) pa-pg (let ((tp (d-tlb ram bare-i tgen nvpg nhi))) (if (>= tp 0) (bitwise-and tp 4294963200) -1)))))\n"
+                   "                (if (or (< npa-pg 2147483648) (>= npa-pg 2415919104)) nd\n"
+                   "                    (let* ((ncpa (bitwise-ior npa-pg (bitwise-and nlo 4095))) (off0 (- ncpa 2147483648))\n"
+                   "                           (nblk (bitwise-and (bitwise-xor (shift-right off0 1) (shift-right off0 13)) 4095))\n"
+                   "                           (ntag (bitwise-ior (shift-left (shift-right off0 1) 2) priv)) (njid (aref (Ram256-bb-jit-id ram) nblk)))\n"
+                   "                      (if (and (= (aref (Ram256-bb-jit-gen ram) nblk) cgen) (= (aref (Ram256-bb-jit-tag ram) nblk) ntag) (>= njid " (rv64dbt:n->s base-id) ") (<= njid " (rv64dbt:n->s end-id) "))\n"
+                   "                          (chain (- njid " (rv64dbt:n->s base-id) ") nd nlo nhi nvpg nhi npa-pg) nd))))))))))\n"
+                   "(c-export " b-fn ")\n")))
+          (if (= k-chunks 1)
+              (let* ((b-aura (string-append cache-dir "/rv_dbt_batch_" (rv64dbt:n->s bidx) ".aura"))
+                     (b-c    (string-append cache-dir "/rv_dbt_batch_" (rv64dbt:n->s bidx) ".c"))
+                     (fns-str
+                       (let lp ((es entries) (i 0) (acc (list (rv64dbt:batch-header))))
+                         (if (null? es) (apply string-append (reverse acc))
+                             (let* ((e   (car es))
+                                    (res (rv64dbt:emit-block-fn (string-append b-prefix (rv64dbt:n->s i)) (vector-ref e 3))))
+                               (lp (cdr es) (+ i 1) (cons (cdr res) acc)))))))
+                (write-file b-aura (string-append fns-str disp-body))
+                (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" b-aura "' '" b-c "' >/dev/null 2>&1"))))
+                  (if (not (= rc 0)) (error (string-append "rv64dbt: --emit-c failed on " b-aura)) #t))
+                (let ((obj (cbuild-object! (read-file b-c) cflags)))
+                  (shell (string-append "cp '" obj "' '" cached-o "'"))))
+              (let* ((chunk-sz (quotient (+ n (- k-chunks 1)) k-chunks))
+                     (cmds-and-objs
+                       (let clp ((ci 0) (cmds '()) (objs '()) (all-ext '()))
+                         (let ((st-i (* ci chunk-sz)))
+                           (if (>= st-i n)
+                               (vector (reverse cmds) (reverse objs) (apply string-append (reverse all-ext)))
+                               (let* ((cnt    (let ((rem (- n st-i))) (if (< rem chunk-sz) rem chunk-sz)))
+                                      (sub-es (rv64dbt:sublist entries st-i cnt))
+                                      (c-aura (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_c" (rv64dbt:n->s ci) ".aura"))
+                                      (c-c    (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_c" (rv64dbt:n->s ci) ".c"))
+                                      (c-o    (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_c" (rv64dbt:n->s ci) ".o"))
+                                      (built
+                                        (let blp ((es sub-es) (k 0) (facc (list (rv64dbt:batch-header))) (exps '()) (exts '()))
+                                          (if (null? es)
+                                              (vector (apply string-append (reverse facc))
+                                                      (string-append "(c-export " (apply string-append (reverse exps)) ")\n")
+                                                      (apply string-append (reverse exts)))
+                                              (let* ((idx (+ st-i k))
+                                                     (fn  (string-append b-prefix (rv64dbt:n->s idx)))
+                                                     (res (rv64dbt:emit-block-fn fn (vector-ref (car es) 3))))
+                                                (blp (cdr es) (+ k 1)
+                                                     (cons (cdr res) facc)
+                                                     (cons (string-append fn " ") exps)
+                                                     (cons (string-append "(c-extern " fn " ((Ptr Ram256) (Ptr (Array Int 96)) Int Int Int Int Int Int) -> Int)\n") exts))))))
+                                      (cmd (string-append "('" aura-bin "' --emit-c --no-runtime '" c-aura "' '" c-c "' >/dev/null 2>&1 && gcc -c " cflags " '" c-c "' -o '" c-o "') & ")))
+                                 (write-file c-aura (string-append (vector-ref built 0) (vector-ref built 1)))
+                                 (clp (+ ci 1) (cons cmd cmds) (cons c-o objs) (cons (vector-ref built 2) all-ext)))))))
+                     (d-aura (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_disp.aura"))
+                     (d-c    (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_disp.c"))
+                     (d-o    (string-append cache-dir "/rv_dbt_b" (rv64dbt:n->s bidx) "_disp.o"))
+                     (d-cmd  (string-append "('" aura-bin "' --emit-c --no-runtime '" d-aura "' '" d-c "' >/dev/null 2>&1 && gcc -c " cflags " '" d-c "' -o '" d-o "') & "))
+                     (all-o  (apply string-append (map (lambda (p) (string-append " '" p "'")) (cons d-o (vector-ref cmds-and-objs 1)))))
+                     (full-cmd (string-append (apply string-append (vector-ref cmds-and-objs 0)) d-cmd "wait && ld -r -o '" cached-o "'" all-o)))
+                (write-file d-aura (string-append (rv64dbt:batch-header) (vector-ref cmds-and-objs 2) disp-body))
+                (let ((rc (shell full-cmd)))
+                  (if (not (= rc 0)) (error "rv64dbt: parallel batch compile failed") #t))))
+          (let ((dt (- (current-time-ms) t0)))
+            (vector-set! st 4 (append (vector-ref st 4) (list cached-o)))
+            (vector-set! st 5 (+ bidx 1))
+            (vector-set! st 6 (+ (vector-ref st 6) n))
+            (vector-set! st 7 (+ (vector-ref st 7) dt))
+            (cons bidx n))))))
 
 (define (rv64dbt:link-engine! st)
   (let* ((t0        (current-time-ms))
@@ -678,13 +753,33 @@
 "
              "(c-export rv-dbt-run-block)
 ")))
-    (write-file r-aura r-src)
-    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" r-aura "' '" r-c "' >/dev/null 2>&1"))))
-      (if (not (= rc 0)) (error "rv64dbt: router --emit-c failed") #t))
-    (let* ((r-obj   (cbuild-object! (read-file r-c) (string-append "-O2 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
-           (so-path (cbuild-link! (append (list cpu-obj r-obj) b-objs) 'so))
-           (lib     (c-load so-path))
-           (run-fn  (c-func lib "rv64_fs_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int"))
-           (dt      (- (current-time-ms) t0)))
-      (vector-set! st 7 (+ (vector-ref st 7) dt))
-      run-fn)))
+    (let* ((h-obj      (rv64dbt:ensure-helpers! aura-bin cache-dir))
+               (r-cached-o (string-append "/tmp/aura-sim-dbt-cache/rv64_router_v5_n" (rv64dbt:n->s nb) ".o"))
+               (r-obj
+                 (if (= (shell (string-append "test -f '" r-cached-o "'")) 0)
+                     r-cached-o
+                     (begin
+                       (write-file r-aura r-src)
+                       (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" r-aura "' '" r-c "' >/dev/null 2>&1"))))
+                         (if (not (= rc 0)) (error "rv64dbt: router --emit-c failed") #t))
+                       (let ((o (cbuild-object! (read-file r-c) (string-append "-O1 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'"))))
+                         (shell (string-append "cp '" o "' '" r-cached-o "'"))
+                         r-cached-o))))
+               (so-key
+                 (let lp ((ps (cons cpu-obj (cons h-obj (cons r-obj b-objs)))) (h 2166136261))
+                   (if (null? ps) h
+                       (let* ((s (car ps)) (sl (string-length s)))
+                         (lp (cdr ps)
+                             (let clp ((i 0) (ch h))
+                               (if (>= i sl) ch (clp (+ i 1) (rv64dbt:hash-step ch (char->integer (string-ref s i)))))))))))
+               (cached-so (string-append "/tmp/aura-sim-dbt-cache/rv64_so_v6_" (rv64dbt:n->s so-key) ".so"))
+               (so
+                 (if (= (shell (string-append "test -f '" cached-so "'")) 0)
+                     cached-so
+                     (let ((built (cbuild-link! (cons cpu-obj (cons h-obj (cons r-obj b-objs))) 'so)))
+                       (shell (string-append "cp '" built "' '" cached-so "'"))
+                       cached-so)))
+               (lib (c-load so))
+               (dt  (- (current-time-ms) t0)))
+          (vector-set! st 7 (+ (vector-ref st 7) dt))
+          (c-func lib "rv64_fs_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int"))))
