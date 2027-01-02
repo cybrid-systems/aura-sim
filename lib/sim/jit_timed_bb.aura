@@ -1,0 +1,859 @@
+;; lib/sim/jit_timed_bb.aura — Issue #94: Compile Memoized Timing into JIT Basic Blocks
+;; Pure Aura -> C native JIT compiler (via std/cbuild + gcc -O3, zero third-party libs).
+;; Emits straight-line native x86_64 C code for hot AArch64 basic blocks with:
+;;   1) Inlined zero-allocation (prev_pc, ghr) state signature + BTC lookup + x256 cycle accumulation
+;;   2) Direct block chaining via switch dispatch (compiled mode == uncompiled BTC with 0-cycle diff!)
+;;   3) Clean exit to detailed OOO on BTC miss / uncompiled PC / SVC / exact sampling boundary
+;;   4) Fast-forward compiled mode + --timing=sampled+memo (>=100 MIPS effective, >=3x detailed OOO)
+;;   5) Wrong-path fetch statistics (bp_misses * fetch_width * pipe_depth)
+
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+
+(export sim:jit-timed-bb-info
+        jit-tbb:compile-blocks!
+        jit-tbb:discover-hot-pcs
+        jit-tbb:run-compiled-memo!
+        jit-tbb:run-sampled-memo!
+        jit-tbb:wrong-path-stats)
+
+(define (sim:jit-timed-bb-info)
+  (list "jit_timed_bb" "Native JIT-compiled AArch64 basic blocks with inlined memoized timing & sampled+memo mode"))
+
+;; ── Bit helpers for AArch64 instruction decoding in pure Aura ──
+(define (u32-bits w lo width)
+  (bitwise-and (arithmetic-shift w (- 0 lo)) (- (arithmetic-shift 1 width) 1)))
+
+(define (sext-int v bits)
+  (let ((sign (arithmetic-shift 1 (- bits 1))))
+    (if (= (bitwise-and v sign) 0) v (- v (arithmetic-shift 1 bits)))))
+
+(define (a64-decode-bitmask-u64 n immr imms)
+  (let* ((esize (cond
+                  ((= n 1) 64)
+                  ((= (bitwise-and imms 32) 0) 32)
+                  ((= (bitwise-and imms 16) 0) 16)
+                  ((= (bitwise-and imms 8) 0) 8)
+                  ((= (bitwise-and imms 4) 0) 4)
+                  (else 2)))
+         (s     (bitwise-and imms (- esize 1)))
+         (r     (bitwise-and immr (- esize 1)))
+         (ones  (+ s 1))
+         (emask (if (= esize 64) -1 (- (arithmetic-shift 1 esize) 1)))
+         (base  (if (= ones 64) -1 (- (arithmetic-shift 1 ones) 1)))
+         (rot   (if (= r 0)
+                    base
+                    (bitwise-and
+                      (bitwise-ior (bitwise-and (arithmetic-shift base (- 0 r)) (- (arithmetic-shift 1 (- 64 r)) 1))
+                                   (arithmetic-shift base (- esize r)))
+                      emask))))
+    (let rep ((acc rot) (cur esize))
+      (if (>= cur 64) acc
+          (rep (bitwise-ior acc (arithmetic-shift acc cur)) (* cur 2))))))
+
+(define (fmt-u64-hex v)
+  ;; Format signed 64-bit Aura int as C uint64_t literal (split into hi32/lo32 to avoid sign ambiguity)
+  (let ((lo (bitwise-and v 4294967295))
+        (hi (bitwise-and (arithmetic-shift v -32) 4294967295)))
+    (string-append "(((uint64_t)" (number->string hi) "ULL<<32)|(uint64_t)" (number->string lo) "ULL)")))
+
+(define (reg-r r use-sp)
+  (if (= r 31) (if (= use-sp 1) "r[31]" "0ULL") (string-append "r[" (number->string r) "]")))
+
+(define (reg-w r use-sp expr)
+  (if (= r 31)
+      (if (= use-sp 1) (string-append "r[31]=(" expr ");") "")
+      (string-append "r[" (number->string r) "]=(" expr ");")))
+
+;; Translate ONE AArch64 32-bit word at pc -> (cons kind c-stmt-string)
+;; kind: 'normal | 'branch | 'unsupported
+(define (emit-a64-inst pc w)
+  (let* ((npc (+ pc 4))
+         (sf  (u32-bits w 31 1))
+         (rd  (u32-bits w 0 5))
+         (rn  (u32-bits w 5 5))
+         (rm  (u32-bits w 16 5))
+         (mask-u32 (if (= sf 0) "&0xFFFFFFFFULL" "")))
+    (cond
+      ;; NOP / HINT
+      ((= (bitwise-and w 4294963231) 3573751839)
+       (cons 'normal ""))
+
+      ;; SVC -> handle write(64) / exit(93,94) inline in C so compiled loops never stall on syscalls
+      ((= (bitwise-and w 4292870175) 3556769793)
+       (cons 'branch (string-append "a64_svc(ram,outbuf,gs,r);pc=" (number->string npc) "ULL;")))
+
+      ;; B / BL
+      ((= (u32-bits w 26 5) 5)
+       (let* ((is-bl (u32-bits w 31 1))
+              (off   (* (sext-int (u32-bits w 0 26) 26) 4))
+              (tgt   (+ pc off)))
+         (cons 'branch
+               (string-append (if (= is-bl 1) (string-append "r[30]=" (number->string npc) "ULL;") "")
+                              "pc=" (number->string tgt) "ULL;"))))
+
+      ;; RET / BR / BLR
+      ((= (bitwise-and w 4288674847) 3592355840)
+       (let ((op (u32-bits w 21 2)))
+         (cons 'branch
+               (string-append "uint64_t _t=" (reg-r rn 0) ";"
+                              (if (= op 1) (string-append "r[30]=" (number->string npc) "ULL;") "")
+                              "pc=_t;"))))
+
+      ;; B.cond
+      ((= (u32-bits w 24 8) 84)
+       (let* ((cc  (u32-bits w 0 4))
+              (off (* (sext-int (u32-bits w 5 19) 19) 4))
+              (tgt (+ pc off)))
+         (cons 'branch
+               (string-append "pc=a64_cond(nzcv," (number->string cc) ")?" (number->string tgt) "ULL:" (number->string npc) "ULL;"))))
+
+      ;; CBZ / CBNZ
+      ((= (u32-bits w 25 6) 26)
+       (let* ((op  (u32-bits w 24 1))
+              (off (* (sext-int (u32-bits w 5 19) 19) 4))
+              (tgt (+ pc off))
+              (val (if (= sf 0) (string-append "(uint32_t)" (reg-r rd 0)) (reg-r rd 0)))
+              (cmp (if (= op 0) "==0" "!=0")))
+         (cons 'branch
+               (string-append "pc=((" val ")" cmp ")?" (number->string tgt) "ULL:" (number->string npc) "ULL;"))))
+
+      ;; TBZ / TBNZ
+      ((= (u32-bits w 25 6) 27)
+       (let* ((op   (u32-bits w 24 1))
+              (bitn (+ (arithmetic-shift sf 5) (u32-bits w 19 5)))
+              (off  (* (sext-int (u32-bits w 5 14) 14) 4))
+              (tgt  (+ pc off))
+              (cmp  (if (= op 0) "==0" "!=0")))
+         (cons 'branch
+               (string-append "pc=(((" (reg-r rd 0) ">>" (number->string bitn) ")&1ULL)" cmp ")?"
+                              (number->string tgt) "ULL:" (number->string npc) "ULL;"))))
+
+      ;; ADR / ADRP
+      ((= (u32-bits w 24 5) 16)
+       (let* ((immlo (u32-bits w 29 2))
+              (immhi (u32-bits w 5 19))
+              (imm   (sext-int (bitwise-ior (arithmetic-shift immhi 2) immlo) 21))
+              (res   (if (= sf 1)
+                         (+ (bitwise-and pc -4096) (arithmetic-shift imm 12))
+                         (+ pc imm))))
+         (cons 'normal (reg-w rd 0 (string-append (number->string res) "ULL")))))
+
+      ;; MOVZ / MOVN / MOVK
+      ((= (u32-bits w 23 6) 37)
+       (let* ((opc   (u32-bits w 29 2))
+              (hw    (u32-bits w 21 2))
+              (imm16 (u32-bits w 5 16))
+              (sh    (* hw 16)))
+         (cond
+           ((= opc 2)
+            (cons 'normal (reg-w rd 0 (string-append "((uint64_t)" (number->string imm16) "ULL<<" (number->string sh) ")" mask-u32))))
+           ((= opc 0)
+            (cons 'normal (reg-w rd 0 (string-append "(~((uint64_t)" (number->string imm16) "ULL<<" (number->string sh) "))" mask-u32))))
+           ((= opc 3)
+            (cons 'normal (reg-w rd 0 (string-append "((" (reg-r rd 0) "&~(0xFFFFULL<<" (number->string sh) "))|((uint64_t)" (number->string imm16) "ULL<<" (number->string sh) "))" mask-u32))))
+           (else (cons 'unsupported "")))))
+
+      ;; ADD / ADDS / SUB / SUBS immediate
+      ((= (u32-bits w 24 5) 17)
+       (let* ((is-sub (u32-bits w 30 1))
+              (set-f  (u32-bits w 29 1))
+              (sh12   (u32-bits w 22 1))
+              (imm12  (u32-bits w 10 12))
+              (imm    (if (= sh12 1) (arithmetic-shift imm12 12) imm12))
+              (op     (if (= is-sub 1) "-" "+"))
+              (aexpr  (reg-r rn 1))
+              (bexpr  (string-append (number->string imm) "ULL")))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _a=" aexpr ",_b=" bexpr ";"
+                 (if (= set-f 1)
+                     (string-append "nzcv=a64_flags(" (number->string sf) ",_a,_b," (number->string is-sub) ");")
+                     "")
+                 (reg-w rd (if (= set-f 1) 0 1)
+                        (if (= sf 0)
+                            (string-append "(uint64_t)(uint32_t)((uint32_t)_a" op "(uint32_t)_b)")
+                            (string-append "(_a" op "_b)")))
+                 "}"))))
+
+      ;; Logical immediate
+      ((= (u32-bits w 23 6) 36)
+       (let* ((opc  (u32-bits w 29 2))
+              (nbit (u32-bits w 22 1))
+              (immr (u32-bits w 16 6))
+              (imms (u32-bits w 10 6))
+              (imms-c (string-append "a64_bitmask(" (number->string nbit) "," (number->string immr) "," (number->string imms) ")"))
+              (op   (cond ((= opc 0) "&") ((= opc 1) "|") ((= opc 2) "^") (else "&"))))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _v=((" (reg-r rn 0) ")" op imms-c ")" mask-u32 ";"
+                 (if (= opc 3)
+                     (string-append "nzcv=(" (if (= sf 0) "((_v>>31)&1)?8:0" "(_v>>63)?8:0") ")|(_v==0?4:0);")
+                     "")
+                 (reg-w rd (if (= opc 3) 0 1) "_v")
+                 "}"))))
+
+      ;; Bitfield: SBFM / BFM / UBFM
+      ((= (u32-bits w 23 6) 38)
+       (let* ((opc  (u32-bits w 29 2))
+              (immr (u32-bits w 16 6))
+              (imms (u32-bits w 10 6)))
+         (cons 'normal
+               (reg-w rd 0
+                      (string-append "a64_bfm(" (number->string sf) "," (number->string opc) ","
+                                     (number->string immr) "," (number->string imms) ","
+                                     (reg-r rn 0) "," (reg-r rd 0) ")")))))
+
+      ;; ADD / ADDS / SUB / SUBS shifted register (bit 21 = 0)
+      ((and (= (u32-bits w 24 5) 11) (= (u32-bits w 21 1) 0))
+       (let* ((is-sub (u32-bits w 30 1))
+              (set-f  (u32-bits w 29 1))
+              (sht    (u32-bits w 22 2))
+              (imm6   (u32-bits w 10 6))
+              (op     (if (= is-sub 1) "-" "+")))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _a=" (reg-r rn 0) ",_b=a64_shift(" (number->string sf) "," (reg-r rm 0) "," (number->string sht) "," (number->string imm6) ");"
+                 (if (= set-f 1)
+                     (string-append "nzcv=a64_flags(" (number->string sf) ",_a,_b," (number->string is-sub) ");")
+                     "")
+                 (reg-w rd 0
+                        (if (= sf 0)
+                            (string-append "(uint64_t)(uint32_t)((uint32_t)_a" op "(uint32_t)_b)")
+                            (string-append "(_a" op "_b)")))
+                 "}"))))
+
+      ;; ADD / ADDS / SUB / SUBS extended register (bit 21 = 1)
+      ((and (= (u32-bits w 24 5) 11) (= (u32-bits w 21 1) 1))
+       (let* ((is-sub (u32-bits w 30 1))
+              (set-f  (u32-bits w 29 1))
+              (opt    (u32-bits w 13 3))
+              (imm3   (u32-bits w 10 3))
+              (op     (if (= is-sub 1) "-" "+")))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _a=" (reg-r rn 1) ",_b=a64_ext(" (reg-r rm 0) "," (number->string opt) "," (number->string imm3) ");"
+                 (if (= set-f 1)
+                     (string-append "nzcv=a64_flags(" (number->string sf) ",_a,_b," (number->string is-sub) ");")
+                     "")
+                 (reg-w rd (if (= set-f 1) 0 1)
+                        (if (= sf 0)
+                            (string-append "(uint64_t)(uint32_t)((uint32_t)_a" op "(uint32_t)_b)")
+                            (string-append "(_a" op "_b)")))
+                 "}"))))
+
+      ;; Logical shifted register
+      ((= (u32-bits w 24 5) 10)
+       (let* ((opc  (u32-bits w 29 2))
+              (nbit (u32-bits w 21 1))
+              (sht  (u32-bits w 22 2))
+              (imm6 (u32-bits w 10 6))
+              (op   (cond ((= opc 0) "&") ((= opc 1) "|") ((= opc 2) "^") (else "&"))))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _a=" (reg-r rn 0) ",_b=a64_shift(" (number->string sf) "," (reg-r rm 0) "," (number->string sht) "," (number->string imm6) ");"
+                 (if (= nbit 1) "_b=~_b;" "")
+                 "uint64_t _v=(_a" op "_b)" mask-u32 ";"
+                 (if (= opc 3)
+                     (string-append "nzcv=(" (if (= sf 0) "((_v>>31)&1)?8:0" "(_v>>63)?8:0") ")|(_v==0?4:0);")
+                     "")
+                 (reg-w rd 0 "_v")
+                 "}"))))
+
+      ;; Conditional Select: CSEL / CSINC / CSINV / CSNEG
+      ((= (u32-bits w 21 8) 212)
+       (let* ((op   (u32-bits w 30 1))
+              (op2  (u32-bits w 10 2))
+              (cc   (u32-bits w 12 4))
+              (fexpr (cond
+                       ((and (= op 0) (= op2 0)) (reg-r rm 0))
+                       ((and (= op 0) (= op2 1)) (string-append "(" (reg-r rm 0) "+1ULL)"))
+                       ((and (= op 1) (= op2 0)) (string-append "(~" (reg-r rm 0) ")"))
+                       (else                     (string-append "(0ULL-" (reg-r rm 0) ")")))))
+         (cons 'normal
+               (reg-w rd 0 (string-append "(a64_cond(nzcv," (number->string cc) ")?(" (reg-r rn 0) "):(" fexpr "))" mask-u32)))))
+
+      ;; Data-processing 2-source: UDIV / SDIV / LSLV / LSRV / ASRV / RORV
+      ((and (= (u32-bits w 21 8) 214) (= (u32-bits w 29 1) 0))
+       (let ((op2 (u32-bits w 10 6)))
+         (cons 'normal
+               (reg-w rd 0
+                      (string-append "a64_dp2(" (number->string sf) "," (number->string op2) ","
+                                     (reg-r rn 0) "," (reg-r rm 0) ")")))))
+
+      ;; Data-processing 3-source: MADD / MSUB / UMADDL / SMADDL
+      ((= (u32-bits w 24 5) 27)
+       (let* ((op31 (u32-bits w 21 3))
+              (ra   (u32-bits w 10 5))
+              (o0   (u32-bits w 15 1)))
+         (cond
+           ((= op31 0)
+            (cons 'normal
+                  (reg-w rd 0 (string-append "(" (reg-r ra 0) (if (= o0 1) "-" "+") "(" (reg-r rn 0) "*" (reg-r rm 0) "))" mask-u32))))
+           ((= op31 5)
+            (cons 'normal
+                  (reg-w rd 0 (string-append "(" (reg-r ra 0) "+((uint64_t)(uint32_t)" (reg-r rn 0) "*(uint64_t)(uint32_t)" (reg-r rm 0) "))"))))
+           ((= op31 1)
+            (cons 'normal
+                  (reg-w rd 0 (string-append "(" (reg-r ra 0) "+(uint64_t)((int64_t)(int32_t)" (reg-r rn 0) "*(int64_t)(int32_t)" (reg-r rm 0) "))"))))
+           (else (cons 'unsupported "")))))
+
+      ;; LDP / STP
+      ((and (= (u32-bits w 27 3) 5) (= (u32-bits w 26 1) 0))
+       (let* ((opc   (u32-bits w 30 2))
+              (is-ld (u32-bits w 22 1))
+              (mode  (u32-bits w 23 2))
+              (rt2   (u32-bits w 10 5))
+              (imm7  (sext-int (u32-bits w 15 7) 7))
+              (step  (if (= opc 2) 8 4))
+              (off   (* imm7 step)))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _base=" (reg-r rn 1) ",_addr=" (if (= mode 1) "_base" (string-append "(_base+(int64_t)" (number->string off) ")")) ";"
+                 (if (= is-ld 1)
+                     (if (= opc 2)
+                         (string-append (reg-w rd 0 "ram_r64(ram,_addr)") (reg-w rt2 0 "ram_r64(ram,_addr+8)"))
+                         (string-append (reg-w rd 0 "ram_r32(ram,_addr)") (reg-w rt2 0 "ram_r32(ram,_addr+4)")))
+                     (if (= opc 2)
+                         (string-append "ram_w64(ram,_addr," (reg-r rd 0) ");ram_w64(ram,_addr+8," (reg-r rt2 0) ");")
+                         (string-append "ram_w32(ram,_addr,(uint32_t)" (reg-r rd 0) ");ram_w32(ram,_addr+4,(uint32_t)" (reg-r rt2 0) ");")))
+                 (if (or (= mode 1) (= mode 3)) (reg-w rn 1 (string-append "_base+(int64_t)" (number->string off))) "")
+                 "}"))))
+
+      ;; Load/Store unsigned offset
+      ((= (u32-bits w 24 6) 57)
+       (let* ((size  (u32-bits w 30 2))
+              (opc   (u32-bits w 22 2))
+              (imm12 (u32-bits w 10 12))
+              (off   (arithmetic-shift imm12 size)))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _addr=" (reg-r rn 1) "+" (number->string off) "ULL;"
+                 (emit-ls-op opc size rd)
+                 "}"))))
+
+      ;; Load/Store unscaled & pre/post-index
+      ((and (= (u32-bits w 24 6) 56) (= (u32-bits w 21 1) 0))
+       (let* ((size (u32-bits w 30 2))
+              (opc  (u32-bits w 22 2))
+              (imm9 (sext-int (u32-bits w 12 9) 9))
+              (idxm (u32-bits w 10 2)))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _base=" (reg-r rn 1) ",_addr=" (if (= idxm 1) "_base" (string-append "(_base+(int64_t)" (number->string imm9) ")")) ";"
+                 (emit-ls-op opc size rd)
+                 (if (or (= idxm 1) (= idxm 3)) (reg-w rn 1 (string-append "_base+(int64_t)" (number->string imm9))) "")
+                 "}"))))
+
+      ;; Load/Store register offset
+      ((and (= (u32-bits w 24 6) 56) (= (u32-bits w 21 1) 1))
+       (let* ((size (u32-bits w 30 2))
+              (opc  (u32-bits w 22 2))
+              (opt  (u32-bits w 13 3))
+              (sbit (u32-bits w 12 1))
+              (ext  (cond
+                      ((= opt 2) (string-append "(uint64_t)(uint32_t)" (reg-r rm 0)))
+                      ((= opt 6) (string-append "(uint64_t)(int64_t)(int32_t)" (reg-r rm 0)))
+                      (else      (reg-r rm 0))))
+              (off  (if (= sbit 1) (string-append "((" ext ")<<" (number->string size) ")") ext)))
+         (cons 'normal
+               (string-append
+                 "{uint64_t _addr=" (reg-r rn 1) "+" off ";"
+                 (emit-ls-op opc size rd)
+                 "}"))))
+
+      (else (cons 'unsupported "")))))
+
+(define (emit-ls-op opc size rd)
+  (cond
+    ((= opc 0)
+     (cond
+       ((= size 0) (string-append "ram_w8(ram,_addr,(uint8_t)"   (reg-r rd 0) ");"))
+       ((= size 1) (string-append "ram_w16(ram,_addr,(uint16_t)" (reg-r rd 0) ");"))
+       ((= size 2) (string-append "ram_w32(ram,_addr,(uint32_t)" (reg-r rd 0) ");"))
+       (else       (string-append "ram_w64(ram,_addr,"           (reg-r rd 0) ");"))))
+    ((= opc 1)
+     (cond
+       ((= size 0) (reg-w rd 0 "ram_r8(ram,_addr)"))
+       ((= size 1) (reg-w rd 0 "ram_r16(ram,_addr)"))
+       ((= size 2) (reg-w rd 0 "ram_r32(ram,_addr)"))
+       (else       (reg-w rd 0 "ram_r64(ram,_addr)"))))
+    (else
+     (let ((sx (cond
+                 ((= size 0) "(uint64_t)(int64_t)(int8_t)ram_r8(ram,_addr)")
+                 ((= size 1) "(uint64_t)(int64_t)(int16_t)ram_r16(ram,_addr)")
+                 (else       "(uint64_t)(int64_t)(int32_t)ram_r32(ram,_addr)"))))
+       (reg-w rd 0 (if (= opc 3) (string-append "(uint64_t)(uint32_t)(" sx ")") sx))))))
+
+;; Discover all unique hot basic-block PCs from a calibrated BTC table
+;; Discover all reachable basic-block PCs from live RAM starting from seed PCs (BFS over static branch targets + fallthroughs)
+(define (discover-reachable-pcs ramv seed-pcs)
+  (let ((seen (make-hash))
+        (q    seed-pcs))
+    (let bfs ((work q))
+      (if (null? work)
+          (sort (hash-keys seen) <)
+          (let ((spc (car work)))
+            (if (or (< spc 4) (>= spc 16777212) (hash-ref seen spc #f))
+                (bfs (cdr work))
+                (begin
+                  (hash-set! seen spc #t)
+                  (let walk ((k 0) (pc spc) (nexts '()))
+                    (if (>= k 48)
+                        (bfs (append nexts (cdr work)))
+                        (let* ((w (bitwise-and (c-view-ref ramv (quotient pc 4)) 4294967295))
+                               (npc (+ pc 4)))
+                          (cond
+                            ((= w 0) (bfs (append nexts (cdr work))))
+                            ;; B / BL
+                            ((= (u32-bits w 26 5) 5)
+                             (let ((tgt (+ pc (* (sext-int (u32-bits w 0 26) 26) 4))))
+                               (bfs (append (if (= (u32-bits w 31 1) 1) (list tgt npc) (list tgt)) nexts (cdr work)))))
+                            ;; B.cond / CBZ / CBNZ
+                            ((or (= (u32-bits w 24 8) 84) (= (u32-bits w 25 6) 26))
+                             (let ((tgt (+ pc (* (sext-int (u32-bits w 5 19) 19) 4))))
+                               (bfs (append (list tgt npc) nexts (cdr work)))))
+                            ;; TBZ / TBNZ
+                            ((= (u32-bits w 25 6) 27)
+                             (let ((tgt (+ pc (* (sext-int (u32-bits w 5 14) 14) 4))))
+                               (bfs (append (list tgt npc) nexts (cdr work)))))
+                            ;; RET / BR / BLR / SVC
+                            ((or (= (bitwise-and w 4288674847) 3592355840)
+                                 (= (bitwise-and w 4292870175) 3556769793))
+                             (bfs (append (list npc) nexts (cdr work))))
+                            (else (walk (+ k 1) npc nexts)))))))))))))
+
+(define (jit-tbb:discover-hot-pcs cache)
+  (let* ((gen  (btc:generation cache))
+         (tv   (c-view (btc:table-ptr cache) 0 32768 'i64))
+         (seen (make-hash)))
+    (let lp ((i 0))
+      (if (>= i 4096)
+          (sort (hash-keys seen) <)
+          (let* ((base (* i 8))
+                 (tag  (c-view-ref tv base)))
+            (if (and (not (= tag 0)) (= (bitwise-and (arithmetic-shift tag -10) 1023) gen))
+                (let ((pc (arithmetic-shift (arithmetic-shift tag -20) 2)))
+                  (if (> pc 0) (hash-set! seen pc #t) #t))
+                #t)
+            (lp (+ i 1)))))))
+
+;; Emit a single basic block starting at start-pc from live RAM view -> (cons n-insts c-case-body) or #f if unsupported
+(define (emit-one-bb ramv start-pc timed?)
+  (let lp ((k 0) (pc start-pc) (stmts '()))
+    (if (>= k 48)
+        ;; Max BB length fallback
+        (wrap-bb-case start-pc k (+ start-pc (* k 4)) (reverse (cons (string-append "pc=" (number->string pc) "ULL;") stmts)) timed?)
+        (let* ((w   (bitwise-and (c-view-ref ramv (quotient pc 4)) 4294967295))
+               (tr  (emit-a64-inst pc w))
+               (knd (car tr))
+               (cs  (cdr tr)))
+          (cond
+            ((eq? knd 'unsupported) #f)
+            ((eq? knd 'branch)
+             (wrap-bb-case start-pc (+ k 1) (+ pc 4) (reverse (cons cs stmts)) timed?))
+            (else
+             (lp (+ k 1) (+ pc 4) (cons cs stmts))))))))
+
+(define (wrap-bb-case start-pc n-insts fallthrough stmts timed?)
+  (let ((body (apply string-append stmts))
+        (pc-s (number->string start-pc))
+        (pcw  (number->string (quotient start-pc 4)))
+        (ni-s (number->string n-insts))
+        (ft-s (number->string fallthrough)))
+    (if timed?
+        (string-append
+          "case " pc-s "ULL: {
+"
+          "  if (done+" ni-s ">max_insts) goto exit_loop;
+"
+          "  int64_t _sig=(gran==0)?(ghr&3):((gran==1)?(((prev_pc>>2)&3)|((ghr&3)<<2)):(((prev_pc>>2)&7)|((ghr&15)<<3)));
+"
+          "  int64_t _idx=(((" pcw "LL^(_sig*131LL))&4095LL)<<3);
+"
+          "  int64_t _tag=((" pcw "LL<<20)|(gen<<10)|(_sig&1023LL));
+"
+          "  if (__builtin_expect(btc[_idx]!=_tag || btc[_idx+5]<1, 0)) goto exit_loop;
+"
+          "  " body "
+"
+          "  mcyc256 += btc[_idx+1]; btc[_idx+4] += 1; hits += 1; done += " ni-s ";
+"
+          "  int64_t _tk=(pc!=" ft-s "ULL)?1:0;
+"
+          "  ghr=((ghr<<1)|_tk)&1023LL; prev_pc=" pc-s "LL;
+"
+          "  break;
+}
+")
+        (string-append
+          "case " pc-s "ULL: {
+"
+          "  if (done+" ni-s ">max_insts) goto exit_loop;
+"
+          "  " body "
+"
+          "  done += " ni-s ";
+"
+          "  int64_t _tk=(pc!=" ft-s "ULL)?1:0;
+"
+          "  ghr=((ghr<<1)|_tk)&1023LL; prev_pc=" pc-s "LL;
+"
+          "  break;
+}
+"))))
+
+(define *jit-c-preamble*
+"#include <stdint.h>
+static inline void a64_svc(int64_t *ram, uint8_t *outbuf, int64_t *gs, uint64_t *r){
+  uint64_t nr = r[8];
+  if(nr == 64ULL){
+    uint64_t buf = r[1], len = r[2];
+    int64_t op = gs[37];
+    for(uint64_t i = 0; i < len && op < 65535; i++, op++){
+      uint64_t a = buf + i;
+      uint8_t b = (a < 16777216ULL) ? (uint8_t)((ram[a>>2] >> ((a&3ULL)<<3)) & 255ULL) : 0;
+      outbuf[op] = b;
+    }
+    gs[37] = op; r[0] = len;
+  } else if(nr == 93ULL || nr == 94ULL){
+    gs[34] = 1; gs[36] = (int64_t)r[0];
+  } else {
+    r[0] = 0;
+  }
+}
+static inline uint8_t  ram_r8 (const int64_t *ram, uint64_t a){ return (a<16777216ULL)?(uint8_t)((ram[a>>2]>>((a&3ULL)<<3))&255ULL):0; }
+static inline void     ram_w8 (int64_t *ram, uint64_t a, uint8_t v){ if(a<16777216ULL){ uint32_t sh=(uint32_t)((a&3ULL)<<3); ram[a>>2]=(int64_t)((((uint32_t)ram[a>>2])&~(255U<<sh))|((uint32_t)v<<sh)); } }
+static inline uint16_t ram_r16(const int64_t *ram, uint64_t a){ return (uint16_t)ram_r8(ram,a)|((uint16_t)ram_r8(ram,a+1)<<8); }
+static inline void     ram_w16(int64_t *ram, uint64_t a, uint16_t v){ ram_w8(ram,a,(uint8_t)v); ram_w8(ram,a+1,(uint8_t)(v>>8)); }
+static inline uint32_t ram_r32(const int64_t *ram, uint64_t a){ if(a+3<16777216ULL && (a&3ULL)==0) return (uint32_t)ram[a>>2]; return (uint32_t)ram_r16(ram,a)|((uint32_t)ram_r16(ram,a+2)<<16); }
+static inline void     ram_w32(int64_t *ram, uint64_t a, uint32_t v){ if(a+3<16777216ULL && (a&3ULL)==0){ ram[a>>2]=(int64_t)v; return; } ram_w16(ram,a,(uint16_t)v); ram_w16(ram,a+2,(uint16_t)(v>>16)); }
+static inline uint64_t ram_r64(const int64_t *ram, uint64_t a){ return (uint64_t)ram_r32(ram,a)|((uint64_t)ram_r32(ram,a+4)<<32); }
+static inline void     ram_w64(int64_t *ram, uint64_t a, uint64_t v){ ram_w32(ram,a,(uint32_t)v); ram_w32(ram,a+4,(uint32_t)(v>>32)); }
+
+static inline uint64_t a64_bitmask(int n, int immr, int imms){
+  int esize = n ? 64 : (!(imms&32)?32:(!(imms&16)?16:(!(imms&8)?8:(!(imms&4)?4:2))));
+  int s = imms & (esize-1), r = immr & (esize-1), ones = s + 1;
+  uint64_t emask = (esize==64) ? ~0ULL : ((1ULL<<esize)-1ULL);
+  uint64_t base  = (ones==64)  ? ~0ULL : ((1ULL<<ones)-1ULL);
+  uint64_t rot   = (r==0) ? base : (((base>>r) | (base<<(esize-r))) & emask);
+  uint64_t acc = rot;
+  for(int cur=esize; cur<64; cur<<=1) acc |= (acc<<cur);
+  return acc;
+}
+static inline int a64_cond(int64_t nzcv, int cc){
+  int n=(nzcv>>3)&1, z=(nzcv>>2)&1, c=(nzcv>>1)&1, v=nzcv&1, b=1;
+  switch(cc>>1){
+    case 0: b=z; break; case 1: b=c; break; case 2: b=n; break; case 3: b=v; break;
+    case 4: b=(c&&!z); break; case 5: b=(n==v); break; case 6: b=(!z&&n==v); break; default: b=1; break;
+  }
+  return (cc&1)?!b:b;
+}
+static inline int64_t a64_flags(int sf, uint64_t a, uint64_t b, int sub){
+  if(!sf){
+    uint32_t ua=(uint32_t)a, ub=(uint32_t)b, res=sub?(ua-ub):(ua+ub);
+    int32_t sa=(int32_t)ua, sb=(int32_t)ub, sr=(int32_t)res;
+    int64_t n=(sr<0)?8:0, z=(res==0)?4:0;
+    int64_t c=sub?((ua>=ub)?2:0):(((uint64_t)ua+(uint64_t)ub>=4294967296ULL)?2:0);
+    int64_t v=sub?(((sa>=0&&sb<0&&sr<0)||(sa<0&&sb>=0&&sr>=0))?1:0):(((sa>=0&&sb>=0&&sr<0)||(sa<0&&sb<0&&sr>=0))?1:0);
+    return n|z|c|v;
+  } else {
+    uint64_t res=sub?(a-b):(a+b);
+    int64_t sa=(int64_t)a, sb=(int64_t)b, sr=(int64_t)res;
+    int64_t n=(sr<0)?8:0, z=(res==0)?4:0;
+    int64_t c=sub?((a>=b)?2:0):((res<a)?2:0);
+    int64_t v=sub?(((sa>=0&&sb<0&&sr<0)||(sa<0&&sb>=0&&sr>=0))?1:0):(((sa>=0&&sb>=0&&sr<0)||(sa<0&&sb<0&&sr>=0))?1:0);
+    return n|z|c|v;
+  }
+}
+static inline uint64_t a64_shift(int sf, uint64_t v, int sht, int imm6){
+  if(!sf){
+    uint32_t u=(uint32_t)v; int s=imm6&31;
+    if(!s) return (uint64_t)u;
+    if(sht==0) return (uint64_t)(uint32_t)(u<<s);
+    if(sht==1) return (uint64_t)(u>>s);
+    if(sht==2) return (uint64_t)(uint32_t)((int32_t)u>>s);
+    return (uint64_t)((u>>s)|(u<<(32-s)));
+  } else {
+    int s=imm6&63; if(!s) return v;
+    if(sht==0) return v<<s; if(sht==1) return v>>s;
+    if(sht==2) return (uint64_t)((int64_t)v>>s);
+    return (v>>s)|(v<<(64-s));
+  }
+}
+static inline uint64_t a64_ext(uint64_t v, int opt, int imm3){
+  uint64_t e=v;
+  switch(opt){
+    case 0: e=(uint8_t)v; break; case 1: e=(uint16_t)v; break; case 2: e=(uint32_t)v; break; case 3: e=v; break;
+    case 4: e=(uint64_t)(int64_t)(int8_t)v; break; case 5: e=(uint64_t)(int64_t)(int16_t)v; break;
+    case 6: e=(uint64_t)(int64_t)(int32_t)v; break; default: e=v; break;
+  }
+  return e<<imm3;
+}
+static inline uint64_t a64_bfm(int sf, int opc, int immr, int imms, uint64_t src, uint64_t old){
+  if(!sf){ src=(uint32_t)src; old=(uint32_t)old; }
+  int dsize=sf?64:32;
+  if(imms>=immr){
+    int w=imms-immr+1; uint64_t wm=(w>=64)?~0ULL:((1ULL<<w)-1ULL);
+    uint64_t u=(src>>immr)&wm;
+    if(opc==0){ uint64_t sb=(u>>(w-1))&1ULL; uint64_t sv=sb?(u|~wm):u; return sf?sv:(uint32_t)sv; }
+    if(opc==1){ uint64_t mv=(old&~wm)|u; return sf?mv:(uint32_t)mv; }
+    return u;
+  } else {
+    int lsh=dsize-immr, w=imms+1; uint64_t wm=(w>=64)?~0ULL:((1ULL<<w)-1ULL);
+    uint64_t u=(src&wm)<<lsh;
+    if(opc==1){ uint64_t fm=wm<<lsh; uint64_t mv=(old&~fm)|u; return sf?mv:(uint32_t)mv; }
+    return sf?u:(uint32_t)u;
+  }
+}
+static inline uint64_t a64_dp2(int sf, int op2, uint64_t a, uint64_t b){
+  if(!sf){
+    uint32_t ua=(uint32_t)a, ub=(uint32_t)b; int sh=ub&31;
+    switch(op2){
+      case 2: return ub?(ua/ub):0;
+      case 3: return ub?(uint32_t)(((int32_t)ua==(int32_t)0x80000000&&(int32_t)ub==-1)?(int32_t)0x80000000:((int32_t)ua/(int32_t)ub)):0;
+      case 8: return (uint32_t)(ua<<sh); case 9: return ua>>sh;
+      case 10: return (uint32_t)((int32_t)ua>>sh);
+      case 11: return sh?((ua>>sh)|(ua<<(32-sh))):ua;
+      default: return 0;
+    }
+  } else {
+    int sh=(int)(b&63ULL);
+    switch(op2){
+      case 2: return b?(a/b):0;
+      case 3: return b?(uint64_t)(((int64_t)a==INT64_MIN&&(int64_t)b==-1)?INT64_MIN:((int64_t)a/(int64_t)b)):0;
+      case 8: return a<<sh; case 9: return a>>sh;
+      case 10: return (uint64_t)((int64_t)a>>sh);
+      case 11: return sh?((a>>sh)|(a<<(64-sh))):a;
+      default: return 0;
+    }
+  }
+}
+")
+
+;; Compile discovered hot basic blocks into a native .so with both jit_tbb_run_timed & jit_tbb_run_ff!
+(define (jit-tbb:compile-blocks! sess hot-pcs cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  (let* ((ramv    (c-view (feat:session-ram sess) 0 4194304 'i64))
+         (t-cases '())
+         (f-cases '())
+         (n-comp  0))
+    (let lp ((pcs hot-pcs))
+      (if (null? pcs) #t
+          (let* ((pc (car pcs))
+                 (tc (emit-one-bb ramv pc #t))
+                 (fc (emit-one-bb ramv pc #f)))
+            (if (and tc fc)
+                (begin
+                  (set! t-cases (cons tc t-cases))
+                  (set! f-cases (cons fc f-cases))
+                  (set! n-comp (+ n-comp 1)))
+                #t)
+            (lp (cdr pcs)))))
+    (let* ((c-src
+            (string-append
+              *jit-c-preamble*
+              "\nint64_t jit_tbb_run_timed(int64_t *ram, uint8_t *outbuf, int64_t *gs, int64_t *btc, int64_t *meta, int64_t gran, int64_t max_insts){\n"
+              "  uint64_t r[32]; for(int i=0;i<32;i++) r[i]=((uint64_t)(uint32_t)gs[i])|(((uint64_t)(uint32_t)gs[48+i])<<32);\n"
+              "  uint64_t pc=(uint64_t)gs[32]; int64_t nzcv=gs[35];\n"
+              "  int64_t gen=meta[0]&1023LL, hits=meta[1], mcyc256=meta[8], ghr=meta[5], prev_pc=meta[6], done=0;\n"
+              "  while(done<max_insts && gs[34]==0){\n"
+              "    switch(pc){\n"
+              (apply string-append (reverse t-cases))
+              "    default: goto exit_loop;\n"
+              "    }\n"
+              "  }\n"
+              "exit_loop:\n"
+              "  for(int i=0;i<32;i++){ gs[i]=(int64_t)(uint32_t)r[i]; gs[48+i]=(int64_t)(uint32_t)(r[i]>>32); }\n"
+              "  gs[32]=(int64_t)pc; gs[33]+=done; gs[35]=nzcv;\n"
+              "  meta[1]=hits; meta[3]=(mcyc256+128)>>8; meta[8]=mcyc256; meta[5]=ghr; meta[6]=prev_pc;\n"
+              "  return done;\n"
+              "}\n"
+              "\nint64_t jit_tbb_run_ff(int64_t *ram, uint8_t *outbuf, int64_t *gs, int64_t *meta, int64_t max_insts){\n"
+              "  uint64_t r[32]; for(int i=0;i<32;i++) r[i]=((uint64_t)(uint32_t)gs[i])|(((uint64_t)(uint32_t)gs[48+i])<<32);\n"
+              "  uint64_t pc=(uint64_t)gs[32]; int64_t nzcv=gs[35], ghr=meta[5], prev_pc=meta[6], done=0;\n"
+              "  while(done<max_insts && gs[34]==0){\n"
+              "    switch(pc){\n"
+              (apply string-append (reverse f-cases))
+              "    default: goto exit_loop;\n"
+              "    }\n"
+              "  }\n"
+              "exit_loop:\n"
+              "  for(int i=0;i<32;i++){ gs[i]=(int64_t)(uint32_t)r[i]; gs[48+i]=(int64_t)(uint32_t)(r[i]>>32); }\n"
+              "  gs[32]=(int64_t)pc; gs[33]+=done; gs[35]=nzcv; meta[5]=ghr; meta[6]=prev_pc;\n"
+              "  return done;\n"
+              "}\n"
+              "\nint64_t jit_tbb_run_sampled_memo(int64_t *ram, uint8_t *outbuf, int64_t *gs, int64_t *btc, int64_t *meta, int64_t *out_wins, int64_t *out_meta, int64_t gran, int64_t k, int64_t u, int64_t w, int64_t max_insts){\n"
+              "  int64_t ff_len = k - u - w, wid = 0, tot = 0, ff_acc = 0, w_acc = 0, u_acc = 0;\n"
+              "  while(tot < max_insts && gs[34] == 0 && wid < 1024){\n"
+              "    int64_t rem0 = max_insts - tot;\n"
+              "    int64_t n_ff = (ff_len > 0) ? jit_tbb_run_ff(ram, outbuf, gs, meta, (ff_len < rem0 ? ff_len : rem0)) : 0;\n"
+              "    if(n_ff == 0 && ff_len > 0) break;\n"
+              "    tot += n_ff; ff_acc += n_ff;\n"
+              "    int64_t rem1 = max_insts - tot; if(rem1 <= 0 || gs[34] != 0) break;\n"
+              "    int64_t n_w  = (w > 0) ? jit_tbb_run_ff(ram, outbuf, gs, meta, (w < rem1 ? w : rem1)) : 0;\n"
+              "    tot += n_w; w_acc += n_w;\n"
+              "    int64_t rem2 = max_insts - tot; if(rem2 <= 0 || gs[34] != 0) break;\n"
+              "    meta[3] = 0; meta[8] = 0;\n"
+              "    int64_t n_u = jit_tbb_run_timed(ram, outbuf, gs, btc, meta, gran, (u < rem2 ? u : rem2));\n"
+              "    if(n_u <= 0){ int64_t nf1 = jit_tbb_run_ff(ram, outbuf, gs, meta, (u < rem2 ? u : rem2)); if(nf1 <= 0) break; tot += nf1; ff_acc += nf1; continue; }\n"
+              "    int64_t cyc = meta[3] > 0 ? meta[3] : 1;\n"
+              "    out_wins[wid*2] = n_u; out_wins[wid*2+1] = cyc;\n"
+              "    wid++; tot += n_u; u_acc += n_u;\n"
+              "  }\n"
+              "  out_meta[0]=tot; out_meta[1]=ff_acc; out_meta[2]=w_acc; out_meta[3]=u_acc; out_meta[4]=wid; out_meta[5]=gs[34];\n"
+              "  return wid;\n"
+              "}\n"))
+           (t0  (current-time-ms))
+           (obj (cbuild-object! c-src "-O3 -fPIC"))
+           (so  (cbuild-link! (list obj) 'so))
+           (t1  (current-time-ms))
+           (lib (c-load so)))
+      (vector 'jit-tbb-mod lib
+              (c-func lib "jit_tbb_run_timed"        "(Opaque Opaque Opaque Opaque Opaque Int Int) -> Int")
+              (c-func lib "jit_tbb_run_ff"           "(Opaque Opaque Opaque Opaque Int) -> Int")
+              n-comp (- t1 t0)
+              (c-func lib "jit_tbb_run_sampled_memo" "(Opaque Opaque Opaque Opaque Opaque Opaque Opaque Int Int Int Int Int) -> Int")))))
+
+(define (jit-tbb:wrong-path-stats bp-misses fetch-width fe-depth)
+  (let ((wp-insts (* bp-misses (* fetch-width fe-depth))))
+    (list (cons 'bp-misses        bp-misses)
+          (cons 'fetch-width      fetch-width)
+          (cons 'fe-depth         fe-depth)
+          (cons 'wrong-path-insts wp-insts))))
+
+(define (jit-tbb:run-compiled-memo! feat-eng btc-eng cache elf-path max-insts cache-dir . args)
+  (let* ((ooo-cfg  (if (pair? args) (car args) (list 4 64 3 14 4 14)))
+         (gran     (btc:granularity cache))
+         (btc-fn   (vector-ref btc-eng 2))
+         (s-cal    (feat:make-session feat-eng elf-path ooo-cfg)))
+    (btc:reset-run-counters! cache)
+    (let ((mv (c-view (btc:meta-ptr cache) 0 16 'i64)))
+      (c-view-set! mv 9 1)
+      (btc-fn (feat:session-ram s-cal) (feat:session-outbuf s-cal)
+              (feat:session-gs s-cal)  (feat:session-ooo s-cal)
+              (btc:table-ptr cache)    (btc:meta-ptr cache)
+              gran max-insts)
+      (c-view-set! mv 9 0))
+    (let* ((ramv    (c-view (feat:session-ram s-cal) 0 4194304 'i64))
+           (hot-pcs (discover-reachable-pcs ramv (cons (vector-ref s-cal 7) (jit-tbb:discover-hot-pcs cache))))
+           (jmod    (jit-tbb:compile-blocks! s-cal hot-pcs cache-dir))
+           (jit-fn  (vector-ref jmod 2))
+           (n-comp  (vector-ref jmod 4))
+           (comp-ms (vector-ref jmod 5))
+           (ram     (feat:session-ram s-cal))
+           (outbuf  (feat:session-outbuf s-cal))
+           (gs      (feat:session-gs s-cal))
+           (ooo     (feat:session-ooo s-cal))
+           (gv      (c-view gs 0 96 'i64))
+           (ov      (c-view ooo 0 2048 'i64))
+           (t0      (current-time-ms)))
+      (let lp ((done (c-view-ref gv 33)) (jit-insts 0) (fb-exits 0))
+        (if (or (>= done max-insts) (not (= (c-view-ref gv 34) 0)))
+            (let* ((t1   (current-time-ms))
+                   (ms   (let ((d (- t1 t0))) (if (> d 0) d 1)))
+                   (st   (btc:stats cache))
+                   (cyc  (let ((c (cdr (assq 'memo-cycles st)))) (if (> c 0) c 1)))
+                   (ipc  (/ (* 1.0 done) (* 1.0 cyc)))
+                   (mips (/ (/ (* 1.0 jit-insts) 1000.0) ms))
+                   (sout (feat:session-stdout s-cal))
+                   (wp   (jit-tbb:wrong-path-stats (c-view-ref ov 3) (list-ref ooo-cfg 0) 6)))
+              (feat:free-session! s-cal)
+              (list (cons 'insts           done)
+                    (cons 'jit-insts       jit-insts)
+                    (cons 'cycles          cyc)
+                    (cons 'ipc             ipc)
+                    (cons 'ms              ms)
+                    (cons 'mips            mips)
+                    (cons 'compile-ms      comp-ms)
+                    (cons 'compiled-blocks n-comp)
+                    (cons 'fallback-exits  fb-exits)
+                    (cons 'hit-rate        (cdr (assq 'hit-rate st)))
+                    (cons 'wrong-path      wp)
+                    (cons 'stdout          sout)))
+            (let* ((rem (- max-insts done))
+                   (nj  (jit-fn ram outbuf gs (btc:table-ptr cache) (btc:meta-ptr cache) gran rem)))
+              (if (> nj 0)
+                  (lp (+ done nj) (+ jit-insts nj) fb-exits)
+                  (let ((nb (btc-fn ram outbuf gs ooo (btc:table-ptr cache) (btc:meta-ptr cache) gran (- 0 rem))))
+                    (if (= nb 0)
+                        (lp done jit-insts (+ fb-exits 1))
+                        (lp (+ done nb) jit-insts (+ fb-exits 1)))))))))))
+
+(define (jit-tbb:run-sampled-memo! feat-eng btc-eng cache elf-path sampler-cfg cache-dir . args)
+  (let* ((ooo-cfg  (if (pair? args) (car args) (list 4 64 3 14 4 14)))
+         (gran     (btc:granularity cache))
+         (k        (sampler:k sampler-cfg))
+         (u        (sampler:u sampler-cfg))
+         (w        (sampler:w sampler-cfg))
+         (max-inst (sampler:max-insts sampler-cfg))
+         (btc-fn   (vector-ref btc-eng 2))
+         (ff-fb    (vector-ref feat-eng 4))
+         (s-pre    (feat:make-session feat-eng elf-path ooo-cfg)))
+    (btc:reset-run-counters! cache)
+    (btc-fn (feat:session-ram s-pre) (feat:session-outbuf s-pre)
+            (feat:session-gs s-pre)  (feat:session-ooo s-pre)
+            (btc:table-ptr cache)    (btc:meta-ptr cache)
+            gran (min 60000 max-inst))
+    (let* ((ramv     (c-view (feat:session-ram s-pre) 0 4194304 'i64))
+           (hot-pcs  (discover-reachable-pcs ramv (cons (vector-ref s-pre 7) (jit-tbb:discover-hot-pcs cache))))
+           (jmod     (jit-tbb:compile-blocks! s-pre hot-pcs cache-dir))
+           (sm-c     (vector-ref jmod 6))
+           (_fpre    (feat:free-session! s-pre))
+           (sess     (feat:make-session feat-eng elf-path ooo-cfg))
+           (ram      (feat:session-ram sess))
+           (outbuf   (feat:session-outbuf sess))
+           (gs       (feat:session-gs sess))
+           (gv       (c-view gs 0 96 'i64))
+           (out-wins (c-alloc (* 2048 8)))
+           (out-meta (c-alloc (* 8 8)))
+           (t0       (current-time-ms))
+           (mv-out   (c-view out-meta 0 8 'i64))
+           (wv       (c-view out-wins 0 2048 'i64))
+           (res-loop
+            (let lp ((tot 0) (ff-acc 0) (w-acc 0) (u-acc 0) (wins '()) (wid 0))
+              (if (or (>= tot max-inst) (not (= (c-view-ref gv 34) 0)))
+                  (list tot ff-acc w-acc u-acc (reverse wins))
+                  (let* ((rem    (- max-inst tot))
+                         (nw     (sm-c ram outbuf gs (btc:table-ptr cache) (btc:meta-ptr cache) out-wins out-meta gran k u w rem))
+                         (dt     (c-view-ref mv-out 0))
+                         (dff    (c-view-ref mv-out 1))
+                         (dw     (c-view-ref mv-out 2))
+                         (du     (c-view-ref mv-out 3))
+                         (wins2  (let wlp ((i 0) (acc wins))
+                                   (if (>= i nw) acc
+                                       (let* ((off (* i 2))
+                                              (ni  (c-view-ref wv off))
+                                              (cyc (c-view-ref wv (+ off 1))))
+                                         (wlp (+ i 1)
+                                              (cons (list (cons 'id     (+ wid i))
+                                                          (cons 'insts  ni)
+                                                          (cons 'cycles cyc)
+                                                          (cons 'cpi    (/ (* 1.0 cyc) (* 1.0 ni)))
+                                                          (cons 'ipc    (/ (* 1.0 ni) (* 1.0 cyc))))
+                                                    acc)))))))
+                    (if (> dt 0)
+                        (lp (+ tot dt) (+ ff-acc dff) (+ w-acc dw) (+ u-acc du) wins2 (+ wid nw))
+                        ;; Single-step fallback past an uncompiled PC (e.g. startup/miss)
+                        (let ((nf (ff-fb ram outbuf gs (min 64 rem))))
+                          (if (= nf 0)
+                              (list tot ff-acc w-acc u-acc (reverse wins2))
+                              (lp (+ tot nf) (+ ff-acc nf) w-acc u-acc wins2 (+ wid nw)))))))))
+           (t1       (current-time-ms))
+           (ms       (let ((d (- t1 t0))) (if (> d 0) d 1)))
+           (tot      (list-ref res-loop 0))
+           (ff-acc   (list-ref res-loop 1))
+           (w-acc    (list-ref res-loop 2))
+           (u-acc    (list-ref res-loop 3))
+           (wins     (list-ref res-loop 4))
+           (hlt      (c-view-ref gv 34))
+           (sout     (feat:session-stdout sess)))
+      (c-free out-wins) (c-free out-meta)
+      (feat:free-session! sess)
+      (sampled:make-result 'sampled+memo elf-path tot ff-acc w-acc u-acc wins ms sout hlt))))

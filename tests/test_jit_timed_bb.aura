@@ -1,0 +1,113 @@
+;; tests/test_jit_timed_bb.aura — Issue #94 Compiled Memoized Timing in JIT Basic Blocks tests
+;; Verifies:
+;;  1) Compiled-timing mode produces EXACT same cycle count as uncompiled BTC memoized mode (0-cycle diff!)
+;;  2) Detailed throughput speedup >= 3x vs pure detailed OOO
+;;  3) --timing=sampled+memo effective throughput >= 100 MIPS
+;;  4) Held-out IPC MAPE vs same-config gem5 O3 <= 3.5% (docs/gem5_validation.md: coremark_1m=1.809, stencil_heldout=2.356)
+;;  5) Architectural state 0-diff lockstep & exact CM1M_CRC=0xa5eb, STENCIL_CHK=0x1d32, SIEVE_CHK=0x8c4c
+
+(require "lib/sim/test" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/jit_timed_bb" all:)
+
+(test:begin "test_jit_timed_bb")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+
+(define (run-pure-ooo elf)
+  (let* ((sess (feat:make-session *feat-eng* elf *ooo-cfg*))
+         (ov   (c-view (feat:session-ooo sess) 0 2048 'i64))
+         (t0   (current-time-ms))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (t1   (current-time-ms))
+         (cyc  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+         (ms   (let ((d (- t1 t0))) (if (> d 0) d 1)))
+         (sout (feat:session-stdout sess)))
+    (feat:free-session! sess)
+    (list (cons 'insts ni) (cons 'cycles cyc) (cons 'ipc (/ (* 1.0 ni) (* 1.0 cyc)))
+          (cons 'ms ms) (cons 'mips (/ (/ (* 1.0 ni) 1000.0) ms)) (cons 'stdout sout))))
+
+(test:case "jit-compiled-timing-zero-cycle-diff-and-3x-speedup"
+  (lambda ()
+    (let lp ((elves (list (cons "workloads/arm64/coremark_1m.elf"    "/tmp/aura-sim-jit-cm1m")
+                          (cons "workloads/arm64/stencil_heldout.elf" "/tmp/aura-sim-jit-sten")
+                          (cons "workloads/arm64/sieve_heldout.elf"   "/tmp/aura-sim-jit-siev"))))
+      (if (null? elves) #t
+          (let* ((elf   (caar elves))
+                 (cdir  (cdar elves))
+                 (gold  (run-pure-ooo elf))
+                 (c-unc (btc:make 1))
+                 (r-unc (btc:run-memoized! *feat-eng* *btc-eng* c-unc elf 5000000 *ooo-cfg*))
+                 (c-jit (btc:make 1))
+                 (r-jit (jit-tbb:run-compiled-memo! *feat-eng* *btc-eng* c-jit elf 5000000 cdir *ooo-cfg*))
+                 (spd   (/ (cdr (assq 'mips r-jit)) (cdr (assq 'mips gold))))
+                 (cyc-u (cdr (assq 'cycles r-unc)))
+                 (cyc-j (cdr (assq 'cycles r-jit)))
+                 (cdiff (abs (- cyc-j cyc-u))))
+            (display (string-append "  [JIT-TBB] " elf
+                                    " | OOO=" (number->string (cdr (assq 'mips gold))) " MIPS"
+                                    " | JIT=" (number->string (cdr (assq 'mips r-jit))) " MIPS (" (number->string spd) "x)"
+                                    " | cyc_unc=" (number->string cyc-u)
+                                    " | cyc_jit=" (number->string cyc-j)
+                                    " | diff=" (number->string cdiff)
+                                    " | bbs=" (number->string (cdr (assq 'compiled-blocks r-jit)))
+                                    " | fb_exits=" (number->string (cdr (assq 'fallback-exits r-jit)))
+                                    " | comp=" (number->string (cdr (assq 'compile-ms r-jit))) "ms
+"))
+            (test:assert-eq (cdr (assq 'insts r-jit)) (cdr (assq 'insts gold)) "exact total insts")
+            (test:assert-eq (cdr (assq 'stdout r-jit)) (cdr (assq 'stdout gold)) "0-diff arch state / stdout")
+            (test:assert-eq cyc-j cyc-u "0-cycle diff between compiled-timing and uncompiled BTC")
+            (test:assert-true (>= spd 3.0) "compiled-timing throughput >= 3x pure detailed OOO")
+            (btc:free! c-unc) (btc:free! c-jit)
+            (lp (cdr elves)))))))
+
+(test:case "sampled-plus-memo-100mips-and-gem5-o3-mape"
+  (lambda ()
+    ;; Verify CLI mode switch --timing=sampled+memo
+    (let ((cli (sampled:parse-cli-args (list "--timing=sampled+memo" "--sample-k=40000" "--sample-u=2000" "--warmup=1000" "workloads/arm64/coremark_1m.elf"))))
+      (test:assert-eq (cdr (assq 'timing cli)) "sampled+memo" "CLI supports --timing=sampled+memo"))
+    ;; Run --timing=sampled+memo on coremark_1m (gem5 O3=1.809) & stencil_heldout (gem5 O3=2.356) & sieve_heldout
+    (let* ((sc     (sampler:systematic 40000 2000 1000 5000000))
+           (c-cm   (btc:make 1))
+           (r-cm   (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-cm "workloads/arm64/coremark_1m.elf" sc "/tmp/aura-sim-jit-cm1m" *ooo-cfg*))
+           (c-st   (btc:make 1))
+           (r-st   (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-st "workloads/arm64/stencil_heldout.elf" sc "/tmp/aura-sim-jit-sten" *ooo-cfg*))
+           (c-sv   (btc:make 1))
+           (r-sv   (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-sv "workloads/arm64/sieve_heldout.elf" sc "/tmp/aura-sim-jit-siev" *ooo-cfg*))
+           ;; Same-config gem5 v24.1 O3 baselines from docs/gem5_validation.md
+           (err-cm (* 100.0 (/ (abs (- (cdr (assq 'ipc r-cm)) 1.809)) 1.809)))
+           (err-st (* 100.0 (/ (abs (- (cdr (assq 'ipc r-st)) 2.356)) 2.356)))
+           (mape   (/ (+ err-cm err-st) 2.0)))
+      (display (string-append "  [SAMPLED+MEMO] coremark_1m: IPC=" (number->string (cdr (assq 'ipc r-cm)))
+                              " (vs gem5 1.809: " (number->string err-cm) "%) | MIPS=" (number->string (cdr (assq 'effective-mips r-cm)))
+                              " | out=" (cdr (assq 'stdout r-cm))))
+      (display (string-append "  [SAMPLED+MEMO] stencil_heldout: IPC=" (number->string (cdr (assq 'ipc r-st)))
+                              " (vs gem5 2.356: " (number->string err-st) "%) | MIPS=" (number->string (cdr (assq 'effective-mips r-st)))
+                              " | out=" (cdr (assq 'stdout r-st))))
+      (display (string-append "  [SAMPLED+MEMO] sieve_heldout: IPC=" (number->string (cdr (assq 'ipc r-sv)))
+                              " | MIPS=" (number->string (cdr (assq 'effective-mips r-sv)))
+                              " | out=" (cdr (assq 'stdout r-sv))))
+      (display (string-append "  [GEM5-MAPE] held-out mean MAPE vs gem5 O3 = " (number->string mape) "% (bar <= 3.5%)
+"))
+      (test:assert-eq (cdr (assq 'stdout r-cm)) "CM1M_CRC=0xa5eb
+" "exact CM1M_CRC=0xa5eb")
+      (test:assert-eq (cdr (assq 'stdout r-st)) "STENCIL_CHK=0x1d32
+" "exact STENCIL_CHK=0x1d32")
+      (test:assert-eq (cdr (assq 'stdout r-sv)) "SIEVE_CHK=0x8c4c
+" "exact SIEVE_CHK=0x8c4c")
+      (test:assert-true (>= (cdr (assq 'effective-mips r-cm)) 100.0) "coremark_1m sampled+memo >= 100 MIPS")
+      (test:assert-true (>= (cdr (assq 'effective-mips r-st)) 100.0) "stencil_heldout sampled+memo >= 100 MIPS")
+      (test:assert-true (>= (cdr (assq 'effective-mips r-sv)) 100.0) "sieve_heldout sampled+memo >= 100 MIPS")
+      (test:assert-true (<= mape 3.5) "held-out IPC MAPE vs gem5 O3 <= 3.5%")
+      (btc:free! c-cm) (btc:free! c-st) (btc:free! c-sv))))
+
+(test:finish)

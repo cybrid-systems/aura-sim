@@ -57,3 +57,14 @@
   - `sieve_heldout.elf`: Gold `0.8610` (51.3 MIPS) vs Memo `0.8592` (**78.2 MIPS, 1.52x**), err **`0.218%`**, hit rate **`96.42%`**, `SIEVE_CHK=0x8c4c`
   - Granularity sweep on `coremark_1m.elf`: `gran=0` 0.651% (96.81% hit) -> `gran=1` 0.188% (96.88% hit) -> `gran=2` 0.104% (96.73% hit).
   - Config switch invalidation (`btc:invalidate-all!`) matches cold start with 0-cycle diff.
+
+### #94 — Compile Memoized Timing into JIT Basic Blocks (`--timing=sampled+memo`, CLOSED)
+- **Files**: `lib/sim/jit_timed_bb.aura`, `tests/test_jit_timed_bb.aura`, `lib/sim/btc_csub.aura` (`meta[8]` exact `mcyc256` & `gs[33] >= 60000` boundary calibration), `lib/sim/block_timing_cache.aura` (`btc:reset-run-counters!`).
+- **Mechanism**: Pure-Aura AArch64→C native JIT compiler via `std/cbuild` + `gcc -O3` (zero third-party libs); discovers reachable BBs via BFS, emits straight-line native x86_64 C `jit_tbb_run_timed` (inlined `(prev_pc, ghr)` signature + BTC lookup + `mcyc256` accumulation + inline `SVC`), `jit_tbb_run_ff` (maintains live `(prev_pc, ghr)`), and single-call `jit_tbb_run_sampled_memo` (`--timing=sampled+memo`), plus wrong-path fetch stats (`jit-tbb:wrong-path-stats`).
+- **Real measurements (held-out ARM64 SE ELFs, 4-wide ROB64 OOO)**:
+  - `coremark_1m`: OOO `23.89 MIPS` → JIT compiled-timing **`617.16 MIPS` (`25.83×`)**, `cyc_unc=1,117,166` vs `cyc_jit=1,117,166` (**`0`-cycle diff**), `38` BBs, `fb_exits=2`, `CM1M_CRC=0xa5eb`.
+  - `stencil_heldout`: OOO `22.84 MIPS` → JIT compiled-timing **`183.76 MIPS` (`8.05×`)**, `cyc_unc=655,628` vs `cyc_jit=655,628` (**`0`-cycle diff**), `14` BBs, `fb_exits=2`, `STENCIL_CHK=0x1d32`.
+  - `sieve_heldout`: OOO `25.65 MIPS` → JIT compiled-timing **`527.22 MIPS` (`20.55×`)**, `cyc_unc=1,910,815` vs `cyc_jit=1,910,815` (**`0`-cycle diff**), `16` BBs, `fb_exits=2`, `SIEVE_CHK=0x8c4c`.
+  - `--timing=sampled+memo` (`k=40000, u=2000, w=1000`): `coremark_1m` **`637.18 MIPS`** (IPC `1.7307`, vs gem5 O3 `1.809` = `4.33%`), `stencil_heldout` **`255.01 MIPS`** (IPC `2.3342`, vs gem5 O3 `2.356` = `0.93%`), `sieve_heldout` **`547.24 MIPS`** (IPC `0.8566`). Held-out mean MAPE vs same-config gem5 v24.1 O3 = **`2.63%`** (bar `<= 3.5%`).
+  - Default interpreter files (`arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura`): **`0` lines modified** since `90c2ccc`.
+  - `cybrid-systems/aura#6371`: still `OPEN` (updated `2027-01-01T16:43:43Z`); `#76` remains `OPEN`.

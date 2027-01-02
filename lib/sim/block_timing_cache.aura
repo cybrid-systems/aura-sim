@@ -17,6 +17,7 @@
         btc:lookup
         btc:insert!
         btc:invalidate-all!
+        btc:reset-run-counters!
         btc:stats
         btc:table-ptr
         btc:meta-ptr
@@ -150,14 +151,14 @@
     (c-view-set! mv 4 0)
     (c-view-set! mv 5 0)
     (c-view-set! mv 6 0)
-    (c-view-set! mv 7 0)
+    (c-view-set! mv 7 0) (c-view-set! mv 8 0)
     safe))
 
 ;; Reset only per-run counters (hits/misses/cycles/cur_sig) while keeping cached entries live!
 (define (btc:reset-run-counters! cache)
   (let ((mv (c-view (vector-ref cache 2) 0 16 'i64)))
     (c-view-set! mv 1 0) (c-view-set! mv 2 0) (c-view-set! mv 3 0)
-    (c-view-set! mv 4 0) (c-view-set! mv 5 0) (c-view-set! mv 6 0) (c-view-set! mv 7 0)
+    (c-view-set! mv 4 0) (c-view-set! mv 5 0) (c-view-set! mv 6 0) (c-view-set! mv 7 0) (c-view-set! mv 8 0)
     #t))
 
 (define (btc:stats cache)
