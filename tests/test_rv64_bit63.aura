@@ -1,0 +1,126 @@
+;; tests/test_rv64_bit63.aura — exact 64-bit behaviour of the pure-Aura RV64 interpreter,
+;; including register values with bit 63 set (|signed value| >= 2^62), which a single
+;; Aura fixnum cannot hold. Results are checked through rv64:get-x-lo / rv64:get-x-hi.
+;; Also covers MULH/MULHU/MULHSU, DIV/REM overflow, OP-32 / OP-IMM-32 (W) instructions,
+;; SLTU/SLTIU and 64-bit load/store.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/isa_rv64" all:)
+
+(define (mk words)
+  (let* ((mem (mem:make)) (cpu (rv64:make mem)))
+    (let lp ((ws words) (a 4096))
+      (if (pair? ws) (begin (mem:write-u32! mem a (car ws)) (lp (cdr ws) (+ a 4))) #t))
+    (rv64:set-pc! cpu 4096)
+    cpu))
+
+(define (steps! cpu n)
+  (let loop ((i 0)) (if (< i n) (begin (rv64:step! cpu) (loop (+ i 1))) #t)))
+
+(define (assert-x! cpu r lo hi msg)
+  (test:assert-eq lo (rv64:get-x-lo cpu r) (string-append msg " (lo)"))
+  (test:assert-eq hi (rv64:get-x-hi cpu r) (string-append msg " (hi)")))
+
+(test:begin "rv64_bit63")
+
+;; x1 = -1, x6 = 1 << 63 = 0x8000000000000000
+(define *setup* (list 4293918867 66097939))
+
+(test:case "srli-srai-of-all-ones-and-bit63"
+  (lambda ()
+    ;; srli x2,x1,1 ; srai x3,x1,1 ; srli x4,x1,63 ; srai x5,x1,63 ; srli x7,x6,63
+    (let ((cpu (mk (append *setup* (list 1102099 1074844051 66114067 1139856019 66278291)))))
+      (steps! cpu 7)
+      (assert-x! cpu 2 4294967295 2147483647 "srli -1 >> 1 = 0x7fffffffffffffff")
+      (assert-x! cpu 3 4294967295 4294967295 "srai -1 >> 1 = -1")
+      (assert-x! cpu 4 1 0 "srli -1 >> 63 = 1")
+      (assert-x! cpu 5 4294967295 4294967295 "srai -1 >> 63 = -1")
+      (assert-x! cpu 7 1 0 "srli 0x8000000000000000 >> 63 = 1")
+      (test:assert-eq -1 (rv64:get-x cpu 1) "get-x still returns exact signed -1"))))
+
+(test:case "add-sub-overflow-wraps-mod-2^64"
+  (lambda ()
+    ;; add x8,x6,x6 ; sub x9,x0,x6 ; addi x10,x6,-1
+    (let ((cpu (mk (append *setup* (list 6489139 1080034483 4294116627)))))
+      (steps! cpu 5)
+      (assert-x! cpu 6 0 2147483648 "slli -1 << 63 = 0x8000000000000000")
+      (assert-x! cpu 8 0 0 "2^63 + 2^63 wraps to 0")
+      (assert-x! cpu 9 0 2147483648 "0 - 2^63 = 0x8000000000000000")
+      (assert-x! cpu 10 4294967295 2147483647 "2^63 - 1 = 0x7fffffffffffffff"))))
+
+(test:case "mulh-mulhu-mulhsu-known-vectors"
+  (lambda ()
+    ;; mulh x11,x1,x1 ; mulhu x12,x1,x1 ; mulhsu x13,x1,x1 ; mul x14,x1,x1
+    ;; mulh x15,x6,x1 ; mulhsu x16,x6,x1 ; mulhu x17,x6,x6 ; mulh x18,x6,x6
+    (let ((cpu (mk (append *setup* (list 34641331 34649651 34645683 34637619
+                                          34805683 34809907 40057011 40048947)))))
+      (steps! cpu 10)
+      (assert-x! cpu 11 0 0 "mulh(-1,-1) = 0")
+      (assert-x! cpu 12 4294967294 4294967295 "mulhu(2^64-1,2^64-1) = 0xfffffffffffffffe")
+      (assert-x! cpu 13 4294967295 4294967295 "mulhsu(-1,2^64-1) = -1")
+      (assert-x! cpu 14 1 0 "mul(-1,-1) = 1")
+      (assert-x! cpu 15 0 0 "mulh(-2^63,-1) = 0")
+      (assert-x! cpu 16 0 2147483648 "mulhsu(-2^63,2^64-1) = 0x8000000000000000")
+      (assert-x! cpu 17 0 1073741824 "mulhu(2^63,2^63) = 0x4000000000000000")
+      (assert-x! cpu 18 0 1073741824 "mulh(-2^63,-2^63) = 0x4000000000000000"))))
+
+(test:case "div-rem-overflow-and-unsigned-bit63"
+  (lambda ()
+    ;; div x19,x6,x1 ; rem x20,x6,x1 ; divu x21,x1,x6 ; remu x22,x1,x6
+    (let ((cpu (mk (append *setup* (list 34818483 34826803 39901875 39910195)))))
+      (steps! cpu 6)
+      (assert-x! cpu 19 0 2147483648 "div(-2^63,-1) = -2^63 (overflow)")
+      (assert-x! cpu 20 0 0 "rem(-2^63,-1) = 0")
+      (assert-x! cpu 21 1 0 "divu(2^64-1,2^63) = 1")
+      (assert-x! cpu 22 4294967295 2147483647 "remu(2^64-1,2^63) = 2^63-1"))))
+
+(test:case "unsigned-compare-with-bit63"
+  (lambda ()
+    ;; sltu x29,x6,x1 ; sltiu x30,x6,1
+    (let ((cpu (mk (append *setup* (list 1261235 1261331)))))
+      (steps! cpu 4)
+      (assert-x! cpu 29 1 0 "sltu: 2^63 <u 2^64-1")
+      (assert-x! cpu 30 0 0 "sltiu: 2^63 <u 1 is false"))))
+
+(test:case "w-ops-sign-extend-32-bit-results"
+  (lambda ()
+    ;; addiw x23,x1,-1 ; slliw x24,x1,31 ; srliw x25,x1,1 ; sraiw x26,x1,1
+    ;; addw x27,x6,x6 ; subw x28,x0,x1
+    (let ((cpu (mk (append *setup* (list 4293954459 32545819 1105051 1074847003 6491579 1074794043)))))
+      (steps! cpu 8)
+      (assert-x! cpu 23 4294967294 4294967295 "addiw -1 + -1 = -2")
+      (assert-x! cpu 24 2147483648 4294967295 "slliw -1 << 31 = sext32(0x80000000)")
+      (assert-x! cpu 25 2147483647 0 "srliw 0xffffffff >> 1 = 0x7fffffff")
+      (assert-x! cpu 26 4294967295 4294967295 "sraiw -1 >> 1 = -1")
+      (assert-x! cpu 27 0 0 "addw low32(2^63+2^63) = 0")
+      (assert-x! cpu 28 1 0 "subw 0 - (-1) = 1"))))
+
+(test:case "load-store-64-bit-with-bit63"
+  (lambda ()
+    ;; addi x31,x0,1024 ; sd x6,0(x31) ; ld x5,0(x31) ; sd x1,8(x31) ; ld x4,8(x31) ; lw x3,8(x31)? 
+    (let ((cpu (mk (append *setup* (list 1073745811 7319587 1028739 2077731 9417219)))))
+      (steps! cpu 7)
+      (test:assert-eq 1024 (rv64:get-x cpu 31) "base")
+      (let ((mem (vector-ref cpu 1)))
+        (test:assert-eq 0 (mem:read-u32 mem 1024) "sd stored low word of 2^63")
+        (test:assert-eq 2147483648 (mem:read-u32 mem 1028) "sd stored high word of 2^63"))
+      (assert-x! cpu 5 0 2147483648 "ld returns 0x8000000000000000 exactly")
+      (assert-x! cpu 4 4294967295 4294967295 "ld returns all ones exactly"))))
+
+(test:case "w-division-overflow-and-divide-by-zero"
+  (lambda ()
+    ;; lui x2,0x80000 (x2 = 0xffffffff80000000) ; divw x23,x2,x1 ; remw x24,x2,x1
+    ;; divuw x25,x2,x1 ; remuw x26,x2,x1 ; mulw x27,x2,x2 ; divw x28,x2,x0 ; remuw x29,x2,x0
+    (let ((cpu (mk (append *setup* (list 2147483959 34687931 34696251 34692283 34700603 35720635 33639995 33652411)))))
+      (steps! cpu 10)
+      (assert-x! cpu 2 2147483648 4294967295 "lui 0x80000 sign-extends to 0xffffffff80000000")
+      (assert-x! cpu 23 2147483648 4294967295 "divw INT32_MIN / -1 = INT32_MIN (overflow)")
+      (assert-x! cpu 24 0 0 "remw INT32_MIN % -1 = 0")
+      (assert-x! cpu 25 0 0 "divuw 0x80000000 / 0xffffffff = 0")
+      (assert-x! cpu 26 2147483648 4294967295 "remuw 0x80000000 % 0xffffffff = 0x80000000, sign-extended")
+      (assert-x! cpu 27 0 0 "mulw low32(0x80000000*0x80000000) = 0")
+      (assert-x! cpu 28 4294967295 4294967295 "divw by zero = -1")
+      (assert-x! cpu 29 2147483648 4294967295 "remuw by zero = dividend, sign-extended"))))
+
+(test:finish)
