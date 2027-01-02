@@ -49,7 +49,7 @@
 "))
 (assert-true! "coremark_se exact CRC"     (string=? (ooocsub:res-stdout r-cmse) "COREMARK_CRC=0xa745
 "))
-(assert-true! "4-heldout MAPE <= 3.5%"    (<= heldout-mape 3.5))
+(assert-true! "4-heldout MAPE <= 2.4%"    (<= heldout-mape 2.4))
 (assert-true! "6-ELF MAPE < 10.0%"        (< all6-mape 10.0))
 (display "PASS: test_ooo_csub
 ")
