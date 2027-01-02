@@ -10,7 +10,16 @@
         sampler:w
         sampler:max-insts
         sampler:detailed-fraction
-        sampler:plan)
+        sampler:plan
+        sampler:online
+        sampler:online-interval
+        sampler:online-dim
+        sampler:online-threshold
+        sampler:el-sig-make
+        sampler:el-sig-distance
+        sampler:online-lib-make
+        sampler:online-lib-lookup
+        sampler:online-lib-insert!)
 
 (define (sim:sampler-info)
   (list "sampler" "Deterministic SMARTS systematic sampling planner (k, u, w)"))
@@ -60,3 +69,54 @@
                             (cons 'detail     u-n)
                             (cons 'start-inst pos))
                       acc)))))))
+
+;; ── Issue #92: Online Sampling (Pac-Sim style, EL-aware BBV library) ──
+
+;; Construct an online sampler configuration
+;; interval-len: candidate segment length, dim: BBV dimension (<=64), threshold: L1 distance threshold (e.g. 0.15)
+;; u: detailed measurement window on miss, w: functional warmup length on miss
+(define (sampler:online interval-len dim threshold w u . args)
+  (let ((max-insts (if (pair? args) (car args) 20000000)))
+    (if (<= interval-len 0) (error "sampler:online: interval-len must be > 0") #t)
+    (if (or (<= dim 0) (> dim 64)) (error "sampler:online: dim must be in [1, 64]") #t)
+    (if (< threshold 0.0) (error "sampler:online: threshold must be >= 0.0") #t)
+    (vector 'sampler-cfg 'online interval-len u w max-insts dim threshold)))
+
+(define (sampler:online-interval cfg)  (vector-ref cfg 2))
+(define (sampler:online-dim cfg)       (vector-ref cfg 6))
+(define (sampler:online-threshold cfg) (vector-ref cfg 7))
+
+;; Pure-Aura EL-aware BBV signature & online library (used for FS boot & EL0/EL1 mixed traces)
+(define (sampler:el-sig-make el bbv-norm)
+  (vector 'el-sig el bbv-norm))
+
+;; Returns 2.0 (max L1) when exception levels differ, else L1 distance on bbv-norm
+(define (sampler:el-sig-distance sig-a sig-b)
+  (if (not (= (vector-ref sig-a 1) (vector-ref sig-b 1)))
+      2.0
+      (let* ((va  (vector-ref sig-a 2))
+             (vb  (vector-ref sig-b 2))
+             (dim (min (vector-length va) (vector-length vb))))
+        (let lp ((i 0) (acc 0.0))
+          (if (>= i dim) acc
+              (lp (+ i 1) (+ acc (abs (- (vector-ref va i) (vector-ref vb i))))))))))
+
+;; Mutable online library: #(online-lib entries-list)
+;; Each entry: #(el-sig cpi ipc hits)
+(define (sampler:online-lib-make)
+  (vector 'online-lib '()))
+
+(define (sampler:online-lib-lookup lib sig threshold)
+  (let lp ((es (vector-ref lib 1)) (best #f) (bdist (+ threshold 1e-9)))
+    (if (null? es)
+        best
+        (let* ((e (car es))
+               (d (sampler:el-sig-distance sig (vector-ref e 0))))
+          (if (< d bdist)
+              (lp (cdr es) e d)
+              (lp (cdr es) best bdist))))))
+
+(define (sampler:online-lib-insert! lib sig cpi ipc)
+  (let ((entry (vector sig cpi ipc 1)))
+    (vector-set! lib 1 (cons entry (vector-ref lib 1)))
+    entry))

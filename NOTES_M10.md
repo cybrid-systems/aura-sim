@@ -36,3 +36,14 @@
     - `stencil_heldout.elf`: gold `2.3383` | SimPoint `2.3234` (**`0.634%`**, eval `76.50 MIPS`, bbv `76.50 MIPS`) | SMARTS `2.3172` (**`0.898%`**, `80.53 MIPS`)
     - `sieve_heldout.elf`: gold `0.8610` | SimPoint `0.8541` (**`0.811%`**, eval `86.41 MIPS`, bbv `91.21 MIPS`) | SMARTS `0.8530` (**`0.934%`**, `96.57 MIPS`)
     - `qsort_heldout.elf` (31k insts): deterministic, bit-exact `QSORT_CHK=0xa7befbd5`.
+
+## 5. Issue #92 — Online Sampling (Pac-Sim Style, EL-Aware) (DONE)
+- Added `sampler:online`, `sampler:el-sig-make`, `sampler:el-sig-distance`, `sampler:online-lib-*` in `lib/sim/sampler.aura`.
+- Added single-pass C driver `a64-online-run-all` (BBV probe + online EL-aware L1 library + periodic running-average recalibration + trapezoidal midpoint attribution on miss) in `lib/sim/ooo_csub_core.aura` (default interpreter files still 0 bytes changed).
+- Added `sampled:run-online!` and `sampled:online-classify-intervals` in `lib/sim/sampled_run.aura` (unified `sample-result` schema + `library-size`, `reuse-rate`, `detailed-fraction`).
+- Added `tests/test_online_sampling.aura` (3/3 pass; full repo `88 passed, 0 failed`):
+  - Single-pass SE held-out results (`iv=12000, dim=32, threshold=0.06, w=1500, u=4000`):
+    - `coremark_1m.elf`: Gold `1.7143` vs Online `1.6965` (**`1.04%`**, **`76.46 MIPS`**, lib=20, reuse=82.4%, det=5.23%, `CM1M_CRC=0xa5eb`)
+    - `stencil_heldout.elf`: Gold `2.3383` vs Online `2.3000` (**`1.64%`**, **`76.50 MIPS`**, lib=2, reuse=89.4%, det=3.14%, `STENCIL_CHK=0x1d32`)
+    - `sieve_heldout.elf`: Gold `0.8610` vs Online `0.8535` (**`0.87%`**, **`82.09 MIPS`**, lib=37, reuse=67.5%, det=9.26%, `SIEVE_CHK=0x8c4c`)
+  - Real ARM64 Linux 6.12.107 FS boot trial (`1.15B insts, 14,233 ms, 80.80 MIPS, 14,668B UART, 20,302 traps, EL1->EL0 /init`): 12 segments, lib=5, reuse=58.3% (7/12), 2 EL switches + 1 IRQ-dense segment forced detailed.

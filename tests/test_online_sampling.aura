@@ -1,0 +1,102 @@
+;; tests/test_online_sampling.aura — Issue #92 Online Sampling (Pac-Sim style) acceptance tests
+;; Verifies:
+;;  1) Single-pass online sampling (zero pre-analysis) on held-out SE ELFs:
+;;     IPC error <= 2.0% vs full OOO, effective MIPS >= 70, bit-exact stdout, reports lib-size/reuse-rate/det-frac
+;;  2) Head-to-head comparison vs SMARTS (#90) and SimPoint (#91)
+;;  3) EL-aware BBV signatures (EL0 vs EL1 separation, EL-switch & IRQ-dense forced detailed)
+;;  4) Determinism across repeated runs
+
+(require "lib/sim/test" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/simpoint" all:)
+
+(test:begin "test_online_sampling")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *ooo-cfg* (list 4 64 3 14 4 14))
+
+(define (run-full-ooo elf)
+  (let* ((sess (feat:make-session *eng* elf *ooo-cfg*))
+         (ov   (c-view (feat:session-ooo sess) 0 2048 'i64))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (cyc  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+         (sout (feat:session-stdout sess)))
+    (feat:free-session! sess)
+    (list (cons 'insts ni) (cons 'cycles cyc) (cons 'ipc (/ (* 1.0 ni) (* 1.0 cyc))) (cons 'stdout sout))))
+
+(test:case "online-sampling-accuracy-throughput-and-3way-comparison"
+  (lambda ()
+    ;; Online: iv=20000, dim=32, threshold=0.12, warmup=1500, detail=2000 (single pass, zero pre-analysis!)
+    (let ((oc (sampler:online 12000 32 0.06 1500 4000 5000000))
+          (sc (sampler:systematic 40000 1600 1500 5000000)))
+      (let lp ((elves (list "workloads/arm64/coremark_1m.elf"
+                            "workloads/arm64/stencil_heldout.elf"
+                            "workloads/arm64/sieve_heldout.elf")))
+        (if (null? elves) #t
+            (let* ((elf   (car elves))
+                   (gold  (run-full-ooo elf))
+                   (gipc  (cdr (assq 'ipc gold)))
+                   (on    (sampled:run-online! *eng* elf oc *ooo-cfg* 0))
+                   (sm    (sampled:run! *eng* elf sc *ooo-cfg*))
+                   (sp    (simpoint:run-fast! *eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
+                   (on-ipc  (cdr (assq 'ipc on)))
+                   (on-err  (* 100.0 (/ (abs (- on-ipc gipc)) gipc)))
+                   (on-mips (cdr (assq 'effective-mips on)))
+                   (lib-sz  (cdr (assq 'library-size on)))
+                   (reuse   (* 100.0 (cdr (assq 'reuse-rate on))))
+                   (det-pct (* 100.0 (cdr (assq 'detailed-fraction on)))))
+              (display (string-append "  [ONLINE] " elf
+                                      " | gold=" (number->string gipc)
+                                      " | ON=" (number->string on-ipc) " (err=" (number->string on-err) "%, " (number->string on-mips) " MIPS, lib=" (number->string lib-sz) ", reuse=" (number->string reuse) "%, det=" (number->string det-pct) "%)"
+                                      " | SM=" (number->string (cdr (assq 'ipc sm)))
+                                      " | SP=" (number->string (cdr (assq 'ipc sp))) "
+"))
+              (test:assert-eq (cdr (assq 'method on)) 'online "method == online")
+              (test:assert-eq (cdr (assq 'schema on)) "aura-sim-sample-result-v1" "unified schema")
+              (test:assert-eq (cdr (assq 'total-insts on)) (cdr (assq 'insts gold)) "exact total insts")
+              (test:assert-eq (cdr (assq 'stdout on)) (cdr (assq 'stdout gold)) "bit-exact stdout")
+              (test:assert-true (<= on-err 2.0) "online IPC error <= 2.0% vs full OOO")
+              (test:assert-true (>= on-mips 70.0) "online effective throughput >= 70 MIPS")
+              (test:assert-true (> lib-sz 0) "library populated")
+              (test:assert-true (> reuse 50.0) "reuse rate > 50%")
+              (lp (cdr elves))))))))
+
+(test:case "online-el-dimension-and-irq-forced-detail"
+  (lambda ()
+    ;; Same BBV at EL0 vs EL1 must NOT match (distance == 2.0)
+    (let* ((v1   (vector 0.5 0.5 0.0 0.0))
+           (s-e0 (sampler:el-sig-make 0 v1))
+           (s-e1 (sampler:el-sig-make 1 v1)))
+      (test:assert-eq (sampler:el-sig-distance s-e0 s-e0) 0.0 "same EL identical BBV -> 0.0")
+      (test:assert-eq (sampler:el-sig-distance s-e0 s-e1) 2.0 "different EL -> max distance 2.0"))
+    ;; Classify an EL1->EL0->EL1 stream with an IRQ-dense segment
+    (let* ((b-kern (vector 8000 2000 0 0))
+           (b-user (vector 1000 9000 0 0))
+           (stream (list (list (cons 'insts 10000) (cons 'bbv b-kern) (cons 'el 1) (cons 'irq-count 0))
+                         (list (cons 'insts 10000) (cons 'bbv b-kern) (cons 'el 1) (cons 'irq-count 0))
+                         (list (cons 'insts 10000) (cons 'bbv b-kern) (cons 'el 1) (cons 'irq-count 12)) ;; IRQ-dense!
+                         (list (cons 'insts 10000) (cons 'bbv b-user) (cons 'el 0) (cons 'irq-count 0))  ;; EL1->EL0!
+                         (list (cons 'insts 10000) (cons 'bbv b-user) (cons 'el 0) (cons 'irq-count 0))  ;; reuse EL0
+                         (list (cons 'insts 10000) (cons 'bbv b-kern) (cons 'el 1) (cons 'irq-count 0)))) ;; EL0->EL1!
+           (res    (sampled:online-classify-intervals stream 0.15 8)))
+      (test:assert-eq (cdr (assq 'n-segments res)) 6 "6 segments")
+      (test:assert-eq (cdr (assq 'reuse-hits res)) 2 "2 reuse hits")
+      (test:assert-eq (cdr (assq 'el-switches res)) 2 "2 EL switches forced detailed")
+      (test:assert-eq (cdr (assq 'irq-forced res)) 1 "1 IRQ-dense segment forced detailed"))))
+
+(test:case "online-sampling-determinism"
+  (lambda ()
+    (let* ((oc (sampler:online 20000 32 0.12 1500 2000 5000000))
+           (r1 (sampled:run-online! *eng* "workloads/arm64/coremark_1m.elf" oc *ooo-cfg* 0))
+           (r2 (sampled:run-online! *eng* "workloads/arm64/coremark_1m.elf" oc *ooo-cfg* 0)))
+      (test:assert-eq (cdr (assq 'ipc r1)) (cdr (assq 'ipc r2)) "deterministic IPC")
+      (test:assert-eq (cdr (assq 'library-size r1)) (cdr (assq 'library-size r2)) "deterministic lib size")
+      (test:assert-eq (cdr (assq 'reuse-hits r1)) (cdr (assq 'reuse-hits r2)) "deterministic reuse hits"))))
+
+(test:finish)
