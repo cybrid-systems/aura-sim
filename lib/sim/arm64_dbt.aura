@@ -115,49 +115,187 @@
 "
     "(c-extern a64-dbt-sysreg-read ((Ptr (Array Int 128)) (Ptr (Array Int 1024)) Int) -> Int)
 "
-    "(c-extern a64-dbt-mul64-lo ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
-"
-    "(c-extern a64-dbt-mulhu64 ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
-"
-    "(c-extern a64-dbt-srl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
-"
-    "(c-extern a64-dbt-shl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
-"
-    "(c-extern a64-dbt-shift-val ((Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
-"
     "(c-sig a64-dbt-cond-holds (Int Int) -> Int)
 "
     "(define (a64-dbt-cond-holds pstate cc)
 "
-    "  (let* ((nzcv (shift-right pstate 28)) (n (bitwise-and (shift-right nzcv 3) 1)) (z (bitwise-and (shift-right nzcv 2) 1)) (c (bitwise-and (shift-right nzcv 1) 1)) (v (bitwise-and nzcv 1))
+    "  (let* ((nzcv (shift-right pstate 28))
 "
-    "         (base (cond ((< cc 2) z) ((< cc 4) c) ((< cc 6) n) ((< cc 8) v) ((< cc 10) (if (and (= c 1) (= z 0)) 1 0)) ((< cc 12) (if (= n v) 1 0)) ((< cc 14) (if (and (= z 0) (= n v)) 1 0)) (else 1))))
+    "         (n (bitwise-and (shift-right nzcv 3) 1))
+"
+    "         (z (bitwise-and (shift-right nzcv 2) 1))
+"
+    "         (c (bitwise-and (shift-right nzcv 1) 1))
+"
+    "         (v (bitwise-and nzcv 1))
+"
+    "         (base (cond ((< cc 2) z) ((< cc 4) c) ((< cc 6) n) ((< cc 8) v)
+"
+    "                     ((< cc 10) (if (and (= c 1) (= z 0)) 1 0))
+"
+    "                     ((< cc 12) (if (= n v) 1 0))
+"
+    "                     ((< cc 14) (if (and (= z 0) (= n v)) 1 0))
+"
+    "                     (else 1))))
 "
     "    (if (and (= (bitwise-and cc 1) 1) (< cc 14)) (- 1 base) base)))
+"
+    "(c-sig a64-dbt-mul64-lo ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-mul64-lo gs alo ahi blo bhi)
+"
+    "  (let* ((a0 (bitwise-and alo 65535)) (a1 (shift-right alo 16))
+"
+    "         (b0 (bitwise-and blo 65535)) (b1 (shift-right blo 16))
+"
+    "         (p00 (* a0 b0)) (p01 (* a0 b1)) (p10 (* a1 b0)) (p11 (* a1 b1))
+"
+    "         (mid (+ (+ (shift-right p00 16) (bitwise-and p01 65535)) (bitwise-and p10 65535)))
+"
+    "         (rlo (bitwise-ior (bitwise-and p00 65535) (shift-left (bitwise-and mid 65535) 16)))
+"
+    "         (cry (+ (+ (shift-right mid 16) (shift-right p01 16)) (shift-right p10 16)))
+"
+    "         (lo-hi (bitwise-and (+ p11 cry) 4294967295))
+"
+    "         (x1 (bitwise-and (+ (* a0 (bitwise-and bhi 65535)) (bitwise-and (shift-left (+ (* a0 (shift-right bhi 16)) (* a1 (bitwise-and bhi 65535))) 16) 4294967295)) 4294967295))
+"
+    "         (x2 (bitwise-and (+ (* (bitwise-and ahi 65535) b0) (bitwise-and (shift-left (+ (* (bitwise-and ahi 65535) b1) (* (shift-right ahi 16) b0)) 16) 4294967295)) 4294967295)))
+"
+    "    (aset! gs 81 (bitwise-and (+ (+ lo-hi x1) x2) 4294967295)) rlo))
+"
+    "(c-sig a64-dbt-mulhu64 ((Ptr (Array Int 128)) Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-mulhu64 gs alo ahi blo bhi)
+"
+    "  (let* ((a0 (bitwise-and alo 65535)) (a1 (shift-right alo 16)) (a2 (bitwise-and ahi 65535)) (a3 (shift-right ahi 16))
+"
+    "         (b0 (bitwise-and blo 65535)) (b1 (shift-right blo 16)) (b2 (bitwise-and bhi 65535)) (b3 (shift-right bhi 16))
+"
+    "         (s0 (* a0 b0)) (c1 (shift-right s0 16))
+"
+    "         (s1 (+ c1 (+ (* a0 b1) (* a1 b0)))) (c2 (shift-right s1 16))
+"
+    "         (s2 (+ c2 (+ (+ (* a0 b2) (* a1 b1)) (* a2 b0)))) (c3 (shift-right s2 16))
+"
+    "         (s3 (+ c3 (+ (+ (+ (* a0 b3) (* a1 b2)) (* a2 b1)) (* a3 b0)))) (c4 (shift-right s3 16))
+"
+    "         (s4 (+ c4 (+ (+ (* a1 b3) (* a2 b2)) (* a3 b1)))) (r4 (bitwise-and s4 65535)) (c5 (shift-right s4 16))
+"
+    "         (s5 (+ c5 (+ (* a2 b3) (* a3 b2)))) (r5 (bitwise-and s5 65535)) (c6 (shift-right s5 16))
+"
+    "         (s6 (+ c6 (* a3 b3))) (r6 (bitwise-and s6 65535)) (r7 (bitwise-and (shift-right s6 16) 65535)))
+"
+    "    (aset! gs 81 (bitwise-ior r6 (shift-left r7 16))) (bitwise-ior r4 (shift-left r5 16))))
+"
+    "(c-sig d-u32 (Int) -> Int)
+"
+    "(define (d-u32 v) (bitwise-and v 4294967295))
+"
+    "(c-sig a64-dbt-srl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
+"
+    "(define (a64-dbt-srl64 gs lo hi sh)
+"
+    "  (let ((s (bitwise-and sh 63)))
+"
+    "    (if (= s 0) (begin (aset! gs 81 hi) lo)
+"
+    "        (if (< s 32)
+"
+    "            (let ((m (- (shift-left 1 s) 1))) (aset! gs 81 (shift-right hi s)) (bitwise-ior (shift-right lo s) (shift-left (bitwise-and hi m) (- 32 s))))
+"
+    "            (begin (aset! gs 81 0) (shift-right hi (- s 32)))))))
+"
+    "(c-sig a64-dbt-shl64 ((Ptr (Array Int 128)) Int Int Int) -> Int)
+"
+    "(define (a64-dbt-shl64 gs lo hi sh)
+"
+    "  (let ((s (bitwise-and sh 63)))
+"
+    "    (if (= s 0) (begin (aset! gs 81 hi) lo)
+"
+    "        (if (< s 32)
+"
+    "            (let ((m (- (shift-left 1 (- 32 s)) 1))) (aset! gs 81 (bitwise-ior (shift-left (bitwise-and hi m) s) (shift-right lo (- 32 s)))) (shift-left (bitwise-and lo m) s))
+"
+    "            (let* ((s2 (- s 32)) (m (- (shift-left 1 (- 32 s2)) 1))) (aset! gs 81 (shift-left (bitwise-and lo m) s2)) 0)))))
+"
+    "(c-sig a64-dbt-shift-val ((Ptr (Array Int 128)) Int Int Int Int Int) -> Int)
+"
+    "(define (a64-dbt-shift-val gs sf lo hi st sh)
+"
+    "  (let ((vlo (bitwise-and lo 4294967295)) (vhi (if (= sf 1) (bitwise-and hi 4294967295) 0)) (s (if (= sf 1) (bitwise-and sh 63) (bitwise-and sh 31))))
+"
+    "    (cond ((= s 0) (aset! gs 81 vhi) vlo)
+"
+    "          ((= st 0) (if (= sf 1) (a64-dbt-shl64 gs vlo vhi s) (begin (aset! gs 81 0) (bitwise-and (shift-left vlo s) 4294967295))))
+"
+    "          ((= st 1) (if (= sf 1) (a64-dbt-srl64 gs vlo vhi s) (begin (aset! gs 81 0) (shift-right vlo s))))
+"
+    "          ((= st 2) (if (= sf 1)
+"
+    "                        (let ((neg (>= vhi 2147483648)))
+"
+    "                          (if (< s 32)
+"
+    "                              (let ((nh (bitwise-ior (shift-right vhi s) (if neg (bitwise-and (shift-left 4294967295 (- 32 s)) 4294967295) 0)))
+"
+    "                                    (nl (bitwise-and (bitwise-ior (shift-right vlo s) (shift-left vhi (- 32 s))) 4294967295)))
+"
+    "                                (aset! gs 81 nh) nl)
+"
+    "                              (let ((nl (bitwise-ior (shift-right vhi (- s 32)) (if neg (bitwise-and (shift-left 4294967295 (- 64 s)) 4294967295) 0))))
+"
+    "                                (aset! gs 81 (if neg 4294967295 0)) nl)))
+"
+    "                        (begin (aset! gs 81 0) (bitwise-ior (shift-right vlo s) (if (>= vlo 2147483648) (bitwise-and (shift-left 4294967295 (- 32 s)) 4294967295) 0)))))
+"
+    "          (else (if (= sf 1)
+"
+    "                    (let* ((rl (a64-dbt-srl64 gs vlo vhi s)) (rh (aref gs 81)) (ll (a64-dbt-shl64 gs vlo vhi (- 64 s))) (lh (aref gs 81)))
+"
+    "                      (aset! gs 81 (bitwise-ior rh lh)) (bitwise-ior rl ll))
+"
+    "                    (begin (aset! gs 81 0) (bitwise-and (bitwise-ior (shift-right vlo s) (shift-left vlo (- 32 s))) 4294967295)))))))
 "
     "(c-sig a64-dbt-addsub-flags ((Ptr (Array Int 128)) Int Int Int Int Int Int Int Int) -> Int)
 "
     "(define (a64-dbt-addsub-flags gs sf alo ahi blo bhi is-sub cin set-f)
 "
-    "  (let* ((a0 (bitwise-and alo 4294967295)) (a1 (if (= sf 1) (bitwise-and ahi 4294967295) 0))
+    "  (let* ((al (bitwise-and alo 4294967295)) (ah (if (= sf 1) (bitwise-and ahi 4294967295) 0))
 "
-    "         (b0 (bitwise-and (if (= is-sub 1) (bitwise-xor blo 4294967295) blo) 4294967295))
+    "         (bl0 (bitwise-and blo 4294967295)) (bh0 (if (= sf 1) (bitwise-and bhi 4294967295) 0))
 "
-    "         (b1 (if (= sf 1) (bitwise-and (if (= is-sub 1) (bitwise-xor bhi 4294967295) bhi) 4294967295) 0))
+    "         (bl (if (= is-sub 1) (bitwise-xor bl0 4294967295) bl0)) (bh (if (= is-sub 1) (if (= sf 1) (bitwise-xor bh0 4294967295) 0) bh0))
 "
-    "         (s0 (+ (+ a0 b0) cin)) (r0 (bitwise-and s0 4294967295)) (c0 (shift-right s0 32)))
+    "         (sl (+ (+ al bl) cin)) (rlo (bitwise-and sl 4294967295)) (c0 (shift-right sl 32)))
 "
-    "    (if (= sf 0)
+    "    (if (= sf 1)
 "
-    "        (begin (if (= set-f 1) (let* ((nf (if (>= r0 2147483648) 1 0)) (zf (if (= r0 0) 1 0)) (sa (if (>= a0 2147483648) 1 0)) (sb (if (>= b0 2147483648) 1 0)) (vf (if (and (= sa sb) (not (= sa nf))) 1 0))) (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (+ (+ (+ (* nf 8) (* zf 4)) (* c0 2)) vf) 28)))) 0) (aset! gs 81 0) r0)
+    "        (let* ((sh (+ (+ ah bh) c0)) (rhi (bitwise-and sh 4294967295)) (cf (shift-right sh 32)))
 "
-    "        (let* ((s1 (+ (+ a1 b1) c0)) (r1 (bitwise-and s1 4294967295)) (c1 (shift-right s1 32)))
+    "          (if (= set-f 1)
 "
-    "          (if (= set-f 1) (let* ((nf (if (>= r1 2147483648) 1 0)) (zf (if (and (= r0 0) (= r1 0)) 1 0)) (sa (if (>= a1 2147483648) 1 0)) (sb (if (>= b1 2147483648) 1 0)) (vf (if (and (= sa sb) (not (= sa nf))) 1 0))) (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (+ (+ (+ (* nf 8) (* zf 4)) (* c1 2)) vf) 28)))) 0) (aset! gs 81 r1) r0))))
+    "              (let* ((nf (if (>= rhi 2147483648) 8 0)) (zf (if (and (= rlo 0) (= rhi 0)) 4 0))
 "
-    "(c-sig d-u32 (Int) -> Int)
+    "                     (vf (if (>= (bitwise-and (bitwise-and (bitwise-xor ah rhi) (bitwise-xor bh rhi)) 2147483648) 2147483648) 1 0)))
 "
-    "(define (d-u32 v) (bitwise-and v 4294967295))
+    "                (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior (shift-left cf 1) vf)) 28))) 0) 0)
+"
+    "          (aset! gs 81 rhi) rlo)
+"
+    "        (begin
+"
+    "          (if (= set-f 1)
+"
+    "              (let* ((nf (if (>= rlo 2147483648) 8 0)) (zf (if (= rlo 0) 4 0))
+"
+    "                     (vf (if (>= (bitwise-and (bitwise-and (bitwise-xor al rlo) (bitwise-xor bl rlo)) 2147483648) 2147483648) 1 0)))
+"
+    "                (aset! gs 33 (bitwise-ior (bitwise-and (aref gs 33) 268435455) (shift-left (bitwise-ior (bitwise-ior nf zf) (bitwise-ior (shift-left c0 1) vf)) 28))) 0) 0)
+"
+    "          (aset! gs 81 0) rlo))))
 "
     "(c-sig d-r32 ((Ptr Ram256) Int) -> Int)
 "
@@ -1051,7 +1189,7 @@
                               (if (null? ws) hw (wlp (cdr ws) (arm64dbt:hash-step hw (car ws)))))))
                    (lp (cdr es) h2)))))
          (hstr      (arm64dbt:n->s hval))
-         (cached-o  (string-append "/tmp/aura-sim-dbt-cache/arm64_v22_b" (arm64dbt:n->s bidx) "_" hstr ".o"))
+         (cached-o  (string-append "/tmp/aura-sim-dbt-cache/arm64_v24_b" (arm64dbt:n->s bidx) "_" hstr ".o"))
          (has-cache (= (shell (string-append "test -f '" cached-o "'")) 0)))
     (if has-cache
         (begin

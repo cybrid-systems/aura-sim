@@ -159,7 +159,7 @@
     (if dbt?
         (begin
           (set-meta ram 0 2)    ;; dbt_enabled = 2 (MMU-on steady-state profiling)
-          (set-meta ram 1 4096) ;; hot_threshold = 65536 hits
+          (set-meta ram 1 2048) ;; hot_threshold = 65536 hits
           (set-meta ram 2 32))  ;; batch_size = 32 hot guest blocks
         (set-meta ram 0 0))
     (let ((gv (c-view gs 0 128 'i64))
@@ -234,7 +234,13 @@
         (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
         (vector 'arm64fs-result executed ms mips pc-lo pc-hi halted bad-pc bad-inst traps el0 sctlr out compile-ms dbt-insts dbt-blocks)))))
 
+(define (arm64fs:dbt-enabled?)
+  (let ((v (getenv "AURA_SIM_DBT"))) (and v (string=? v "1"))))
+
 (define (arm64fs:boot-real! eng img-path dtb-path initrd-path max-insts)
+  (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts (arm64fs:dbt-enabled?)))
+
+(define (arm64fs:boot-real-dbt! eng img-path dtb-path initrd-path max-insts)
   (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts #t))
 
 (define (arm64fs:boot-real-interp! eng img-path dtb-path initrd-path max-insts)
@@ -265,6 +271,63 @@
         (let ((res (vector 'arm64fs-result executed ms mips (c-view-ref gv 32) 0 (c-view-ref gv 35) (c-view-ref gv 40) (c-view-ref gv 41) (c-view-ref gv 39) (c-view-ref gv 38) (c-view-ref gv 93) out 0 0 0)))
           (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
           res)))))
+
+
+(define (arm64fs:boot-raw-program-dbt! eng words max-insts)
+  (let* ((run-batch (vector-ref eng 3))
+         (c-memset  (vector-ref eng 8))
+         (get-meta  (vector-ref eng 12))
+         (set-meta  (vector-ref eng 13))
+         (get-bgen  (vector-ref eng 14))
+         (reg-blk   (vector-ref eng 21))
+         (dbt-st    (arm64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)))
+         (seen-tbl  (make-hash-table))
+         (ram-bytes 274000000)
+         (ram       (c-alloc ram-bytes))
+         (uart      (c-alloc 65536))
+         (gs        (c-alloc (* 128 8)))
+         (sysr      (c-alloc (* 1024 8))))
+    (c-memset ram 0 ram-bytes) (c-memset uart 0 65536) (c-memset gs 0 (* 128 8)) (c-memset sysr 0 (* 1024 8))
+    (let ((rv (c-view ram 0 (length words) 'u32)))
+      (let lp ((i 0) (ws words))
+        (if (null? ws) #t (begin (c-view-set! rv i (car ws)) (lp (+ i 1) (cdr ws))))))
+    (let ((gv (c-view gs 0 128 'i64)))
+      (c-view-set! gv 32 1073741824)
+      (c-view-set! gv 33 965)
+      (set-meta ram 0 1) (set-meta ram 1 2) (set-meta ram 2 1)
+      (let* ((t0 (current-time-ms))
+             (executed
+               (let bloop ((run-fn run-batch) (tot 0))
+                 (if (or (>= tot max-insts) (not (= (c-view-ref gv 35) 0)))
+                     tot
+                     (let* ((n    (run-fn ram uart gs sysr (- max-insts tot)))
+                            (ntot (+ tot n)))
+                       (if (and (> n 0) (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 2))
+                           (let* ((ql      (get-meta ram 3))
+                                  (entries (arm64fs:harvest-hot-batch eng ram gs ql seen-tbl)))
+                             (set-meta ram 3 0) (set-meta ram 4 0)
+                             (if (null? entries)
+                                 (bloop run-fn ntot)
+                                 (let* ((res     (arm64dbt:compile-batch! dbt-st entries))
+                                        (bidx    (car res))
+                                        (new-fn  (arm64dbt:link-engine! dbt-st))
+                                        (bgen    (get-bgen ram))
+                                        (base-id (+ (* bidx 64) 1)))
+                                   (let rlp ((es entries) (i 0))
+                                     (if (null? es) #t
+                                         (let* ((e (car es)) (pa (vector-ref e 0)) (el (vector-ref e 1)) (jid (+ base-id i)))
+                                           (reg-blk ram pa el jid bgen)
+                                           (rlp (cdr es) (+ i 1)))))
+                                   (bloop new-fn ntot))))
+                           ntot)))))
+             (t1   (current-time-ms))
+             (ms   (let ((d (- t1 t0))) (if (> d 0) d 1)))
+             (mips (/ (/ executed 1000.0) ms))
+             (ulen (c-view-ref gv 36))
+             (out  (arm64fs:read-uart-str uart ulen))
+             (res  (vector 'arm64fs-result executed ms mips (c-view-ref gv 32) 0 (c-view-ref gv 35) (c-view-ref gv 40) (c-view-ref gv 41) (c-view-ref gv 39) (c-view-ref gv 38) (c-view-ref gv 93) out (arm64dbt:state-compile-ms dbt-st) (get-meta ram 5) (arm64dbt:state-blocks dbt-st))))
+        (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
+        res))))
 
 (define (arm64fs:res-insts r)      (vector-ref r 1))
 (define (arm64fs:res-ms r)         (vector-ref r 2))

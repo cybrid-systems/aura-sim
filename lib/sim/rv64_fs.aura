@@ -141,7 +141,13 @@
 (define (rv64fs:boot-real! eng fw-path img-path dtb-path max-insts)
   (rv64fs:boot-real-initrd! eng fw-path img-path dtb-path "" max-insts))
 
+(define (rv64fs:dbt-enabled?)
+  (let ((v (getenv "AURA_SIM_DBT"))) (and v (string=? v "1"))))
+
 (define (rv64fs:boot-real-initrd! eng fw-path img-path dtb-path initrd-path max-insts)
+  (rv64fs:boot-real-initrd-core! eng fw-path img-path dtb-path initrd-path max-insts (rv64fs:dbt-enabled?)))
+
+(define (rv64fs:boot-real-initrd-dbt! eng fw-path img-path dtb-path initrd-path max-insts)
   (rv64fs:boot-real-initrd-core! eng fw-path img-path dtb-path initrd-path max-insts #t))
 
 (define (rv64fs:boot-real-initrd-interp! eng fw-path img-path dtb-path initrd-path max-insts)

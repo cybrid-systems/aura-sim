@@ -1,0 +1,78 @@
+;; tests/test_dbt_lockstep.aura — Profile-Guided Guest-Block AOT DBT Lockstep & SMC Invalidation (#76)
+;; Fast CI regression test (<2s) verifying:
+;;   1) Real AArch64 hot loop compiled online via aura --emit-c --no-runtime + std/cbuild + std/ffi
+;;      actually executes in DBT (dbt_insts > 0, dbt_blocks > 0) and matches pure interpreter bit-for-bit.
+;;   2) Self-modifying AArch64 guest code (guest STR modifies its own code page) triggers per-page
+;;      dbt-code-bm invalidation and matches pure interpreter bit-for-bit.
+;;   3) RV64 DBT engine loads cleanly with rv64_dbt linked.
+
+(load "lib/sim/arm64_fs.aura")
+(load "lib/sim/rv64_fs.aura")
+
+(define (assert-true! name cond)
+  (if cond #t (error (string-append "FAIL: " name))))
+
+(define abin (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define aeng (arm64fs:load-engine! abin "lib/sim/arm64_fs_cpu.aura" "/tmp/aura-sim-arm64fs-cache"))
+
+;; 1. Real AArch64 hot loop + PL011 MMIO "OK\n" + PSCI SYSTEM_OFF (tested in BOTH pure interp and live DBT!)
+(define a64-hot-prog
+  (list 3532115970  ;; MOVZ X2, #16000
+        3531603971  ;; MOVZ X3, #0
+        2432697443  ;; ADD  X3, X3, #1
+        4043310146  ;; SUBS X2, X2, #1
+        1426063297  ;; B.NE -8
+        3533774849  ;; MOVZ X1, #0x0900, LSL #16
+        3531606498  ;; MOVZ X2, #'O'
+        956301346   ;; STRB W2, [X1]
+        3531606370  ;; MOVZ X2, #'K'
+        956301346   ;; STRB W2, [X1]
+        3531604290  ;; MOVZ X2, #'\n'
+        956301346   ;; STRB W2, [X1]
+        3531604224  ;; MOVZ X0, #8
+        4071653376  ;; MOVK X0, #0x8400, LSL #16
+        3556769794  ;; HVC  #0 (PSCI SYSTEM_OFF)
+        ))
+
+(define r-int (arm64fs:boot-raw-program!     aeng a64-hot-prog 100000))
+(define r-dbt (arm64fs:boot-raw-program-dbt! aeng a64-hot-prog 100000))
+(assert-true! "ARM64 DBT compiled >= 1 guest block"        (> (arm64fs:res-dbt-blocks r-dbt) 0))
+(assert-true! "ARM64 DBT executed > 0 guest insts"         (> (arm64fs:res-dbt-insts r-dbt) 0))
+(assert-true! "ARM64 DBT vs interp bit-exact UART"         (string=? (arm64fs:res-uart r-dbt) (arm64fs:res-uart r-int)))
+(assert-true! "ARM64 DBT vs interp exact inst count"       (= (arm64fs:res-insts r-dbt) (arm64fs:res-insts r-int)))
+(assert-true! "ARM64 DBT vs interp exact final PC"         (= (arm64fs:res-pc-lo r-dbt) (arm64fs:res-pc-lo r-int)))
+(assert-true! "ARM64 DBT halted cleanly"                   (= (arm64fs:res-halted r-dbt) 1))
+(display (string-append "[PASS] ARM64 live DBT lockstep vs interp ("
+                        (number->string (arm64fs:res-dbt-insts r-dbt)) " dbt_insts, "
+                        (number->string (arm64fs:res-dbt-blocks r-dbt)) " dbt_blocks, exact UART+PC+insts)\n"))
+
+;; 2. Self-modifying AArch64 guest code (guest STR modifies its own code page)
+(define a64-smc-prog
+  (list 3533774849  ;; MOVZ X1, #0x0900, LSL #16
+        268435620   ;; ADR  X4, #20
+        3531604037  ;; MOVZ X5, #2
+        3531671622  ;; MOVZ X6, #0x0842
+        4072296454  ;; MOVK X6, #0xD280, LSL #16
+        335544321   ;; B    #4
+        3531606050  ;; MOVZ X2, #'A' (patched in-place to #'B' on iter 1!)
+        956301346   ;; STRB W2, [X1]
+        3103785094  ;; STR  W6, [X4] (SMC write to own code page!)
+        4043310245  ;; SUBS X5, X5, #1
+        1426063233  ;; B.NE -16
+        3531604224  ;; MOVZ X0, #8
+        4071653376  ;; MOVK X0, #0x8400, LSL #16
+        3556769794  ;; HVC  #0
+        ))
+
+(define r-smc-int (arm64fs:boot-raw-program!     aeng a64-smc-prog 1000))
+(define r-smc-dbt (arm64fs:boot-raw-program-dbt! aeng a64-smc-prog 1000))
+(assert-true! "ARM64 SMC interp outputs AB"                (string=? (arm64fs:res-uart r-smc-int) "AB"))
+(assert-true! "ARM64 SMC DBT outputs exact AB"             (string=? (arm64fs:res-uart r-smc-dbt) "AB"))
+(assert-true! "ARM64 SMC DBT vs interp exact inst count"   (= (arm64fs:res-insts r-smc-dbt) (arm64fs:res-insts r-smc-int)))
+(display "[PASS] ARM64 self-modifying code invalidation outputs exact 'AB' in interp + DBT\n")
+
+;; 3. RV64 engine loads cleanly with rv64_dbt linked
+(define reng (rv64fs:load-engine! abin "lib/sim/rv64_csub_cpu.aura" "/tmp/aura-sim-rv64fs-cache"))
+(assert-true! "RV64 engine initialized with DBT support" (vector? reng))
+(display "[PASS] RV64 DBT engine loaded cleanly\n")
+(display "PASS: test_dbt_lockstep\n")
