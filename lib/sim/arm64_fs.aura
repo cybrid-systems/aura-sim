@@ -37,7 +37,7 @@
           (error "arm64fs: aura --emit-c --no-runtime failed on arm64_fs_cpu.aura")
           #t))
     (let* ((c-src (read-file tmp-c))
-           (obj   (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fPIC -I'" cache-dir "'")))
+           (obj   (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
            (so    (cbuild-link! (list obj) 'so))
            (lib   (c-load so))
            (libc  (c-load "libc.so.6")))
