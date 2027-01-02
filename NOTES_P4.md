@@ -95,3 +95,51 @@
   | **4c 3-Heldout MAPE** | — | **`20.6%`** | **`11.64%`** (**PASS `<= 15%`**) | **3/3 EXACT** |
 - **Why `mc_dot` has a `17.1%` gap**: Core 0's sequential cold-DRAM array init currently pays the `271c` random-chase DRAM latency per miss (`c0m = 271`) whereas real Cortex-A72's hardware stride prefetcher streams cold DRAM at `13.91 cyc/line` (measured by `stream_dram_2m`); modeling a stride prefetcher for sequential misses will close `mc_dot` directly.
 - **Status**: 4c multicore held-out gate **MET (`11.64% <= 15.0%`)**; single-core held-out improved `21.94% -> 14.65% -> 13.28%` (still `3.28%` above `<= 10.0%` due to short-workload TAGE warmup on `qsort` and `sieve`). Keeping **`#57` and Milestone `#17` OPEN** honestly.
+
+---
+
+## 7. Round 3 — Expanded Training Set, Architectural Upgrades & NEW Frozen Held-Out Set
+
+### 7.1 Round 3 Independent Pi 4 Microbenchmarks (`performance` governor, restored to `ondemand` + `/tmp` cleaned)
+- **RAS & Call/Return (`rec_depth`)**: `depth=4..32` single-site recursion `5.67–5.88 cyc/call` (`IPC 1.93–2.11`, `br_mp/call=0.000`).
+- **Stride Prefetcher (4 MiB/core, 1c & 4c)**:
+  - 1c: `stride_64B=27.78c`, `128B=23.48c`, `256B=25.14c`, `512B=26.84c`, `4096B=45.80c`, **`rand_4MiB=228.91c`** (Cortex-A72 hardware stride prefetcher hides DRAM latency to ~`26c` for `|stride| <= 512B`).
+  - 4c: `stride_64B=111.49c`, `256B=112.22c` (`4.0×` shared DRAM BW), `rand_4MiB=247.29c`.
+- **Store-Buffer / `STRB` Distinct-Line Writeback (`strb_8K/128K/2M`)**:
+  - In-L1D (`l1dr=0`): `s1=2.00c`, `s3=2.01c`, `s17=2.70c`, **`s64=3.33c`** (distinct 64B store lines drain at ~`3.3c/line` vs `2.0c` coalesced).
+  - L2 write-allocate: `strb_128K_s64=6.51c` (`26c / 4 MSHRs = 6.5c`).
+
+### 7.2 Round 3 Model Changes (`bbc8baa`, `uarch == 1` only; `uarch == 0` bit-identical)
+1. **16-entry Return Address Stack (RAS)** in `ooo[1888..1903]` (`ooo[2046]` pointer) + 32-entry GHR Indirect BP in `ooo[1856..1887]`.
+2. **2-Stream Hardware Stride Prefetcher** in `ooo[2047]` (`|delta| <= 8` lines / `512B` → `26c`; random pointer-chase → `271c`).
+3. **Store-Buffer Distinct-64B-Line Drain Pacing** (`ooo[2045]`: `+3c` on store-pipe issue when consecutive stores switch 64B lines).
+4. **Fixed Taken-Branch Rate-Limiter Bug**: updated `ooo[2042]` to `nfc` (not `fc`) across all taken branches (`B.cond/CBZ/B/BL/RET/BR`) so Cortex-A72's SOG §3.2 max-1-taken-per-2-cycles rule holds on every iteration rather than every other iteration.
+
+### 7.3 Training (5 ELFs) & Dev Set (Former Held-Out) Results (`bbc8baa`)
+- **5-ELF Training Set MAPE = `5.13%`** (before R3: `8.19%`):
+  - `coremark_1m.elf`: `1.8251` vs `1.7043` (`7.09%`)
+  - `ilp_200k.elf`: `1.9999` vs `1.9980` (`0.09%`)
+  - `p4_train/train_rec_tree.elf`: `2.3053` vs `2.0699 ± 0.0020` (`11.37%`, CRC `0x7975bf6a` EXACT)
+  - `p4_train/train_branch_fsm.elf`: `0.8384` vs `0.8831 ± 0.0052` (`5.07%`, `br_mp` `27,044` vs `26,955`, CRC `0xfc8999be` EXACT)
+  - `p4_train/train_stride_mark.elf`: `1.8344` vs `1.7983 ± 0.0012` (`2.01%`, down from `18.1%`, CRC `0x1f10fc4d` EXACT)
+- **Dev Set (Former Held-Out, 1c)**:
+  - `stencil_heldout.elf`: `2.3438` vs `2.3357` (**`0.35%`**, `br_mp` `606` vs `609`)
+  - `sieve_heldout.elf`: `1.2220` vs `1.2612` (**`3.11%`**, down from `14.48%`, `br_mp` `21,167` vs `20,918`)
+  - `qsort_heldout.elf`: `0.7352` vs `0.9775` (`24.79%`, `br_mp` `1,310` vs `973`)
+  - **1c Dev 3-ELF MAPE = `9.42%`** (down from `13.28%`)
+- **Dev Set (Former Held-Out, 4c)**:
+  - `mc_dot_a72_4c`: `7.560` vs `8.845` (`14.52%`, down from `17.07%`)
+  - `mc_matmul_a72_4c`: `8.850` vs `9.869` (`10.32%`, down from `11.74%`)
+  - `mc_hist_a72_4c`: `4.268` vs `4.450` (`4.08%`, down from `6.12%`)
+  - **4c Dev 3-ELF MAPE = `9.64%`** (down from `11.64%`)
+
+### 7.4 NEW Frozen Held-Out Set (Committed & Frozen BEFORE Simulator Evaluation)
+All 5 new held-out ELFs (`workloads/arm64/p4_heldout/`) measured on Pi 4 (`n=12`, `performance` governor, restored to `ondemand`) and committed with SHA-256 hashes prior to running `aura-sim`:
+
+| Workload | Cores | Real Pi 4 IPC (95% CI) | Real `inst` | Real `br_mp` | Real `l1dr` | Real CRC | ELF SHA-256 (prefix) |
+|---|---:|---:|---:|---:|---:|---|---|
+| `ho_mergesort.elf` | 1 | `1.1520 ± 0.0049` | `1,508,186` | `35,664` | `274` | `0x9965d902` | `0b3252e89b8ab150` |
+| `ho_llist_chase.elf` | 1 | `0.3001 ± 0.0068` | `331,947` | `18` | `49,523` | `0xe78888d6` | `7b8b47844396d46c` |
+| `ho_bsearch_hash.elf` | 1 | `0.7354 ± 0.0115` | `962,550` | `41,760` | `5,126` | `0xe7bb9346` | `9831557adc9a1d31` |
+| `ho_mc_spmv_4c.elf` | 4 | `9.0656 ± 0.1179` | `19,068,173` | `1,192` | `41,051` | `0xd940ac35` | `252ba81cc9d03e3a` |
+| `ho_mc_reduce_4c.elf` | 4 | `9.0480 ± 0.5208` | `14,929,179` | `1,764` | `3,705` | `0xcf57456e` | `49ce8cec05bab228` |
