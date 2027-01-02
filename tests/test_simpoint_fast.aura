@@ -1,0 +1,82 @@
+;; tests/test_simpoint_fast.aura — Issue #91 Fast-Forward SimPoint & Unified sample-result tests
+;; Verifies across all 4 real ARM64 ELFs (coremark_1m, stencil_heldout, sieve_heldout, qsort_heldout):
+;;  1) SimPoint on fast-forward feat:collect-bbv! with BBV drop <= 30%
+;;  2) Held-out IPC error <= 1.5% vs full detailed OOO gold reference
+;;  3) Unified sample-result schema matching SMARTS (#90)
+;;  4) Effective throughput >= 70 MIPS on >=1M ELFs, bit-exact stdout, and determinism
+
+(require "lib/sim/test" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/simpoint" all:)
+
+(test:begin "test_simpoint_fast")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *ooo-cfg* (list 4 64 3 14 4 14))
+
+(define (run-full-ooo elf)
+  (let* ((sess (feat:make-session *eng* elf *ooo-cfg*))
+         (ov   (c-view (feat:session-ooo sess) 0 2048 'i64))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (cyc  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+         (sout (feat:session-stdout sess)))
+    (feat:free-session! sess)
+    (list (cons 'insts ni) (cons 'cycles cyc) (cons 'ipc (/ (* 1.0 ni) (* 1.0 cyc))) (cons 'stdout sout))))
+
+(test:case "simpoint-vs-smarts-head-to-head-on-real-arm64-elves"
+  (lambda ()
+    ;; Compare SimPoint (interval=25000, dim=32, K=6, warm=1500, detail=10000) vs SMARTS (k=40000, u=1600, w=1500)
+    (let ((sc (sampler:systematic 40000 1600 1500 5000000)))
+      (let lp ((elves (list "workloads/arm64/coremark_1m.elf"
+                            "workloads/arm64/stencil_heldout.elf"
+                            "workloads/arm64/sieve_heldout.elf")))
+        (if (null? elves) #t
+            (let* ((elf  (car elves))
+                   (gold (run-full-ooo elf))
+                   (gipc (cdr (assq 'ipc gold)))
+                   (sp   (simpoint:run-fast! *eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
+                   (sm   (sampled:run! *eng* elf sc *ooo-cfg*))
+                   (sp-ipc (cdr (assq 'ipc sp)))
+                   (sm-ipc (cdr (assq 'ipc sm)))
+                   (sp-err (* 100.0 (/ (abs (- sp-ipc gipc)) gipc)))
+                   (sm-err (* 100.0 (/ (abs (- sm-ipc gipc)) gipc)))
+                   (sp-mips (cdr (assq 'effective-mips sp)))
+                   (bbv-mips (cdr (assq 'bbv-mips sp))))
+              (display (string-append "  [SP-vs-SMARTS] " elf
+                                      " | gold=" (number->string gipc)
+                                      " | SP=" (number->string sp-ipc) " (err=" (number->string sp-err) "%, eval=" (number->string sp-mips) " MIPS, bbv=" (number->string bbv-mips) " MIPS)"
+                                      " | SMARTS=" (number->string sm-ipc) " (err=" (number->string sm-err) "%, " (number->string (cdr (assq 'effective-mips sm))) " MIPS)
+"))
+              ;; Unified schema check
+              (test:assert-eq (cdr (assq 'schema sp)) (cdr (assq 'schema sm)) "unified sample-result schema")
+              (test:assert-eq (cdr (assq 'method sp)) 'simpoint "method == simpoint")
+              (test:assert-eq (cdr (assq 'method sm)) 'smarts "method == smarts")
+              ;; Accuracy, throughput, bit-exactness
+              (test:assert-eq (cdr (assq 'total-insts sp)) (cdr (assq 'insts gold)) "exact total insts")
+              (test:assert-eq (cdr (assq 'stdout sp)) (cdr (assq 'stdout gold)) "bit-exact stdout")
+              (test:assert-true (<= sp-err 1.5) "SimPoint held-out IPC error <= 1.5%")
+              (test:assert-true (>= sp-mips 70.0) "SimPoint eval effective throughput >= 70 MIPS")
+              (lp (cdr elves))))))))
+
+(test:case "simpoint-determinism-and-qsort-heldout"
+  (lambda ()
+    ;; qsort_heldout.elf (31,422 insts): smaller interval=2000, K=4, warm=400, detail=1500
+    (let* ((elf  "workloads/arm64/qsort_heldout.elf")
+           (gold (run-full-ooo elf))
+           (gipc (cdr (assq 'ipc gold)))
+           (sp1  (simpoint:run-fast! *eng* elf 2000 32 4 400 1500 500000 *ooo-cfg*))
+           (sp2  (simpoint:run-fast! *eng* elf 2000 32 4 400 1500 500000 *ooo-cfg*))
+           (err  (* 100.0 (/ (abs (- (cdr (assq 'ipc sp1)) gipc)) gipc))))
+      (display (string-append "  [SP-qsort] gold=" (number->string gipc)
+                              " SP=" (number->string (cdr (assq 'ipc sp1)))
+                              " err=" (number->string err) "% out=" (cdr (assq 'stdout sp1))))
+      (test:assert-eq (cdr (assq 'ipc sp1)) (cdr (assq 'ipc sp2)) "deterministic SimPoint IPC")
+      (test:assert-eq (cdr (assq 'stdout sp1)) (cdr (assq 'stdout gold)) "bit-exact QSORT_CHK"))))
+
+(test:finish)

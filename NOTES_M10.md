@@ -27,3 +27,12 @@
   - `stencil_heldout.elf` (1.53M): gold IPC `2.3383`, est `2.3172`, err **`0.90%`**, in 99.7% CI `[2.231, 2.411]`, det `3.97%`, **`80.53 MIPS`**, `STENCIL_CHK=0x1d32`
   - `sieve_heldout.elf` (1.64M): gold IPC `0.8610`, est `0.8530`, err **`0.93%`**, in 99.7% CI `[0.735, 1.016]`, det `4.00%`, **`96.57 MIPS`**, `SIEVE_CHK=0x8c4c`
   - Warmup sufficiency: W=1500 vs 2W=3000 delta = **`0.395%`** (<0.5%), MRRL adaptive W = `2580`.
+
+## 4. Issue #91 — SimPoint on Fast-Forward + Unified `sample-result` (DONE)
+- Extended `lib/sim/simpoint.aura` with `simpoint:select-fast`, `simpoint:evaluate-fast!`, and `simpoint:run-fast!` using `feat:collect-bbv!` (#89), functional warmup (#90), single-pass fast-forward evaluation, and unified `sample-result` output (100% backward compatible with legacy `tests/test_simpoint.aura`).
+- Added `tests/test_simpoint_fast.aura` (2/2 pass; full repo `87 passed, 0 failed`):
+  - Head-to-head SimPoint (`interval=detail=10000, dim=32, K=8, warm=1500`) vs SMARTS (`k=40000, u=1600, w=1500`):
+    - `coremark_1m.elf`: gold `1.7143` | SimPoint `1.7144` (**`0.010%`**, eval `73.52 MIPS`, bbv `70.80 MIPS`) | SMARTS `1.7056` (**`0.508%`**, `79.65 MIPS`)
+    - `stencil_heldout.elf`: gold `2.3383` | SimPoint `2.3234` (**`0.634%`**, eval `76.50 MIPS`, bbv `76.50 MIPS`) | SMARTS `2.3172` (**`0.898%`**, `80.53 MIPS`)
+    - `sieve_heldout.elf`: gold `0.8610` | SimPoint `0.8541` (**`0.811%`**, eval `86.41 MIPS`, bbv `91.21 MIPS`) | SMARTS `0.8530` (**`0.934%`**, `96.57 MIPS`)
+    - `qsort_heldout.elf` (31k insts): deterministic, bit-exact `QSORT_CHK=0xa7befbd5`.
