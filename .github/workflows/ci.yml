@@ -12,7 +12,12 @@ jobs:
       image: ghcr.io/cybrid-systems/aura:latest
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare toolchain and boot images
+        run: bash scripts/ci_setup.sh
       - name: Run entrypoint
         run: aura run
       - name: Run test suite
-        run: aura test
+        # The ci preset grants neither ffi nor exec, and writes are confined to out/;
+        # the std/csub tests load native .so files (ffi), run the compiler (exec) and
+        # cache build artifacts plus checkpoint/trace files under /tmp.
+        run: aura test --grant ffi,exec,write:/tmp/
