@@ -68,3 +68,17 @@
   - `--timing=sampled+memo` (`k=40000, u=2000, w=1000`): `coremark_1m` **`637.18 MIPS`** (IPC `1.7307`, vs gem5 O3 `1.809` = `4.33%`), `stencil_heldout` **`255.01 MIPS`** (IPC `2.3342`, vs gem5 O3 `2.356` = `0.93%`), `sieve_heldout` **`547.24 MIPS`** (IPC `0.8566`). Held-out mean MAPE vs same-config gem5 v24.1 O3 = **`2.63%`** (bar `<= 3.5%`).
   - Default interpreter files (`arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura`): **`0` lines modified** since `90c2ccc`.
   - `cybrid-systems/aura#6371`: still `OPEN` (updated `2027-01-01T16:43:43Z`); `#76` remains `OPEN`.
+
+## 7. CI 确定性整改 — M10 测试去除墙钟 MIPS / 毫秒断言 (DONE)
+- 新增 `lib/sim/work_count.aura`（`work:reset!` / `work:note-ffi!` / `work:ffi-calls`）：统计 Aura 侧跨 FFI 进入 std/csub 内核的调用次数。
+- 在 `sampled_run.aura`（SMARTS / 在线单次 C 驱动）、`simpoint.aura`（评估阶段每次 ff/warm/reset/ooo 调用）、`feature_profile.aura`（BBV 批量采集）、`block_timing_cache.aura`、`jit_timed_bb.aura`（编译计时与 sampled+memo 运行期调用）埋点；`micro_checkpoint.aura` 暴露 `mckpt:last-saved-npairs`。
+- 替换的墙钟断言 → 确定性工作量断言（精度/锁步断言全部保留不放宽）：
+  - `test_smarts_sampled`：`>= 70 MIPS` → `ffi == 1` 且 `ff + warmup + detailed == total`（详细占比 `<= 5%` 原有保留）。实测 ffi=1/1/1，det=3.93%/3.97%/4.00%。
+  - `test_simpoint_fast`：`>= 70 MIPS` → 详细占比 `<= 6%`、代表窗口 `<= 8`、`ffi <= 64`。实测 det=3.74%/4.58%/4.87%，wins=8，ffi=29/29/34。
+  - `test_online_sampling`：`>= 70 MIPS` → `ffi == 1` 且详细占比 `<= 12%`。实测 ffi=1，det=5.23%/3.14%/9.26%。
+  - `test_feature_micro_ckpt`：BBV `>= 70% FF` → `bbv_ffi == 1`、`bbv_ooo_cycles == 0`、区间数 `== 39`；mckpt `save/load <= 50 ms` → 稀疏对数 `0 < npairs <= 4096`（实测 324）。
+  - `test_block_timing_cache`：`speedup >= 1.5x` → `detail_insts <= 80,000` 且 `ffi == 1`。实测 detail_insts=60,036/60,045/60,036。
+  - `test_jit_timed_bb`：`>= 3x` → 编译块指令占比 `>= 90%`（实测 96.86%/96.08%/96.34%）、回退 `<= 8`（实测 2）、`ffi <= 32`（实测 5/5/5）；`sampled+memo >= 100 MIPS` → 计时占比 `<= 6%`（实测 4.91%/4.95%/4.99%）、`ffi <= 32`（实测 1/1/1）。
+- 回归注入验证（每项均使对应测试失败，随后恢复）：SMARTS 多一次驱动调用 → ffi 2≠1；SMARTS u=8000 → 详细占比 > 5%；在线多一次驱动调用 → ffi 2≠1；SimPoint 每代表额外 8 次调用 → ffi > 64；SimPoint K=20 → det=10.02% > 6%；BBV 逐区间采集 → ffi 39≠1；mckpt 稠密 → npairs=4,194,304；BTC 关闭命中 → hit_rate=0.0%、detail_insts=1,911,527；JIT 编译块永不命中 → 失败；sampled+memo u=6000 → 计时占比 > 6%。
+- 墙钟测量移至 `benchmarks/bench_m10_sampling.aura`（不在 `aura test` 中）。
+- 负载压力：6 个测试并行各跑 20 次（load 5.70–23.09，可用内存最低 11,560 MB）：全部 **20/20**。全量 `aura test`：**90 passed, 0 failed**。默认解释器文件自 `90c2ccc` 起 0 行修改。

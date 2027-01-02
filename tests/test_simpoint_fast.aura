@@ -10,6 +10,7 @@
 (require "lib/sim/sampler" all:)
 (require "lib/sim/sampled_run" all:)
 (require "lib/sim/simpoint" all:)
+(require "lib/sim/work_count" all:)
 
 (test:begin "test_simpoint_fast")
 
@@ -40,17 +41,21 @@
             (let* ((elf  (car elves))
                    (gold (run-full-ooo elf))
                    (gipc (cdr (assq 'ipc gold)))
+                   (_wrst (work:reset!))
                    (sp   (simpoint:run-fast! *eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
+                   (sp-ffi (work:ffi-calls))
                    (sm   (sampled:run! *eng* elf sc *ooo-cfg*))
                    (sp-ipc (cdr (assq 'ipc sp)))
                    (sm-ipc (cdr (assq 'ipc sm)))
                    (sp-err (* 100.0 (/ (abs (- sp-ipc gipc)) gipc)))
                    (sm-err (* 100.0 (/ (abs (- sm-ipc gipc)) gipc)))
+                   (sp-detf (cdr (assq 'detailed-fraction sp)))
+                   (sp-nw   (cdr (assq 'n-windows sp)))
                    (sp-mips (cdr (assq 'effective-mips sp)))
                    (bbv-mips (cdr (assq 'bbv-mips sp))))
               (display (string-append "  [SP-vs-SMARTS] " elf
                                       " | gold=" (number->string gipc)
-                                      " | SP=" (number->string sp-ipc) " (err=" (number->string sp-err) "%, eval=" (number->string sp-mips) " MIPS, bbv=" (number->string bbv-mips) " MIPS)"
+                                      " | SP=" (number->string sp-ipc) " (err=" (number->string sp-err) "%, det=" (number->string (* 100.0 sp-detf)) "%, wins=" (number->string sp-nw) ", ffi=" (number->string sp-ffi) ", eval=" (number->string sp-mips) " MIPS, bbv=" (number->string bbv-mips) " MIPS)"
                                       " | SMARTS=" (number->string sm-ipc) " (err=" (number->string sm-err) "%, " (number->string (cdr (assq 'effective-mips sm))) " MIPS)
 "))
               ;; Unified schema check
@@ -61,7 +66,11 @@
               (test:assert-eq (cdr (assq 'total-insts sp)) (cdr (assq 'insts gold)) "exact total insts")
               (test:assert-eq (cdr (assq 'stdout sp)) (cdr (assq 'stdout gold)) "bit-exact stdout")
               (test:assert-true (<= sp-err 1.5) "SimPoint held-out IPC error <= 1.5%")
-              (test:assert-true (>= sp-mips 70.0) "SimPoint eval effective throughput >= 70 MIPS")
+              ;; 确定性工作量断言（替代墙钟 >= 70 MIPS）：详细 OOO 片段占比、代表窗口数、跨 FFI 内核调用次数
+              ;; 实测 coremark/stencil/sieve: det=3.74%/4.58%/4.87%, wins=8, ffi=29/29/34（1 次 BBV 批量采集 + 每代表 <=4 次）
+              (test:assert-true (<= sp-detf 0.06) "SimPoint detailed OOO fraction <= 6% (deterministic work bound)")
+              (test:assert-true (<= sp-nw 8) "SimPoint evaluated representatives <= K=8")
+              (test:assert-true (<= sp-ffi 64) "SimPoint kernel FFI calls <= 64 (batched, not per-interval/per-inst)")
               (lp (cdr elves))))))))
 
 (test:case "simpoint-determinism-and-qsort-heldout"

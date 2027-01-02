@@ -7,6 +7,7 @@
 (require "std/process" all:)
 (require "lib/sim/cpu_a64" all:)
 (require "lib/sim/memory" all:)
+(require "lib/sim/work_count" all:)
 
 (export sim:feature-profile-info
         feat:bb-bucket
@@ -216,6 +217,7 @@
                (all-bbvs  (c-alloc (* 65536 8)))
                (all-insts (c-alloc (* 1024 8)))
                (t0        (current-time-ms))
+               (_wc       (work:note-ffi!))
                (n-iv      (col-all ram outbuf gs tmp-buf all-bbvs all-insts dim interval-len max-insts))
                (t1        (current-time-ms))
                (ms        (let ((d (- t1 t0))) (if (> d 0) d 1)))

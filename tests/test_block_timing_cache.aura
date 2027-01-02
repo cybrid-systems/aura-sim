@@ -10,6 +10,7 @@
 (require "lib/sim/test" all:)
 (require "lib/sim/feature_profile" all:)
 (require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/work_count" all:)
 
 (test:begin "test_block_timing_cache")
 
@@ -64,7 +65,9 @@
                  (gold (run-pure-ooo elf *ooo-cfg*))
                  (c    (btc:make 1))
                  ;; Run 3x back-to-back? No, single cold-to-warm run already hits >99% steady-state!
+                 (_wrst (work:reset!))
                  (rm   (btc:run-memoized! *feat-eng* *btc-eng* c elf 5000000 *ooo-cfg*))
+                 (btc-ffi (work:ffi-calls))
                  (gipc (cdr (assq 'ipc gold)))
                  (mipc (cdr (assq 'ipc rm)))
                  (err  (* 100.0 (/ (abs (- mipc gipc)) gipc)))
@@ -75,13 +78,18 @@
                                     " | memo_IPC=" (number->string mipc) " (" (number->string (cdr (assq 'mips rm))) " MIPS, " (number->string spd) "x)"
                                     " | err=" (number->string err) "%"
                                     " | hit_rate=" (number->string hr) "%"
-                                    " | misses=" (number->string (cdr (assq 'misses rm))) "
+                                    " | misses=" (number->string (cdr (assq 'misses rm)))
+                                    " | detail_insts=" (number->string (cdr (assq 'detail-insts rm)))
+                                    " | ffi=" (number->string btc-ffi) "
 "))
             (test:assert-eq (cdr (assq 'insts rm)) (cdr (assq 'insts gold)) "exact total insts")
             (test:assert-eq (cdr (assq 'stdout rm)) (cdr (assq 'stdout gold)) "0-diff arch state / stdout")
             (test:assert-true (<= err 1.0) "memoized IPC error <= 1.0% vs pure detailed OOO")
             (test:assert-true (>= hr 90.0) "steady-state hit rate >= 90%")
-            (test:assert-true (>= spd 1.45) "detailed throughput speedup >= 1.5x (allowing box jitter)")
+            ;; 确定性工作量断言（替代墙钟 speedup >= 1.5x）：详细 OOO 只执行 60k 连续标定 + 缓存缺失块
+            ;; 实测 detail_insts=60,036/60,045/60,036（总指令 1.53M-1.91M），ffi=1（单次批量内核调用）
+            (test:assert-true (<= (cdr (assq 'detail-insts rm)) 80000) "detailed OOO insts <= 80,000 (60k calibration + misses)")
+            (test:assert-eq btc-ffi 1 "BTC single-call batch kernel: exactly 1 FFI call")
             (btc:free! c)
             (lp (cdr elves)))))))
 

@@ -1,0 +1,14 @@
+;; lib/sim/work_count.aura — 确定性工作量计数器（替代 CI 测试中的墙钟 MIPS 断言）
+;; 记录 Aura 侧跨越 FFI 进入 std/csub 内核的调用次数：单次 C 驱动（SMARTS/在线采样）应为常数次，
+;; 若回归为逐窗口/逐指令从 Aura 调用内核，计数会随窗口数/指令数线性增长，与机器负载无关。
+;; 纯 Aura，零三方库。
+
+(export work:reset! work:note-ffi! work:ffi-calls)
+
+(define *work-ffi-calls* 0)
+
+(define (work:reset!) (set! *work-ffi-calls* 0) 0)
+
+(define (work:note-ffi!) (set! *work-ffi-calls* (+ *work-ffi-calls* 1)) *work-ffi-calls*)
+
+(define (work:ffi-calls) *work-ffi-calls*)

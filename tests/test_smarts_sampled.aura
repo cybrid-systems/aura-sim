@@ -11,6 +11,7 @@
 (require "lib/sim/sampler" all:)
 (require "lib/sim/warmup" all:)
 (require "lib/sim/sampled_run" all:)
+(require "lib/sim/work_count" all:)
 
 (test:begin "test_smarts_sampled")
 
@@ -65,7 +66,9 @@
         (if (null? elves) #t
             (let* ((elf  (car elves))
                    (gold (run-full-ooo elf))
+                   (_wrst (work:reset!))
                    (res  (sampled:run! *eng* elf sc *ooo-cfg*))
+                   (ffi  (work:ffi-calls))
                    (gipc (cdr (assq 'ipc gold)))
                    (sipc (cdr (assq 'ipc res)))
                    (err  (* 100.0 (/ (abs (- sipc gipc)) gipc)))
@@ -78,6 +81,7 @@
                                       " | err="      (number->string err) "%"
                                       " | ci997=["   (number->string (car ci997)) "," (number->string (cdr ci997)) "]"
                                       " | det="      (number->string (* 100.0 detf)) "%"
+                                      " | ffi="      (number->string ffi)
                                       " | MIPS="     (number->string mips)
                                       " | wins="     (number->string (cdr (assq 'n-windows res))) "
 "))
@@ -86,7 +90,11 @@
               (test:assert-true (<= detf 0.05) "detailed fraction <= 5%")
               (test:assert-true (<= err 1.5) "IPC error <= 1.5% vs full OOO")
               (test:assert-true (and (>= gipc (car ci997)) (<= gipc (cdr ci997))) "true IPC inside 99.7% CI")
-              (test:assert-true (>= mips 70.0) "effective throughput >= 70 MIPS (>=100x gem5 O3)")
+              ;; 确定性工作量断言（替代墙钟 >= 70 MIPS）：SMARTS 全程只跨 FFI 进入 a64_smarts_run_all 一次，
+              ;; 详细窗口占比已由上面的 <= 5% 约束；若回归为逐窗口从 Aura 调用内核，ffi 会升到窗口数（38-47）。
+              (test:assert-eq ffi 1 "SMARTS single-call C driver: exactly 1 kernel FFI call")
+              (test:assert-eq (+ (+ (cdr (assq 'ff-insts res)) (cdr (assq 'warmup-insts res))) (cdr (assq 'detailed-insts res)))
+                              (cdr (assq 'total-insts res)) "ff + warmup + detailed insts == total insts")
               (lp (cdr elves))))))))
 
 (test:case "smarts-determinism-and-warmup-sufficiency"

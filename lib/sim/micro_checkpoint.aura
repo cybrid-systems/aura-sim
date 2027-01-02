@@ -13,12 +13,17 @@
         mckpt:restore!
         mckpt:save-file!
         mckpt:load-file!
-        mckpt:has-micro-state?)
+        mckpt:has-micro-state?
+        mckpt:last-saved-npairs)
 
 (define (sim:micro-checkpoint-info)
   (list "micro_checkpoint" "Versioned arch+microarch checkpoint (0-cycle resume, <=50ms save/restore, v1 compat)"))
 
 (define MCKPT_VERSION 2)
+
+;; 最近一次 feat-session 保存时稀疏打包的非零 RAM 字对数（确定性工作量：<= 262144；稠密全量转储会暴涨）
+(define *mckpt-last-npairs* -1)
+(define (mckpt:last-saved-npairs) *mckpt-last-npairs*)
 
 ;; ── Fast binary save/load for std/csub live sessions (ram + outbuf + gs + ooo) ──
 ;; Compact sparse binary layout (native little-endian i64 / u8 via C fwrite/fread):
@@ -134,6 +139,7 @@
          (hv      (c-view hdr 0 8 'i64))
          (pbuf    (c-alloc (* 524288 8)))
          (npairs  (pack-fn ram pbuf 262144)))
+    (set! *mckpt-last-npairs* npairs)
     (c-view-set! hv 0 MCKPT_MAGIC)
     (c-view-set! hv 1 MCKPT_VERSION)
     (c-view-set! hv 2 olen)

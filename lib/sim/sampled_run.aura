@@ -7,6 +7,7 @@
 (require "lib/sim/feature_profile" all:)
 (require "lib/sim/sampler" all:)
 (require "lib/sim/warmup" all:)
+(require "lib/sim/work_count" all:)
 
 (export sim:sampled-run-info
         sampled:aggregate
@@ -134,6 +135,7 @@
          (out-wins (c-alloc (* 4096 8)))
          (out-meta (c-alloc (* 8 8)))
          (t0       (current-time-ms))
+         (_wc      (work:note-ffi!))
          (n-wins   (smarts-c (feat:session-ram sess) (feat:session-outbuf sess)
                              (feat:session-gs sess)  (feat:session-ooo sess)
                              out-wins out-meta k u w max-inst))
@@ -213,6 +215,7 @@
          (out-wins   (c-alloc (* 4096 8)))
          (out-meta   (c-alloc (* 16 8)))
          (t0         (current-time-ms))
+         (_wc        (work:note-ffi!))
          (n-segs     (online-c (feat:session-ram sess) (feat:session-outbuf sess)
                                (feat:session-gs sess)  (feat:session-ooo sess)
                                work-buf out-wins out-meta

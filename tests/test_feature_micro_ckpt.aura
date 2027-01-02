@@ -13,6 +13,7 @@
 (require "lib/sim/checkpoint" all:)
 (require "lib/sim/feature_profile" all:)
 (require "lib/sim/micro_checkpoint" all:)
+(require "lib/sim/work_count" all:)
 
 (test:begin "test_feature_micro_ckpt")
 
@@ -105,7 +106,10 @@
            (mips-ff (/ (/ (* 1.0 n-ff) 1000.0) ms-ff))
            (out-ff (feat:session-stdout s-ff))
            (s-bbv (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (_wrst (work:reset!))
            (r-bbv (feat:collect-bbv! s-bbv 50000 64 5000000 'EL0))
+           (bbv-ffi (work:ffi-calls))
+           (bbv-ooo-cyc (c-view-ref (c-view (feat:session-ooo s-bbv) 0 2048 'i64) 0))
            (mips-bbv (cdr (assq 'mips r-bbv)))
            (ratio (/ mips-bbv mips-ff)))
       (display (string-append "  [feat-perf] coremark_1m: ff=" (number->string mips-ff)
@@ -114,7 +118,15 @@
 "))
       (test:assert-eq (cdr (assq 'total-insts r-bbv)) n-ff "BBV ran exact same insts as FF")
       (test:assert-eq (cdr (assq 'stdout r-bbv)) out-ff "BBV stdout bit-exact with FF")
-      (test:assert-true (>= ratio 0.70) "BBV throughput >= 70% of fast-forward")
+      (display (string-append "  [feat-work] bbv_ffi=" (number->string bbv-ffi)
+                              " bbv_ooo_cycles=" (number->string bbv-ooo-cyc)
+                              " intervals=" (number->string (length (cdr (assq 'intervals r-bbv)))) "
+"))
+      ;; 确定性工作量断言（替代墙钟 BBV >= 70% FF）：BBV 由一次 a64_bbv_collect_all 批量采集（ffi=1），
+      ;; 且完全不进入详细 OOO 核（ooo cycles == 0）；区间数 == ceil(1,911,527/50,000) = 39。
+      (test:assert-eq bbv-ffi 1 "BBV collected by exactly 1 batched kernel FFI call")
+      (test:assert-eq bbv-ooo-cyc 0 "BBV collection never enters the detailed OOO core")
+      (test:assert-eq (length (cdr (assq 'intervals r-bbv))) 39 "BBV interval count == 39")
       ;; Memtrace + reuse distance on first 50,000 insts of coremark_1m
       (let* ((s-mt (feat:make-session *eng* "workloads/arm64/stencil_heldout.elf"))
              (mt   (feat:collect-memtrace! s-mt 200000 8192))
@@ -161,8 +173,12 @@
       (test:assert-eq cyc-b cyc-r "0-cycle divergence after micro-checkpoint restore")
       (test:assert-eq bpm-b bpm-r "exact BP miss match after restore")
       (test:assert-eq l1m-b l1m-r "exact L1D miss match after restore")
-      (test:assert-true (<= save-ms 50) "mckpt save <= 50ms")
-      (test:assert-true (<= load-ms 50) "mckpt load <= 50ms")
+      ;; 确定性工作量断言（替代墙钟 save/load <= 50ms）：稀疏打包的非零 RAM 字对数（实测 324）；
+      ;; 稠密全量 16 MiB 转储会产生约 4,194,304 对，远超上限 4096。
+      (display (string-append "  [mckpt-work] sparse_npairs=" (number->string (mckpt:last-saved-npairs)) "
+"))
+      (test:assert-true (and (> (mckpt:last-saved-npairs) 0) (<= (mckpt:last-saved-npairs) 4096))
+                        "mckpt sparse RAM pairs in (0, 4096] (no dense 16 MiB dump)")
       ;; Finish running s-b to completion and verify exact CM1M_CRC=0xa5eb!
       (feat:session-run-ooo! s-b 2000000)
       (test:assert-eq (feat:session-stdout s-b) "CM1M_CRC=0xa5eb

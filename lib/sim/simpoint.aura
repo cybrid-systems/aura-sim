@@ -17,6 +17,7 @@
 (require "lib/sim/warmup" all:)
 (require "lib/sim/sampled_run" all:)
 (require "lib/sim/checkpoint" all:)
+(require "lib/sim/work_count" all:)
 
 (export sim:simpoint-module-info
         simpoint:collect-bbvs
@@ -297,6 +298,7 @@
       (if (or (null? rs) (>= pos max-insts) (not (= (c-view-ref gv 34) 0)))
           ;; Finish fast-forwarding to program exit for bit-exact stdout & total instruction count
           (let* ((rem   (- max-insts pos))
+                 (_wt   (if (and (> rem 0) (= (c-view-ref gv 34) 0)) (work:note-ffi!) 0))
                  (tail  (if (and (> rem 0) (= (c-view-ref gv 34) 0)) (fn-ff ram outbuf gs rem) 0))
                  (tot   (+ pos tail))
                  (t1    (current-time-ms))
@@ -314,12 +316,16 @@
                  (dlen  (if (and (> detail-len 0) (< detail-len rcnt)) detail-len rcnt))
                  (w-tgt (if (> st warmup-len) (- st warmup-len) 0))
                  (ff-n  (if (> w-tgt pos) (- w-tgt pos) 0))
+                 (_wf   (if (> ff-n 0) (work:note-ffi!) 0))
                  (n-ff  (if (> ff-n 0) (fn-ff ram outbuf gs ff-n) 0))
                  (pos1  (+ pos n-ff))
                  (w-need (if (> st pos1) (- st pos1) 0))
+                 (_ww   (if (and (> w-need 0) (= (c-view-ref gv 34) 0)) (work:note-ffi!) 0))
                  (n-w   (if (and (> w-need 0) (= (c-view-ref gv 34) 0)) (fn-warm ram outbuf gs ooo w-need) 0))
+                 (_wr   (work:note-ffi!))
                  (_rst  (fn-rst ooo))
                  (pos2  (+ pos1 n-w))
+                 (_wu   (if (and (> dlen 0) (= (c-view-ref gv 34) 0)) (work:note-ffi!) 0))
                  (n-u   (if (and (> dlen 0) (= (c-view-ref gv 34) 0)) (fn-ooo ram outbuf gs ooo dlen) 0))
                  (pos3  (+ pos2 n-u))
                  (cyc   (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))

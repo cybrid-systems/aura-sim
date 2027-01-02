@@ -11,6 +11,7 @@
 (require "lib/sim/sampler" all:)
 (require "lib/sim/sampled_run" all:)
 (require "lib/sim/simpoint" all:)
+(require "lib/sim/work_count" all:)
 
 (test:begin "test_online_sampling")
 
@@ -42,7 +43,9 @@
             (let* ((elf   (car elves))
                    (gold  (run-full-ooo elf))
                    (gipc  (cdr (assq 'ipc gold)))
+                   (_wrst (work:reset!))
                    (on    (sampled:run-online! *eng* elf oc *ooo-cfg* 0))
+                   (on-ffi (work:ffi-calls))
                    (sm    (sampled:run! *eng* elf sc *ooo-cfg*))
                    (sp    (simpoint:run-fast! *eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
                    (on-ipc  (cdr (assq 'ipc on)))
@@ -53,7 +56,7 @@
                    (det-pct (* 100.0 (cdr (assq 'detailed-fraction on)))))
               (display (string-append "  [ONLINE] " elf
                                       " | gold=" (number->string gipc)
-                                      " | ON=" (number->string on-ipc) " (err=" (number->string on-err) "%, " (number->string on-mips) " MIPS, lib=" (number->string lib-sz) ", reuse=" (number->string reuse) "%, det=" (number->string det-pct) "%)"
+                                      " | ON=" (number->string on-ipc) " (err=" (number->string on-err) "%, " (number->string on-mips) " MIPS, ffi=" (number->string on-ffi) ", lib=" (number->string lib-sz) ", reuse=" (number->string reuse) "%, det=" (number->string det-pct) "%)"
                                       " | SM=" (number->string (cdr (assq 'ipc sm)))
                                       " | SP=" (number->string (cdr (assq 'ipc sp))) "
 "))
@@ -62,7 +65,10 @@
               (test:assert-eq (cdr (assq 'total-insts on)) (cdr (assq 'insts gold)) "exact total insts")
               (test:assert-eq (cdr (assq 'stdout on)) (cdr (assq 'stdout gold)) "bit-exact stdout")
               (test:assert-true (<= on-err 2.0) "online IPC error <= 2.0% vs full OOO")
-              (test:assert-true (>= on-mips 70.0) "online effective throughput >= 70 MIPS")
+              ;; 确定性工作量断言（替代墙钟 >= 70 MIPS）：单遍在线采样只跨 FFI 进入 a64_online_run_all 一次；
+              ;; 详细片段占比（实测 5.23%/3.14%/9.26%）<= 12%，阶段复用率 > 50%（已在下方断言）。
+              (test:assert-eq on-ffi 1 "online single-call C driver: exactly 1 kernel FFI call")
+              (test:assert-true (<= (cdr (assq 'detailed-fraction on)) 0.12) "online detailed fraction <= 12% (deterministic work bound)")
               (test:assert-true (> lib-sz 0) "library populated")
               (test:assert-true (> reuse 50.0) "reuse rate > 50%")
               (lp (cdr elves))))))))

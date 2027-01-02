@@ -1,0 +1,93 @@
+;; benchmarks/bench_m10_sampling.aura — M10 采样 / 记忆化 / JIT 计时的墙钟速度基准（不在 aura test 中运行）
+;; CI 测试（tests/test_{feature_micro_ckpt,smarts_sampled,simpoint_fast,online_sampling,block_timing_cache,jit_timed_bb}.aura）
+;; 只断言确定性工作量（详细/快进指令数、跨 FFI 内核调用次数、缓存命中/缺失、稀疏检查点对数），
+;; 墙钟 MIPS / 加速比 / 保存恢复毫秒数在这里测量并报告，便于在空闲机器上核对性能目标：
+;;   SMARTS >= 70 MIPS，SimPoint eval >= 70 MIPS，在线采样 >= 70 MIPS，BBV >= 70% FF，
+;;   mckpt save/load <= 50 ms，BTC >= 1.5x 详细 OOO，JIT 编译计时 >= 3x 详细 OOO，sampled+memo >= 100 MIPS。
+;; 运行：AURA_BIN=... aura --grant macro,ffi,exec,read:/tmp/,read:/workspace/,write:/tmp/ benchmarks/bench_m10_sampling.aura
+
+(require "std/ffi" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/sampled_run" all:)
+(require "lib/sim/simpoint" all:)
+(require "lib/sim/micro_checkpoint" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/jit_timed_bb" all:)
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+(define *elves* (list "workloads/arm64/coremark_1m.elf" "workloads/arm64/stencil_heldout.elf" "workloads/arm64/sieve_heldout.elf"))
+(define *dirs*  (list "/tmp/aura-sim-jit-cm1m" "/tmp/aura-sim-jit-sten" "/tmp/aura-sim-jit-siev"))
+
+(define (n->s x) (number->string x))
+(define (verdict ok) (if ok "PASS" "FAIL"))
+
+(define (run-pure-ooo elf)
+  (let* ((sess (feat:make-session *feat-eng* elf *ooo-cfg*))
+         (t0   (current-time-ms))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (t1   (current-time-ms))
+         (ms   (let ((d (- t1 t0))) (if (> d 0) d 1))))
+    (feat:free-session! sess)
+    (/ (/ (* 1.0 ni) 1000.0) ms)))
+
+(display "=== M10 wall-clock benchmark (not part of aura test) ===\n")
+
+;; #89 BBV vs FF + mckpt save/load
+(let* ((s-ff  (feat:make-session *feat-eng* "workloads/arm64/coremark_1m.elf"))
+       (t0    (current-time-ms))
+       (n-ff  (feat:session-run-ff! s-ff 5000000))
+       (t1    (current-time-ms))
+       (mips-ff (/ (/ (* 1.0 n-ff) 1000.0) (let ((d (- t1 t0))) (if (> d 0) d 1))))
+       (s-bbv (feat:make-session *feat-eng* "workloads/arm64/coremark_1m.elf"))
+       (r-bbv (feat:collect-bbv! s-bbv 50000 64 5000000 'EL0))
+       (ratio (/ (cdr (assq 'mips r-bbv)) mips-ff)))
+  (display (string-append "  [#89 BBV] ff=" (n->s mips-ff) " MIPS bbv=" (n->s (cdr (assq 'mips r-bbv)))
+                          " MIPS ratio=" (n->s (* 100.0 ratio)) "% (target >= 70%) " (verdict (>= ratio 0.70)) "\n"))
+  (feat:free-session! s-ff) (feat:free-session! s-bbv))
+(let* ((s-a  (feat:make-session *feat-eng* "workloads/arm64/coremark_1m.elf" *ooo-cfg*))
+       (_n   (feat:session-run-ooo! s-a 500000))
+       (ts0  (current-time-ms))
+       (_sv  (mckpt:save-file! "/tmp/bench_mckpt_cm1m.bin" s-a))
+       (ts1  (current-time-ms))
+       (s-b  (feat:make-session *feat-eng* "workloads/arm64/coremark_1m.elf" *ooo-cfg*))
+       (tl0  (current-time-ms))
+       (_ld  (mckpt:load-file! "/tmp/bench_mckpt_cm1m.bin" s-b))
+       (tl1  (current-time-ms)))
+  (display (string-append "  [#89 mckpt] save=" (n->s (- ts1 ts0)) " ms load=" (n->s (- tl1 tl0))
+                          " ms sparse_npairs=" (n->s (mckpt:last-saved-npairs)) " (target <= 50 ms) "
+                          (verdict (and (<= (- ts1 ts0) 50) (<= (- tl1 tl0) 50))) "\n"))
+  (feat:free-session! s-a) (feat:free-session! s-b))
+
+(let lp ((es *elves*) (ds *dirs*))
+  (if (null? es) #t
+      (let* ((elf (car es))
+             (dir (car ds))
+             (ooo-mips (run-pure-ooo elf))
+             (sm (sampled:run! *feat-eng* elf (sampler:systematic 40000 1600 1500 5000000) *ooo-cfg*))
+             (sp (simpoint:run-fast! *feat-eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
+             (on (sampled:run-online! *feat-eng* elf (sampler:online 12000 32 0.06 1500 4000 5000000) *ooo-cfg* 0))
+             (c-btc (btc:make 1))
+             (rm (btc:run-memoized! *feat-eng* *btc-eng* c-btc elf 5000000 *ooo-cfg*))
+             (c-jit (btc:make 1))
+             (rj (jit-tbb:run-compiled-memo! *feat-eng* *btc-eng* c-jit elf 5000000 dir *ooo-cfg*))
+             (c-smm (btc:make 1))
+             (rs (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-smm elf (sampler:systematic 40000 2000 1000 5000000) dir *ooo-cfg*))
+             (sm-m (cdr (assq 'effective-mips sm)))
+             (sp-m (cdr (assq 'effective-mips sp)))
+             (on-m (cdr (assq 'effective-mips on)))
+             (btc-x (/ (cdr (assq 'mips rm)) ooo-mips))
+             (jit-x (/ (cdr (assq 'mips rj)) ooo-mips))
+             (rs-m (cdr (assq 'effective-mips rs))))
+        (display (string-append "  [" elf "] OOO=" (n->s ooo-mips) " MIPS\n"
+          "    #90 SMARTS=" (n->s sm-m) " MIPS (>=70 " (verdict (>= sm-m 70.0)) ")"
+          " | #91 SimPoint eval=" (n->s sp-m) " MIPS (>=70 " (verdict (>= sp-m 70.0)) ")"
+          " | #92 online=" (n->s on-m) " MIPS (>=70 " (verdict (>= on-m 70.0)) ")\n"
+          "    #93 BTC=" (n->s (cdr (assq 'mips rm))) " MIPS = " (n->s btc-x) "x OOO (>=1.5 " (verdict (>= btc-x 1.5)) ")"
+          " | #94 JIT=" (n->s (cdr (assq 'mips rj))) " MIPS = " (n->s jit-x) "x OOO (>=3 " (verdict (>= jit-x 3.0)) ")"
+          " | #94 sampled+memo=" (n->s rs-m) " MIPS (>=100 " (verdict (>= rs-m 100.0)) ")\n"))
+        (btc:free! c-btc) (btc:free! c-jit) (btc:free! c-smm)
+        (lp (cdr es) (cdr ds)))))
