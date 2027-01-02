@@ -186,7 +186,17 @@
                    (cur-st  (mc-ooo-get o0 o1 o2 o3 c 18))
                    (st      (mc-gs-get gs0 gs1 gs2 gs3 c 34)))
               (if (and (not (= cur-st prev-st)) (>= cur-st 0))
-                  (aset! scratch (+ 4 c) cur-st)
+                  (begin
+                    (aset! scratch (+ 4 c) cur-st)
+                    (let ((sline (shift-right cur-st 6)))
+                      (let inv-ex ((p 0))
+                        (if (< p ncores)
+                            (begin
+                              (if (and (not (= p c)) (= (shift-right (mc-gs-get gs0 gs1 gs2 gs3 p 35) 6) sline))
+                                  (mc-gs-set! gs0 gs1 gs2 gs3 p 35 -1)
+                                  0)
+                              (inv-ex (+ p 1)))
+                            0))))
                   0)
               (cond
                 ((= st 10)
@@ -232,7 +242,7 @@
                         (if (and (not (= p sc)) (= (aref scratch p) 1))
                             (if (= (mc-inv-l1d-core o0 o1 o2 o3 p saddr) 1)
                                 (if (= charge 1)
-                                    (let* ((p8  (+ (mc-ooo-get o0 o1 o2 o3 p 8) 24))
+                                    (let* ((p8  (mc-ooo-get o0 o1 o2 o3 p 8))
                                            (p8b (if (> sc-cyc p8) sc-cyc p8))
                                            (sq  (aref scratch 18))
                                            (eh  (aref scratch 19)))

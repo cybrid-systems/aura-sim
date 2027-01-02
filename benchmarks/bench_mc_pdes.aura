@@ -28,6 +28,9 @@
                               " T2=" (number->string ms2) "ms (" (number->string sp2) "x)"
                               " T4=" (number->string ms4) "ms (" (number->string sp4) "x)
 "))))
-  (list (list "workloads/arm64/mc_dot_1m.elf"     4)
-        (list "workloads/arm64/mc_dot_2c_1m.elf"  2)
-        (list "workloads/arm64/mc_stencil_1m.elf" 4)))
+  (list (list "workloads/arm64/mc_dot_1m.elf"         4)
+        (list "workloads/arm64/mc_dot_2c_1m.elf"      2)
+        (list "workloads/arm64/mc_stencil_1m.elf"     4)
+        (list "workloads/arm64/mc_matmul_4c_1m.elf"   4)
+        (list "workloads/arm64/mc_prodcons_2c_1m.elf" 2)
+        (list "workloads/arm64/mc_hist_4c_1m.elf"     4)))

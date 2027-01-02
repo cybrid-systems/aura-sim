@@ -73,6 +73,38 @@
         (list "workloads/arm64/mc_dot_2c_1m.elf"  2 3.8913 "MC_DOT_CRC=0x7632f57c")
         (list "workloads/arm64/mc_stencil_1m.elf" 4 6.1367 "MC_STENCIL_CRC=0x76fb90aa")))
 
+
+;; Held-out multicore workloads (never used for tuning: matmul 4c, lock-free SPSC prodcons 2c, false-shared atomic hist 4c)
+(for-each
+  (lambda (item)
+    (let* ((elf (list-ref item 0))
+           (nc  (list-ref item 1))
+           (crc (list-ref item 2))
+           (g5  (list-ref item 3))
+           (rf  (mcs:run-full-ooo! *eng* elf nc 64 *cfg*))
+           (pl  (mcs:plan nc 64 16000 256 2048 104 *cfg*))
+           (r1  (mcs:run-parallel! *eng* elf pl 1))
+           (r2  (mcs:run-parallel! *eng* elf pl 2))
+           (r4  (mcs:run-parallel! *eng* elf pl 4))
+           (fi  (cdr (assq 'agg-ipc rf)))
+           (si  (cdr (assq 'agg-ipc r4)))
+           (ge  (* 100.0 (/ (abs (- fi g5)) g5)))
+           (det (and (= (cdr (assq 'event-hash r1)) (cdr (assq 'event-hash r2)))
+                     (= (cdr (assq 'event-hash r1)) (cdr (assq 'event-hash r4)))
+                     (= (cdr (assq 'agg-ipc r1)) (cdr (assq 'agg-ipc r4))))))
+      (display (string-append "-- [HELD-OUT] " elf " (" (number->string nc) " cores) --
+"))
+      (check! (string-append elf ": >= 1M insts & byte-exact CRC vs gem5 v24.1")
+              (and (>= (cdr (assq 'insts rf)) 1000000)
+                   (str-contains? (cdr (assq 'stdout rf)) crc))
+              (string-append "insts=" (number->string (cdr (assq 'insts rf))) " expected=" crc " coh=" (number->string (cdr (assq 'coh-invalidations rf)))))
+      (check! (string-append elf ": bit-exact T=1/2/4 determinism")
+              det
+              (string-append "hash=" (number->string (cdr (assq 'event-hash r4))) " full=" (number->string fi) " samp=" (number->string si) " vs_gem5=" (number->string ge) "%"))))
+  (list (list "workloads/arm64/mc_matmul_4c_1m.elf"   4 "MC_MATMUL_CRC=0x8be66156"   7.561853)
+        (list "workloads/arm64/mc_prodcons_2c_1m.elf" 2 "MC_PRODCONS_CRC=0x7f01f06d" 0.662777)
+        (list "workloads/arm64/mc_hist_4c_1m.elf"     4 "MC_HIST_CRC=0xf70b7163"     5.255489)))
+
 (display (string-append "SUMMARY: " (number->string *pass*) " passed, " (number->string *fail*) " failed
 "))
 (if (> *fail* 0) (error "test_mc_pdes_sampling failed") #t)
