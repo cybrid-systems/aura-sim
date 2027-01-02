@@ -4,7 +4,7 @@
 (define (assert-true! label cond)
   (if cond #t (error (string-append "FAIL " label))))
 
-(define eng (ooocsub:load-engine! "/workspace/ad310-ci/aura/build/aura"
+(define eng (ooocsub:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
                                   "/workspace/aura-sim/lib/sim/ooo_csub_core.aura"
                                   "/tmp/aura-sim-ooocsub-cache"))
 

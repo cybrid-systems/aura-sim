@@ -1,4 +1,4 @@
-;; tests/test_hot_block_jit.aura — Verify #76 Hot-Block Profiling, Promotion & AOT/JIT-Safe Code Generation
+;; tests/test_hot_block_jit.aura — Verify Hot-Block Profiling, Promotion, --jit & Native AOT Compilation
 (require "lib/sim/test" all:)
 (require "lib/sim/memory" all:)
 (require "lib/sim/cpu_a64" all:)
@@ -6,6 +6,10 @@
 (require "lib/sim/hot_block_jit" all:)
 
 (test:begin "test_hot_block_jit")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
 
 ;; Multi-BB loop (5,000 iters = 20,003 insts): BB0 (0x1008) <-> BB1 (0x1014)
 (define *words*
@@ -20,7 +24,7 @@
     (let* ((mem (mem:make))
            (cpu (cpu:make mem))
            (tc  (bbtc:make 1024))
-           (mgr (hbjit:make tc 100 'interp)))
+           (mgr (hbjit:make tc 100 'jit)))
       (load-prog! mem *words* 4096)
       (cpu:set-pc! cpu 4096)
       (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
@@ -33,10 +37,10 @@
         (test:assert-eq 20003 steps "Exact 20003 steps")
         ;; Both BB0 (0x1008) and BB1 (0x1014) execute ~250 times in warmup (> threshold 100) -> 2 promotions!
         (test:assert-eq 2 (cdr (assoc 'promotions st)) "2 hot BBs promoted (BB0 & BB1)")
-        (display (list 'BENCH_HOT_JIT 'backend 'interp 'steps steps 'ms dt 'inst/s ips 'stats st))
+        (display (list 'BENCH_HOT_JIT 'steps steps 'ms dt 'inst/s ips 'stats st))
         (newline)))))
 
-(test:case "aot-safe-flat-loop-emission-and-throughput"
+(test:case "jit-safe-flat-loop-emission-and-throughput"
   (lambda ()
     (let* ((src (hbjit:emit-aot-safe-loop 50000 0))
            (fn  (eval src))
@@ -44,8 +48,18 @@
            (res (fn 0))
            (dt  (- (current-time-ms) t0))
            (ips (if (> dt 0) (quotient (* 50000 1000) dt) 0)))
-      (test:assert-eq 1250025000 res "AOT-safe flat loop computes exact sum(1..50000)")
-      (display (list 'BENCH_AOT_SAFE_LOOP 'iters 50000 'ms dt 'iter/s ips))
+      (test:assert-eq 1250025000 res "JIT/AOT-safe flat loop computes exact sum(1..50000)")
+      (display (list 'BENCH_FLAT_LOOP 'iters 50000 'ms dt 'iter/s ips))
+      (newline))))
+
+(test:case "aot-csub-native-kernel-compilation-and-throughput"
+  (lambda ()
+    (let* ((fn  (hbjit:compile-aot-kernel! *aura-bin* "/tmp/aura-sim-hbjit-aot" "hot-loop-sum" 0))
+           (t0  (current-time-ms))
+           (res (fn 50000000 0))
+           (dt  (- (current-time-ms) t0)))
+      (test:assert-eq 1250000025000000 res "AOT native kernel computes exact sum(1..50000000)")
+      (display (list 'BENCH_AOT_NATIVE 'iters 50000000 'ms dt 'res res))
       (newline))))
 
 (test:finish)

@@ -14,7 +14,7 @@
             ((string=? (substring hay i (+ i nn)) needle) #t)
             (else (lp (+ i 1)))))))
 
-(define eng (rv64fs:load-engine! "/workspace/ad310-ci/aura/build/aura"
+(define eng (rv64fs:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
                                  "/workspace/aura-sim/lib/sim/rv64_csub_cpu.aura"
                                  "/tmp/aura-sim-rv64fs-cache"))
 

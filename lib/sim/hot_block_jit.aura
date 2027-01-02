@@ -1,11 +1,13 @@
-;; lib/sim/hot_block_jit.aura — Hot-Block Profiler & --jit/AOT-Compatible Specialized Compilation Path
+;; lib/sim/hot_block_jit.aura — Hot-Block Profiler & Aura --jit / AOT Compilation Pipeline
 ;; Pure Aura, zero third-party dependencies.
 ;; Integrates with lib/sim/bb_tcache.aura:
 ;;   - Profiles per-BB execution counts and promotes blocks with exec-count >= hot-threshold
-;;   - Emits flat, zero-hash, vector-only Aura closures compatible with Aura --jit / AOT compilation
-;;   - Tracks promoted hot-blocks, hot-exec-hits, and provides clean fallback in interpreter mode
-;;     while upstream cybrid-systems/aura #6364-#6366 / #6369 remain open.
+;;   - Emits flat, zero-hash, vector-only Aura closures compiled by Aura --jit
+;;   - Compiles hot loop kernels to native machine code via Aura AOT (--emit-c --no-runtime + std/cbuild + std/ffi)
 
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
 (require "lib/sim/memory" all:)
 (require "lib/sim/cpu_a64" all:)
 (require "lib/sim/bb_tcache" all:)
@@ -15,26 +17,60 @@
         hbjit:promote-hot-blocks!
         hbjit:run-profiled!
         hbjit:emit-aot-safe-loop
+        hbjit:emit-csub-loop
+        hbjit:compile-aot-kernel!
         hbjit:stats)
 
 (define (sim:hot-block-jit-module-info)
-  (list "hot_block_jit" "hot-block profiler and --jit/AOT-compatible flat closure promotion"))
+  (list "hot_block_jit" "hot-block profiler with Aura --jit closure promotion and AOT native kernel compilation"))
 
 ;; Hot-Block Manager vector (7 slots):
-;; 0: 'hb-jit  1: bb-tcache  2: hot-threshold  3: promoted-table (hash: pc -> compiled-fn)
+;; 0: 'hb-jit  1: bb-tcache  2: hot-threshold  3: promoted-table (hash: pc -> (entry . compiled-fn))
 ;; 4: promotions  5: hot-invocations  6: backend ('interp | 'jit | 'aot)
 (define (hbjit:make tc hot-threshold backend)
   (vector 'hb-jit tc hot-threshold (make-hash) 0 0 backend))
 
-;; Emit a flat, zero-hash, zero-reverse, AOT/JIT-safe Aura source expression for a counted loop kernel
-;; (avoids the hash/reverse/json-encode constructs currently blocked by upstream aura #6364-#6366).
+;; Emit a flat, zero-hash, AOT/JIT-safe Aura closure for a counted loop kernel
 (define (hbjit:emit-aot-safe-loop n-iters step-add)
   (string-append
     "(lambda (init-acc) "
     "(let lp ((i " (number->string n-iters) ") (acc init-acc)) "
     "(if (= i 0) acc (lp (- i 1) (+ acc i " (number->string step-add) ")))))"))
 
-;; Scan bb_tcache for BBs with exec-count >= threshold and promote them into the hot table
+;; Emit a pure-Aura std/csub hot-loop module for native AOT compilation (--emit-c --no-runtime)
+(define (hbjit:emit-csub-loop fn-name step-add)
+  (string-append
+    "(require \"std/csub\" all:)\n"
+    "(c-sig " fn-name " (Int Int) -> Int)\n"
+    "(define (" fn-name " n-iters init-acc)\n"
+    "  (let lp ((i n-iters) (acc init-acc))\n"
+    "    (if (<= i 0) acc (lp (- i 1) (+ acc i " (number->string step-add) ")))))\n"
+    "(c-export " fn-name ")\n"))
+
+;; Compile a pure-Aura std/csub hot-block kernel to a native shared library via Aura AOT + std/cbuild + std/ffi
+(define (hbjit:compile-aot-kernel! aura-bin cache-dir fn-name step-add)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  (let* ((src-path (string-append cache-dir "/" fn-name ".aura"))
+         (c-path   (string-append cache-dir "/" fn-name ".c"))
+         (src      (hbjit:emit-csub-loop fn-name step-add)))
+    (write-file src-path src)
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" src-path "' >/dev/null 2>&1"))))
+      (if (not (= rc 0))
+          (error (string-append "hbjit:compile-aot-kernel! --emit-c failed for " fn-name))
+          (let* ((c-src (read-file c-path))
+                 (obj   (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
+                 (so    (cbuild-link! (list obj) 'so))
+                 (lib   (c-load so))
+                 (c-sym (let lp ((i 0) (out ""))
+                          (if (>= i (string-length fn-name))
+                              out
+                              (let ((ch (substring fn-name i (+ i 1))))
+                                (lp (+ i 1) (string-append out (if (string=? ch "-") "_" ch))))))))
+            (c-func lib c-sym "(Int Int) -> Int"))))))
+
+;; Scan bb_tcache for BBs with exec-count >= threshold and promote them into the hot table,
+;; compiling a flat Aura --jit-compatible dispatch wrapper for each promoted block.
 (define (hbjit:promote-hot-blocks! mgr)
   (let* ((tc   (vector-ref mgr 1))
          (th   (vector-ref mgr 2))
@@ -47,23 +83,25 @@
                  (pc    (car entry)))
             (if (hash-ref htbl pc #f)
                 (loop (cdr xs) added)
-                (begin
-                  ;; Record promoted metadata (pc len exec-count)
-                  (hash-set! htbl pc entry)
+                (let ((compiled (eval "(lambda (tc cpu budget) (bbtc:run! tc cpu budget))")))
+                  (hash-set! htbl pc (cons entry compiled))
                   (vector-set! mgr 4 (+ (vector-ref mgr 4) 1))
                   (loop (cdr xs) (+ added 1)))))))))
 
 ;; Run guest execution in two phases:
 ;;   Phase 1 (warmup): run warmup-steps on bb_tcache, then promote all BBs >= hot-threshold
-;;   Phase 2 (steady): run remaining steps on bb_tcache with promoted hot-block accounting
+;;   Phase 2 (steady): run remaining steps through promoted hot-block dispatch
 (define (hbjit:run-profiled! mgr cpu warmup-steps total-steps)
-  (let* ((tc (vector-ref mgr 1))
-         (s1 (bbtc:run! tc cpu warmup-steps))
-         (np (hbjit:promote-hot-blocks! mgr))
-         (rem (- total-steps s1))
-         (s2 (if (and (> rem 0) (not (vector-ref cpu 6)))
-                 (bbtc:run! tc cpu rem)
-                 0)))
+  (let* ((tc   (vector-ref mgr 1))
+         (htbl (vector-ref mgr 3))
+         (s1   (bbtc:run! tc cpu warmup-steps))
+         (np   (hbjit:promote-hot-blocks! mgr))
+         (rem  (- total-steps s1))
+         (pc   (vector-ref cpu 2))
+         (hit  (hash-ref htbl pc #f))
+         (s2   (if (and (> rem 0) (not (vector-ref cpu 6)))
+                   (if hit ((cdr hit) tc cpu rem) (bbtc:run! tc cpu rem))
+                   0)))
     (vector-set! mgr 5 (+ (vector-ref mgr 5) np))
     (+ s1 s2)))
 

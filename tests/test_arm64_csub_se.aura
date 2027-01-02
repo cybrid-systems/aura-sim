@@ -24,7 +24,7 @@
     (let ((n (cpu:run! cpu max-insts)))
       (list n (se:exit-code env) (se:stdout env)))))
 
-(define eng (a64se:load-engine! "/workspace/ad310-ci/aura/build/aura"
+(define eng (a64se:load-engine! (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura"))
                                 "/workspace/aura-sim/lib/sim/arm64_csub_cpu.aura"
                                 "/tmp/aura-sim-a64se-cache"))
 

@@ -7,7 +7,7 @@
 
 (test:begin "test_csub_ffi")
 
-(define *aura-bin* "/workspace/ad310-ci/aura/build/aura")
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
 (define *bridge* (csub-bridge:load! *aura-bin* "lib/sim/csub_kernels.aura" "/tmp/aura-sim-csub-cache"))
 
 (define (make-i64-buf n)
