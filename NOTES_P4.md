@@ -143,3 +143,28 @@ All 5 new held-out ELFs (`workloads/arm64/p4_heldout/`) measured on Pi 4 (`n=12`
 | `ho_bsearch_hash.elf` | 1 | `0.7354 ± 0.0115` | `962,550` | `41,760` | `5,126` | `0xe7bb9346` | `9831557adc9a1d31` |
 | `ho_mc_spmv_4c.elf` | 4 | `9.0656 ± 0.1179` | `19,068,173` | `1,192` | `41,051` | `0xd940ac35` | `252ba81cc9d03e3a` |
 | `ho_mc_reduce_4c.elf` | 4 | `9.0480 ± 0.5208` | `14,929,179` | `1,764` | `3,705` | `0xcf57456e` | `49ce8cec05bab228` |
+
+### 7.5 Single-Shot Evaluation on NEW Frozen Held-Out Set (Zero Parameter Tuning)
+Initial run on `dbba639` uncovered two pure simulator correctness bugs (zero parameter tuning):
+1. Missing AArch64 `CCMP / CCMN` ISA decode in `a64-ooo-run-batch` caused `ho_mergesort.elf` to halt at inst `7,336`.
+2. Missing MSHR secondary-miss fill-ready wait (`ooo[17]/ooo[23]`) allowed `ldr x1, [x1]` to get a fake 4-cycle L1D hit on a cache line still in flight from `ldp [x1, #8]` (`ho_llist_chase.elf`: `1.242` -> `0.2936` vs real `0.3001`).
+
+After fixing those two bugs (with **zero** parameter changes and P1–P3 100% bit-identical):
+
+| Split / Workload | Cores | Real Pi 4 IPC (95% CI) | Before (gem5 cfg) | After (A72 R3) | Real vs Sim `br_mp` | Real vs Sim `l1dr` | CRC Match |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **NEW HO** `ho_mergesort.elf` | 1 | `1.1520 ± 0.0049` | `1.2236` (`6.21%`) | **`1.1673` (`1.33%`)** | `35,664` vs `31,505` | `274` vs `147` | `0x9965d902` EXACT |
+| **NEW HO** `ho_llist_chase.elf` | 1 | `0.3001 ± 0.0068` | `0.5696` (`89.80%`) | **`0.2936` (`2.17%`)** | `18` vs `6` | `49,523` vs `42,271` | `0xe78888d6` EXACT |
+| **NEW HO** `ho_bsearch_hash.elf` | 1 | `0.7354 ± 0.0115` | `0.7952` (`8.14%`) | **`0.7130` (`3.04%`)** | `41,760` vs `38,331` | `5,126` vs `1,101` | `0xe7bb9346` EXACT |
+| **NEW 1c Held-Out MAPE** | **3 ELFs** | — | **`34.72%`** | **`2.18%`** (**PASS `<= 10.0%`**) | — | — | **3/3 EXACT** |
+| **NEW HO** `ho_mc_spmv_4c.elf` | 4 | `9.0656 ± 0.1179` | `7.1674` (`20.94%`) | **`8.9263` (`1.54%`)** | — | — | `0xd940ac35` EXACT |
+| **NEW HO** `ho_mc_reduce_4c.elf` | 4 | `9.0480 ± 0.5208` | `7.7826` (`13.99%`) | **`8.3883` (`7.29%`)** | — | — | `0xcf57456e` EXACT |
+| **NEW 4c Held-Out MAPE** | **2 ELFs** | — | **`17.46%`** | **`4.41%`** (**PASS `<= 15.0%`**) | — | — | **2/2 EXACT** |
+
+### 7.6 Regression & Safety Verification
+- `test_ooo_csub.aura`: **PASS** (`4-heldout MAPE = 2.23% <= 2.4%`, bit-identical)
+- `test_smarts_sampled.aura`: **3/3 PASS**
+- `test_mc_pdes_sampling.aura`: **19/19 PASS**
+- `AURA_SIM_BOUNDS_CHECK=1`: **PASS**
+- Default functional paths (`arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura`): **0 lines** changed since `6a62b3a`.
+- Raspberry Pi 4: all 4 cores restored to `ondemand` governor and `/tmp` cleaned after every measurement session.
