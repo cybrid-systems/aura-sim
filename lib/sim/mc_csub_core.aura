@@ -249,7 +249,42 @@
                       0)))
               0)
           (lp-c (+ sc 1)))
-        0)))
+        ;; Shared L2 / tol2bus MSHR & bus queuing contention across active cores in this epoch:
+        ;; track per-core L1D misses (ooo[15]) delta since last epoch in scratch[24..27].
+        ;; When concurrent misses contend on shared L2 bus or burst to DRAM (cold init fill),
+        ;; charge deterministic bus queuing + DRAM miss delta (charge=1 only).
+        (let* ((m0 (- (mc-ooo-get o0 o1 o2 o3 0 5) (aref scratch 24)))
+               (m1 (- (mc-ooo-get o0 o1 o2 o3 1 5) (aref scratch 25)))
+               (m2 (- (mc-ooo-get o0 o1 o2 o3 2 5) (aref scratch 26)))
+               (m3 (- (mc-ooo-get o0 o1 o2 o3 3 5) (aref scratch 27)))
+               (d0 (if (> m0 0) m0 0)) (d1 (if (> m1 0) m1 0))
+               (d2 (if (> m2 0) m2 0)) (d3 (if (> m3 0) m3 0))
+               (tot (+ d0 d1 d2 d3))
+               (act (+ (aref scratch 0) (aref scratch 1) (aref scratch 2) (aref scratch 3))))
+          (aset! scratch 24 (mc-ooo-get o0 o1 o2 o3 0 5))
+          (aset! scratch 25 (mc-ooo-get o0 o1 o2 o3 1 5))
+          (aset! scratch 26 (mc-ooo-get o0 o1 o2 o3 2 5))
+          (aset! scratch 27 (mc-ooo-get o0 o1 o2 o3 3 5))
+          (if (and (= charge 1) (> tot 0))
+              (let lp-q ((c 0))
+                (if (< c ncores)
+                    (let ((dc (cond ((= c 0) d0) ((= c 1) d1) ((= c 2) d2) (else d3))))
+                      (if (> dc 0)
+                          (let* (;; Cold DRAM burst penalty when single core streams >= 4 misses/64 insts (L2 miss ~120c vs 60c)
+                                 (dram-pen (if (= act 1) (* dc 32) 0))
+                                 ;; Shared tol2bus queuing when >= 2 cores are active and multiple misses contend
+                                 (bus-pen  (if (and (>= act 2) (>= tot 2)) (* (- tot 1) 2) 0))
+                                 (add-cyc  (+ dram-pen bus-pen)))
+                            (if (> add-cyc 0)
+                                (let ((c0 (+ (mc-ooo-get o0 o1 o2 o3 c 0) add-cyc))
+                                      (c8 (+ (mc-ooo-get o0 o1 o2 o3 c 8) add-cyc)))
+                                  (mc-ooo-set! o0 o1 o2 o3 c 0 c0)
+                                  (mc-ooo-set! o0 o1 o2 o3 c 8 c8))
+                                0))
+                          0)
+                      (lp-q (+ c 1)))
+                    0))
+              0)))))
 
 ;; Clear gs[0..3] and scratch[0..3]
 (c-sig mc-clear-state! ((Ptr (Array Int 96)) (Ptr (Array Int 96)) (Ptr (Array Int 96)) (Ptr (Array Int 96))
@@ -260,7 +295,7 @@
         (begin (aset! gs0 i 0) (aset! gs1 i 0) (aset! gs2 i 0) (aset! gs3 i 0) (clr (+ i 1)))
         0))
   (let cs ((i 0))
-    (if (< i 24) (begin (aset! scratch i 0) (cs (+ i 1))) 0))
+    (if (< i 32) (begin (aset! scratch i 0) (cs (+ i 1))) 0))
   0)
 
 ;; Full multicore OOO reference run
@@ -441,6 +476,7 @@
       (if (< c 4)
           (begin (aset! scratch (+ 8 c)  (mc-gs-get gs0 gs1 gs2 gs3 c 33))
                  (aset! scratch (+ 12 c) (mc-ooo-get o0 o1 o2 o3 c 0))
+                 (aset! scratch (+ 24 c) (mc-ooo-get o0 o1 o2 o3 c 5))
                  (rb (+ c 1)))
           0))
     (let dep ((ep 0))
