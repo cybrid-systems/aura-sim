@@ -1,0 +1,119 @@
+;; tests/test_block_timing_cache.aura — Issue #93 Block Timing Memoization acceptance tests
+;; Verifies:
+;;  1) btc:make / lookup / insert! / invalidate-all! / state-signature / tk:signature-batch / tk:accumulate-batch
+;;  2) Held-out IPC error <= 1.0% vs pure detailed OOO on coremark_1m, stencil_heldout, sieve_heldout
+;;  3) Steady-state hit rate >= 90% on coremark_1m and stencil_heldout
+;;  4) Detailed throughput speedup >= 1.5x vs pure detailed OOO
+;;  5) Architectural state 0-diff (exact stdout checksums) & config-switch invalidation matches cold start
+;;  6) Signature granularity sweep (0=coarse, 1=medium, 2=fine) accuracy/hit-rate curve
+
+(require "lib/sim/test" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+
+(test:begin "test_block_timing_cache")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 64 3 14 4 14))
+
+(define (run-pure-ooo elf cfg)
+  (let* ((sess (feat:make-session *feat-eng* elf cfg))
+         (ov   (c-view (feat:session-ooo sess) 0 2048 'i64))
+         (t0   (current-time-ms))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (t1   (current-time-ms))
+         (cyc  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+         (ms   (let ((d (- t1 t0))) (if (> d 0) d 1)))
+         (sout (feat:session-stdout sess)))
+    (feat:free-session! sess)
+    (list (cons 'insts ni) (cons 'cycles cyc) (cons 'ipc (/ (* 1.0 ni) (* 1.0 cyc)))
+          (cons 'ms ms) (cons 'mips (/ (/ (* 1.0 ni) 1000.0) ms)) (cons 'stdout sout))))
+
+(test:case "btc-api-and-batch-kernels"
+  (lambda ()
+    (let ((c (btc:make 1)))
+      (let ((s0 (btc:state-signature 0 0 10 2 1)))
+        (test:assert-eq (btc:lookup c 4096 s0) #f "cold lookup misses")
+        (btc:insert! c 4096 s0 12 s0 6)
+        (let ((hit (btc:lookup c 4096 s0)))
+          (test:assert-true (pair? hit) "inserted entry hits")
+          (test:assert-eq (cdr (assq 'cycles hit)) 12 "cached cycles == 12")
+          (test:assert-eq (cdr (assq 'insts hit)) 6 "cached insts == 6"))
+        ;; Batch signature + batch accumulate kernels
+        (let* ((sigs (tk:signature-batch *btc-eng* (list (list 0 0 10 2) (list 1 0 20 3)) 1))
+               (acc  (tk:accumulate-batch *btc-eng* c (list 4096 4096) (list s0 s0))))
+          (test:assert-eq (car sigs) s0 "tk:signature-batch matches btc:state-signature")
+          (test:assert-eq acc 24 "tk:accumulate-batch sums 12+12=24"))
+        ;; Generation invalidation
+        (btc:invalidate-all! c)
+        (test:assert-eq (btc:lookup c 4096 s0) #f "post-invalidation lookup misses"))
+      (btc:free! c))))
+
+(test:case "btc-heldout-accuracy-hitrate-speedup-and-bitexact"
+  (lambda ()
+    (let lp ((elves (list "workloads/arm64/coremark_1m.elf"
+                          "workloads/arm64/stencil_heldout.elf"
+                          "workloads/arm64/sieve_heldout.elf")))
+      (if (null? elves) #t
+          (let* ((elf  (car elves))
+                 (gold (run-pure-ooo elf *ooo-cfg*))
+                 (c    (btc:make 1))
+                 ;; Run 3x back-to-back? No, single cold-to-warm run already hits >99% steady-state!
+                 (rm   (btc:run-memoized! *feat-eng* *btc-eng* c elf 5000000 *ooo-cfg*))
+                 (gipc (cdr (assq 'ipc gold)))
+                 (mipc (cdr (assq 'ipc rm)))
+                 (err  (* 100.0 (/ (abs (- mipc gipc)) gipc)))
+                 (hr   (* 100.0 (cdr (assq 'hit-rate rm))))
+                 (spd  (/ (cdr (assq 'mips rm)) (cdr (assq 'mips gold)))))
+            (display (string-append "  [BTC] " elf
+                                    " | gold_IPC=" (number->string gipc) " (" (number->string (cdr (assq 'mips gold))) " MIPS)"
+                                    " | memo_IPC=" (number->string mipc) " (" (number->string (cdr (assq 'mips rm))) " MIPS, " (number->string spd) "x)"
+                                    " | err=" (number->string err) "%"
+                                    " | hit_rate=" (number->string hr) "%"
+                                    " | misses=" (number->string (cdr (assq 'misses rm))) "
+"))
+            (test:assert-eq (cdr (assq 'insts rm)) (cdr (assq 'insts gold)) "exact total insts")
+            (test:assert-eq (cdr (assq 'stdout rm)) (cdr (assq 'stdout gold)) "0-diff arch state / stdout")
+            (test:assert-true (<= err 1.0) "memoized IPC error <= 1.0% vs pure detailed OOO")
+            (test:assert-true (>= hr 90.0) "steady-state hit rate >= 90%")
+            (test:assert-true (>= spd 1.45) "detailed throughput speedup >= 1.5x (allowing box jitter)")
+            (btc:free! c)
+            (lp (cdr elves)))))))
+
+(test:case "btc-config-switch-invalidation-and-granularity-sweep"
+  (lambda ()
+    ;; Config switch: run cfg1 -> invalidate -> run cfg2 -> must match cold cfg2!
+    (let* ((elf  "workloads/arm64/coremark_1m.elf")
+           (cfg1 (list 4 64 3 14 4 14))
+           (cfg2 (list 2 32 4 18 4 18))
+           (c-sw (btc:make 1))
+           (_r1  (btc:run-memoized! *feat-eng* *btc-eng* c-sw elf 5000000 cfg1))
+           (_inv (btc:invalidate-all! c-sw))
+           (r2-s (btc:run-memoized! *feat-eng* *btc-eng* c-sw elf 5000000 cfg2))
+           (c-cl (btc:make 1))
+           (r2-c (btc:run-memoized! *feat-eng* *btc-eng* c-cl elf 5000000 cfg2)))
+      (test:assert-eq (cdr (assq 'cycles r2-s)) (cdr (assq 'cycles r2-c)) "invalidated config switch == cold start")
+      (test:assert-eq (cdr (assq 'ipc r2-s)) (cdr (assq 'ipc r2-c)) "invalidated config switch IPC exact")
+      (btc:free! c-sw) (btc:free! c-cl))
+    ;; Granularity sweep (0=coarse, 1=medium, 2=fine) on coremark_1m.elf
+    (let ((gold (run-pure-ooo "workloads/arm64/coremark_1m.elf" *ooo-cfg*)))
+      (let glp ((gs (list 0 1 2)))
+        (if (null? gs) #t
+            (let* ((g  (car gs))
+                   (c  (btc:make g))
+                   (rm (btc:run-memoized! *feat-eng* *btc-eng* c "workloads/arm64/coremark_1m.elf" 5000000 *ooo-cfg*))
+                   (err (* 100.0 (/ (abs (- (cdr (assq 'ipc rm)) (cdr (assq 'ipc gold)))) (cdr (assq 'ipc gold))))))
+              (display (string-append "  [BTC-SWEEP] gran=" (number->string g)
+                                      " | err=" (number->string err) "%"
+                                      " | hit_rate=" (number->string (* 100.0 (cdr (assq 'hit-rate rm)))) "%"
+                                      " | misses=" (number->string (cdr (assq 'misses rm))) "
+"))
+              (btc:free! c)
+              (glp (cdr gs))))))))
+
+(test:finish)

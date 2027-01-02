@@ -1,0 +1,242 @@
+;; lib/sim/block_timing_cache.aura — Per-Basic-Block, Microarch-State-Signature Timing Memoization
+;; Issue #93: Caches (bb-id, state-sig) -> (cycles, exit-sig, hits) with generation invalidation,
+;; configurable signature granularity (0=coarse, 1=medium, 2=fine), and std/csub batch execution.
+
+(require "std/cbuild" all:)
+(require "std/ffi" all:)
+(require "std/process" all:)
+(require "lib/sim/feature_profile" all:)
+
+(export sim:block-timing-cache-info
+        btc:load-engine!
+        btc:make
+        btc:free!
+        btc:generation
+        btc:granularity
+        btc:state-signature
+        btc:lookup
+        btc:insert!
+        btc:invalidate-all!
+        btc:stats
+        btc:table-ptr
+        btc:meta-ptr
+        tk:signature-batch
+        tk:accumulate-batch
+        btc:run-memoized!)
+
+(define (sim:block-timing-cache-info)
+  (list "block_timing_cache" "Per-basic-block microarch-state-signature timing cache (std/csub + Aura API)"))
+
+;; Compile & load btc_csub.aura -> .so
+(define (btc:load-engine! aura-bin cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (cbuild-set-root! (string-append cache-dir "/cbuild"))
+  (let* ((tmp-aura (string-append cache-dir "/btc_csub.aura"))
+         (tmp-c    (string-append cache-dir "/btc_csub.c")))
+    (write-file tmp-aura (read-file "lib/sim/btc_csub.aura"))
+    (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' >/dev/null 2>&1"))))
+      (if (not (= rc 0))
+          (error "btc: aura --emit-c failed on lib/sim/btc_csub.aura")
+          #t))
+    (let* ((c-src (read-file tmp-c))
+           (obj   (cbuild-object! c-src (string-append "-O3 -fPIC -I'" cache-dir "'")))
+           (so    (cbuild-link! (list obj) 'so))
+           (lib   (c-load so))
+           (libc  (c-load "libc.so.6")))
+      (vector 'btc-engine lib
+              ;; 2: a64_btc_run_batch(ram, outbuf, gs, ooo, btc, meta, gran, max_insts)
+              (c-func lib  "a64_btc_run_batch"   "(Opaque Opaque Opaque Opaque Opaque Opaque Int Int) -> Int")
+              ;; 3: tk_signature_batch(in_events, out_sigs, n, gran)
+              (c-func lib  "tk_signature_batch"  "(Opaque Opaque Int Int) -> Int")
+              ;; 4: tk_accumulate_batch(btc, pcs, sigs, n, gen)
+              (c-func lib  "tk_accumulate_batch" "(Opaque Opaque Opaque Int Int) -> Int")
+              ;; 5: memset
+              (c-func libc "memset"              "(Opaque Int Int) -> Opaque")))))
+
+;; Create a Block Timing Cache (4096-entry native table + metadata + generation counter)
+;; gran: 0=coarse (4 states), 1=medium (64 states, default), 2=fine (256 states)
+(define (btc:make . args)
+  (let* ((gran (if (pair? args) (car args) 1))
+         (tbl  (c-alloc (* 32768 8)))
+         (meta (c-alloc (* 16 8)))
+         (libc (c-load "libc.so.6"))
+         (cms  (c-func libc "memset" "(Opaque Int Int) -> Opaque")))
+    (cms tbl  0 (* 32768 8))
+    (cms meta 0 (* 16 8))
+    (let ((mv (c-view meta 0 16 'i64)))
+      (c-view-set! mv 0 1)) ;; initial code_gen = 1 (0 reserved for empty slots)
+    (vector 'btc tbl meta gran 1)))
+
+(define (btc:free! cache)
+  (c-free (vector-ref cache 1))
+  (c-free (vector-ref cache 2))
+  #t)
+
+(define (btc:table-ptr cache)   (vector-ref cache 1))
+(define (btc:meta-ptr cache)    (vector-ref cache 2))
+(define (btc:granularity cache) (vector-ref cache 3))
+(define (btc:generation cache)  (c-view-ref (c-view (vector-ref cache 2) 0 16 'i64) 0))
+
+;; Compute discrete microarch state signature (identical to btc-compute-sig in btc_csub.aura)
+(define (btc:state-signature l1-miss bp-miss rob-occ ghr gran)
+  (let* ((l1-bit  (if (> l1-miss 0) 1 0))
+         (bp-bit  (if (> bp-miss 0) 1 0))
+         (base2   (bitwise-ior l1-bit (arithmetic-shift bp-bit 1))))
+    (if (= gran 0)
+        base2
+        (let ((rob-bkt (if (< rob-occ 16) 0 (if (< rob-occ 32) 1 (if (< rob-occ 48) 2 3)))))
+          (if (= gran 1)
+              (bitwise-ior base2 (bitwise-ior (arithmetic-shift rob-bkt 2)
+                                              (arithmetic-shift (bitwise-and ghr 3) 4)))
+              (bitwise-ior base2 (bitwise-ior (arithmetic-shift rob-bkt 2)
+                                              (arithmetic-shift (bitwise-and ghr 15) 4))))))))
+
+(define (btc-slot-index pc sig)
+  (bitwise-and (bitwise-xor (arithmetic-shift pc -2) (* sig 131)) 4095))
+
+(define (btc-slot-tag pc gen sig)
+  (bitwise-ior (arithmetic-shift (arithmetic-shift pc -2) 20)
+               (bitwise-ior (arithmetic-shift (bitwise-and gen 1023) 10)
+                            (bitwise-and sig 1023))))
+
+;; Lookup (pc, sig) in BTC; returns alist '(cycles exit-sig insts hits) or #f on miss
+(define (btc:lookup cache pc sig)
+  (let* ((gen  (btc:generation cache))
+         (idx  (btc-slot-index pc sig))
+         (base (* idx 8))
+         (tag  (btc-slot-tag pc gen sig))
+         (tv   (c-view (vector-ref cache 1) 0 32768 'i64)))
+    (if (= (c-view-ref tv base) tag)
+        (list (cons 'cycles   (arithmetic-shift (+ (c-view-ref tv (+ base 1)) 128) -8))
+              (cons 'cycles-256 (c-view-ref tv (+ base 1)))
+              (cons 'exit-sig (c-view-ref tv (+ base 2)))
+              (cons 'insts    (c-view-ref tv (+ base 3)))
+              (cons 'hits     (c-view-ref tv (+ base 4)))
+              (cons 'end-pc   (c-view-ref tv (+ base 5))))
+        #f)))
+
+;; Insert (pc, sig) -> (cycles, exit-sig, insts, [end-pc]) into BTC
+(define (btc:insert! cache pc sig cycles exit-sig insts . args)
+  (let* ((end-pc (if (pair? args) (car args) (+ pc (* insts 4))))
+         (gen    (btc:generation cache))
+         (idx    (btc-slot-index pc sig))
+         (base   (* idx 8))
+         (tag    (btc-slot-tag pc gen sig))
+         (tv     (c-view (vector-ref cache 1) 0 32768 'i64)))
+    (c-view-set! tv base       tag)
+    (c-view-set! tv (+ base 1) (arithmetic-shift cycles 8))
+    (c-view-set! tv (+ base 2) exit-sig)
+    (c-view-set! tv (+ base 3) insts)
+    (c-view-set! tv (+ base 4) 0)
+    (c-view-set! tv (+ base 5) 40)
+    (c-view-set! tv (+ base 6) (* cycles 16))
+    (c-view-set! tv (+ base 7) end-pc)
+    #t))
+
+;; O(1) generation invalidation (on config change or code-page store)
+(define (btc:invalidate-all! cache)
+  (let* ((mv   (c-view (vector-ref cache 2) 0 16 'i64))
+         (ngen (+ (c-view-ref mv 0) 1))
+         (safe (if (> ngen 1020) 1 ngen)))
+    ;; If generation wraps, zero the table
+    (if (= safe 1)
+        (let ((libc (c-load "libc.so.6")))
+          ((c-func libc "memset" "(Opaque Int Int) -> Opaque") (vector-ref cache 1) 0 (* 32768 8)))
+        #t)
+    (c-view-set! mv 0 safe)
+    (c-view-set! mv 1 0)
+    (c-view-set! mv 2 0)
+    (c-view-set! mv 3 0)
+    (c-view-set! mv 4 0)
+    (c-view-set! mv 5 0)
+    (c-view-set! mv 6 0)
+    (c-view-set! mv 7 0)
+    safe))
+
+;; Reset only per-run counters (hits/misses/cycles/cur_sig) while keeping cached entries live!
+(define (btc:reset-run-counters! cache)
+  (let ((mv (c-view (vector-ref cache 2) 0 16 'i64)))
+    (c-view-set! mv 1 0) (c-view-set! mv 2 0) (c-view-set! mv 3 0)
+    (c-view-set! mv 4 0) (c-view-set! mv 5 0) (c-view-set! mv 6 0) (c-view-set! mv 7 0)
+    #t))
+
+(define (btc:stats cache)
+  (let* ((mv   (c-view (vector-ref cache 2) 0 16 'i64))
+         (hits (c-view-ref mv 1))
+         (miss (c-view-ref mv 2))
+         (tot  (+ hits miss)))
+    (list (cons 'generation     (c-view-ref mv 0))
+          (cons 'hits           hits)
+          (cons 'misses         miss)
+          (cons 'hit-rate       (if (> tot 0) (/ (* 1.0 hits) (* 1.0 tot)) 0.0))
+          (cons 'memo-cycles    (c-view-ref mv 3))
+          (cons 'cur-sig        (c-view-ref mv 4))
+          (cons 'bp-misses      (c-view-ref mv 5))
+          (cons 'l1d-misses     (c-view-ref mv 6))
+          (cons 'detail-insts   (c-view-ref mv 7)))))
+
+;; Batch timing-kernel: compute signatures for a list of (l1m bpm rocc ghr) lists via std/csub
+(define (tk:signature-batch btc-eng events gran)
+  (let* ((n    (min (length events) 256))
+         (inb  (c-alloc (* 1024 8)))
+         (outb (c-alloc (* 1024 8)))
+         (iv   (c-view inb  0 (* n 4) 'i64))
+         (ov   (c-view outb 0 n 'i64)))
+    (let lp ((es events) (i 0))
+      (if (or (null? es) (>= i n)) #t
+          (let ((e (car es)) (off (* i 4)))
+            (c-view-set! iv off       (list-ref e 0))
+            (c-view-set! iv (+ off 1) (list-ref e 1))
+            (c-view-set! iv (+ off 2) (list-ref e 2))
+            (c-view-set! iv (+ off 3) (list-ref e 3))
+            (lp (cdr es) (+ i 1)))))
+    ((vector-ref btc-eng 3) inb outb n gran)
+    (let ((res (let rlp ((i 0) (acc '()))
+                 (if (>= i n) (reverse acc) (rlp (+ i 1) (cons (c-view-ref ov i) acc))))))
+      (c-free inb) (c-free outb) res)))
+
+;; Batch timing-kernel: accumulate cached cycles for parallel lists of pcs and sigs via std/csub
+(define (tk:accumulate-batch btc-eng cache pcs sigs)
+  (let* ((n    (min (min (length pcs) (length sigs)) 1024))
+         (pb   (c-alloc (* 1024 8)))
+         (sb   (c-alloc (* 1024 8)))
+         (pv   (c-view pb 0 n 'i64))
+         (sv   (c-view sb 0 n 'i64)))
+    (let lp ((ps pcs) (ss sigs) (i 0))
+      (if (>= i n) #t
+          (begin (c-view-set! pv i (car ps))
+                 (c-view-set! sv i (car ss))
+                 (lp (cdr ps) (cdr ss) (+ i 1)))))
+    (let ((tot ((vector-ref btc-eng 4) (vector-ref cache 1) pb sb n (btc:generation cache))))
+      (c-free pb) (c-free sb) tot)))
+
+;; Run a real ARM64 ELF through per-block microarch-state-signature timing memoization!
+(define (btc:run-memoized! feat-eng btc-eng cache elf-path max-insts . args)
+  (let* ((ooo-cfg (if (pair? args) (car args) (list 4 64 3 14 4 14)))
+         (sess    (feat:make-session feat-eng elf-path ooo-cfg))
+         (run-fn  (vector-ref btc-eng 2))
+         (gran    (btc:granularity cache)))
+    (btc:reset-run-counters! cache)
+    (let* ((t0   (current-time-ms))
+           (ni   (run-fn (feat:session-ram sess) (feat:session-outbuf sess)
+                         (feat:session-gs sess)  (feat:session-ooo sess)
+                         (vector-ref cache 1)    (vector-ref cache 2)
+                         gran max-insts))
+           (t1   (current-time-ms))
+           (ms   (let ((d (- t1 t0))) (if (> d 0) d 1)))
+           (st   (btc:stats cache))
+           (cyc  (let ((c (cdr (assq 'memo-cycles st)))) (if (> c 0) c 1)))
+           (ipc  (/ (* 1.0 ni) (* 1.0 cyc)))
+           (mips (/ (/ (* 1.0 ni) 1000.0) ms))
+           (sout (feat:session-stdout sess)))
+      (feat:free-session! sess)
+      (list (cons 'insts       ni)
+            (cons 'cycles      cyc)
+            (cons 'ipc         ipc)
+            (cons 'ms          ms)
+            (cons 'mips        mips)
+            (cons 'hit-rate    (cdr (assq 'hit-rate st)))
+            (cons 'hits        (cdr (assq 'hits st)))
+            (cons 'misses      (cdr (assq 'misses st)))
+            (cons 'detail-insts (cdr (assq 'detail-insts st)))
+            (cons 'stdout      sout)))))

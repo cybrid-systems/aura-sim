@@ -47,3 +47,13 @@
     - `stencil_heldout.elf`: Gold `2.3383` vs Online `2.3000` (**`1.64%`**, **`76.50 MIPS`**, lib=2, reuse=89.4%, det=3.14%, `STENCIL_CHK=0x1d32`)
     - `sieve_heldout.elf`: Gold `0.8610` vs Online `0.8535` (**`0.87%`**, **`82.09 MIPS`**, lib=37, reuse=67.5%, det=9.26%, `SIEVE_CHK=0x8c4c`)
   - Real ARM64 Linux 6.12.107 FS boot trial (`1.15B insts, 14,233 ms, 80.80 MIPS, 14,668B UART, 20,302 traps, EL1->EL0 /init`): 12 segments, lib=5, reuse=58.3% (7/12), 2 EL switches + 1 IRQ-dense segment forced detailed.
+
+## 6. Issue #93 — Per-Basic-Block, Microarch-State-Signature Timing Memoization (DONE)
+- Added `lib/sim/btc_csub.aura` (`a64-btc-run-batch`, `a64-ooo-run-bb`, `a64-ff-run-bb`, `tk-signature-batch`, `tk-accumulate-batch`; live `(prev_pc, ghr)` signature driven identically on HIT and MISS with zero state-machine drift, exact telescoping delta cycles in x256 fixed-point, contiguous 60k-inst OOO calibration).
+- Added `lib/sim/block_timing_cache.aura` (`btc:make`, `btc:lookup`, `btc:insert!`, `btc:invalidate-all!`, `btc:state-signature`, `tk:signature-batch`, `tk:accumulate-batch`, `btc:run-memoized!`).
+- Added `tests/test_block_timing_cache.aura` (3/3 pass; full repo `89 passed, 0 failed`):
+  - `coremark_1m.elf`: Gold `1.7143` (49.0 MIPS) vs Memo `1.7111` (**73.5 MIPS, 1.50x**), err **`0.188%`**, hit rate **`96.88%`**, `CM1M_CRC=0xa5eb`
+  - `stencil_heldout.elf`: Gold `2.3383` (43.7 MIPS) vs Memo `2.3338` (**76.5 MIPS, 1.75x**), err **`0.192%`**, hit rate **`95.92%`**, `STENCIL_CHK=0x1d32`
+  - `sieve_heldout.elf`: Gold `0.8610` (51.3 MIPS) vs Memo `0.8592` (**78.2 MIPS, 1.52x**), err **`0.218%`**, hit rate **`96.42%`**, `SIEVE_CHK=0x8c4c`
+  - Granularity sweep on `coremark_1m.elf`: `gran=0` 0.651% (96.81% hit) -> `gran=1` 0.188% (96.88% hit) -> `gran=2` 0.104% (96.73% hit).
+  - Config switch invalidation (`btc:invalidate-all!`) matches cold start with 0-cycle diff.
