@@ -3,9 +3,10 @@
 ;; Pure Aura, zero third-party dependencies.
 
 (require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
 
 (export sim:rv64-module-info
-        rv64:make rv64:pc rv64:set-pc! rv64:get-x rv64:set-x!
+        rv64:make rv64:pc rv64:set-pc! rv64:get-x rv64:set-x! rv64:get-x-lo rv64:get-x-hi rv64:set-x-lohi!
         rv64:get-f rv64:set-f! rv64:halted? rv64:exit-code rv64:inst-count
         rv64:set-ecall-handler! rv64:install-se! rv64:se-stdout
         rv64:load-elf-bytes
@@ -34,7 +35,8 @@
 
 ;;   0: 'rv64-cpu
 ;;   1: mem
-;;   2: xregs (vector 32 int, x0 hardwired 0)
+;;   2: xregs-lo (vector 32 u32, x0 hardwired 0)
+;;  12: xregs-hi (vector 32 u32, x0 hardwired 0)
 ;;   3: fregs (vector 32 float)
 ;;   4: pc (int)
 ;;   5: inst-count (int)
@@ -47,12 +49,131 @@
 (define (rv64:make mem)
   (let ((x (make-vector 32 0))
         (f (make-vector 32 0.0)))
-    (vector 'rv64-cpu mem x f 0 0 #f 0 #f -1 "" 268435456)))
+    (vector 'rv64-cpu mem x f 0 0 #f 0 #f -1 "" 268435456 (make-vector 32 0))))
+
+
+
+;; ── Exact 64-bit register values as (lo32, hi32) halves ──
+;; Aura fixnums are exact only in [-2^62, 2^62); a single integer cannot hold every
+;; 64-bit register value. Each x register is therefore stored as two unsigned 32-bit
+;; halves, the same scheme lib/sim/u64.aura and the AArch64 interpreter use.
+(define *m32* 4294967295)
+(define *p32* 4294967296)
+
+(define (rv64-xlo c r) (if (= r 0) 0 (vector-ref (vector-ref c 2) r)))
+(define (rv64-xhi c r) (if (= r 0) 0 (vector-ref (vector-ref c 12) r)))
+(define (rv64-setlohi! c r lo hi)
+  (if (= r 0) #f
+      (begin (vector-set! (vector-ref c 2) r (bitwise-and lo *m32*))
+             (vector-set! (vector-ref c 12) r (bitwise-and hi *m32*)))))
+(define (rv64-setv! c r v) (rv64-setlohi! c r (vector-ref v 0) (vector-ref v 1)))
+
+;; Split a host integer (exact in the fixnum range, or an inexact integral float) into halves.
+(define (rv64-split v)
+  (let ((x (if (exact? v) v (inexact->exact v))))
+    (vector (bitwise-and x *m32*) (bitwise-and (arithmetic-shift x -32) *m32*))))
+
+;; Signed host integer of a register; exact whenever the value lies in [-2^62, 2^62).
+(define (rv64-signed lo hi)
+  (if (>= hi 2147483648)
+      (let* ((n (rv64-neg lo hi)) (nlo (vector-ref n 0)) (nhi (vector-ref n 1)))
+        (if (and (= nhi 1073741824) (= nlo 0))
+            -4611686018427387904 ;; -2^62 is exactly representable
+            (- 0 (+ nlo (arithmetic-shift nhi 32)))))
+      (+ lo (arithmetic-shift hi 32))))
+
+(define (rv64-neg-imm imm) ;; sign-extended immediate -> halves
+  (rv64-split imm))
+
+(define (rv64-add alo ahi blo bhi)
+  (let ((s (u64:add-with-carry alo ahi blo bhi 0))) (vector (vector-ref s 0) (vector-ref s 1))))
+(define (rv64-sub alo ahi blo bhi)
+  (let ((s (u64:add-with-carry alo ahi (bitwise-xor blo *m32*) (bitwise-xor bhi *m32*) 1)))
+    (vector (vector-ref s 0) (vector-ref s 1))))
+(define (rv64-neg lo hi)
+  (let ((s (u64:add-with-carry (bitwise-xor lo *m32*) (bitwise-xor hi *m32*) 0 0 1)))
+    (vector (vector-ref s 0) (vector-ref s 1))))
+
+(define (rv64-ult? alo ahi blo bhi)
+  (if (= ahi bhi) (< alo blo) (< ahi bhi)))
+(define (rv64-slt? alo ahi blo bhi)
+  (let ((sa (>= ahi 2147483648)) (sb (>= bhi 2147483648)))
+    (if (if sa (not sb) sb) sa (rv64-ult? alo ahi blo bhi))))
+(define (rv64-zero? lo hi) (and (= lo 0) (= hi 0)))
+(define (rv64-eq? alo ahi blo bhi) (and (= alo blo) (= ahi bhi)))
+(define (rv64-neg? hi) (>= hi 2147483648))
+
+;; Sign-extend the low 32 bits.
+(define (rv64-sext32 lo) (vector lo (if (>= lo 2147483648) *m32* 0)))
+
+;; Low 64 bits of the product (exact, 16-bit limbs).
+(define (rv64-mul alo ahi blo bhi) (u64:mul alo ahi blo bhi))
+
+;; MULHSU: signed(a) * unsigned(b) high half = umulh(a,b) - (a<0 ? b : 0)
+(define (rv64-mulhsu alo ahi blo bhi)
+  (let ((h (u64:umulh alo ahi blo bhi)))
+    (if (rv64-neg? ahi) (rv64-sub (vector-ref h 0) (vector-ref h 1) blo bhi) h)))
+
+;; Unsigned divide; returns quotient. Caller handles divisor = 0.
+(define (rv64-udiv alo ahi blo bhi) (u64:udiv64 alo ahi blo bhi))
+
+(define (rv64-sdiv alo ahi blo bhi)
+  (cond
+    ((rv64-zero? blo bhi) (vector *m32* *m32*))
+    ((and (= alo 0) (= ahi 2147483648) (= blo *m32*) (= bhi *m32*)) (vector 0 2147483648))
+    (else (u64:sdiv64 alo ahi blo bhi))))
+
+(define (rv64-udiv-r alo ahi blo bhi)
+  (if (rv64-zero? blo bhi) (vector *m32* *m32*) (u64:udiv64 alo ahi blo bhi)))
+
+(define (rv64-mullo-sub alo ahi qlo qhi blo bhi) ;; a - q*b (low 64)
+  (let ((p (u64:mul qlo qhi blo bhi)))
+    (rv64-sub alo ahi (vector-ref p 0) (vector-ref p 1))))
+
+(define (rv64-srem alo ahi blo bhi)
+  (cond
+    ((rv64-zero? blo bhi) (vector alo ahi))
+    ((and (= alo 0) (= ahi 2147483648) (= blo *m32*) (= bhi *m32*)) (vector 0 0))
+    (else (let ((q (u64:sdiv64 alo ahi blo bhi)))
+            (rv64-mullo-sub alo ahi (vector-ref q 0) (vector-ref q 1) blo bhi)))))
+
+(define (rv64-urem alo ahi blo bhi)
+  (if (rv64-zero? blo bhi) (vector alo ahi)
+      (let ((q (u64:udiv64 alo ahi blo bhi)))
+        (rv64-mullo-sub alo ahi (vector-ref q 0) (vector-ref q 1) blo bhi))))
+
+;; 32-bit signed division on sign-extended halves, result sign-extended from 32 bits.
+(define (rv64-s32 lo) (if (>= lo 2147483648) (- lo *p32*) lo))
+(define (rv64-w-divw alo blo)
+  (let ((a (rv64-s32 alo)) (b (rv64-s32 blo)))
+    (rv64-sext32
+      (cond ((= b 0) *m32*)
+            ((and (= a -2147483648) (= b -1)) 2147483648)
+            (else (bitwise-and (quotient a b) *m32*))))))
+(define (rv64-w-remw alo blo)
+  (let ((a (rv64-s32 alo)) (b (rv64-s32 blo)))
+    (rv64-sext32
+      (cond ((= b 0) alo)
+            ((and (= a -2147483648) (= b -1)) 0)
+            (else (bitwise-and (remainder a b) *m32*))))))
+(define (rv64-w-divuw alo blo)
+  (rv64-sext32 (if (= blo 0) *m32* (quotient alo blo))))
+(define (rv64-w-remuw alo blo)
+  (rv64-sext32 (if (= blo 0) alo (remainder alo blo))))
+
+;; Address from a 64-bit value: low 48 bits (physical addresses in this simulator are < 2^48).
+(define (rv64-addr lo hi) (u64:to-addr lo hi))
+
 
 (define (rv64:pc c)         (vector-ref c 4))
 (define (rv64:set-pc! c v)  (vector-set! c 4 v))
-(define (rv64:get-x c r)    (if (= r 0) 0 (vector-ref (vector-ref c 2) r)))
-(define (rv64:set-x! c r v) (if (= r 0) #f (vector-set! (vector-ref c 2) r v)))
+;; rv64:get-x returns the signed register value. It is exact when the value is in
+;; [-2^62, 2^62); outside that range use rv64:get-x-lo / rv64:get-x-hi.
+(define (rv64:get-x c r)    (rv64-signed (rv64-xlo c r) (rv64-xhi c r)))
+(define (rv64:set-x! c r v) (let ((p (rv64-split v))) (rv64-setlohi! c r (vector-ref p 0) (vector-ref p 1))))
+(define (rv64:get-x-lo c r) (rv64-xlo c r))
+(define (rv64:get-x-hi c r) (rv64-xhi c r))
+(define (rv64:set-x-lohi! c r lo hi) (rv64-setlohi! c r lo hi))
 (define (rv64:get-f c r)    (vector-ref (vector-ref c 3) r))
 (define (rv64:set-f! c r v) (vector-set! (vector-ref c 3) r v))
 (define (rv64:halted? c)    (vector-ref c 6))
@@ -131,6 +252,7 @@
             (lp (+ i 1)))
           (list (cons 'entry e-entry) (cons 'phnum e-phnum))))))
 
+
 ;; ── RV64C 16-bit Compressed Instruction Executor ──
 (define (exec-rvc! cpu h16)
   (let* ((pc (rv64:pc cpu))
@@ -142,14 +264,18 @@
       ((and (= op 1) (= f3 0)) ;; C.ADDI rd, nzimm6 (rd=0 -> C.NOP)
        (let* ((rd  (bitwise-and (shift-right h16 7) 31))
               (imm (sext (bitwise-ior (bitwise-and (shift-right h16 2) 31)
-                                      (shift-left (bitwise-and (shift-right h16 12) 1) 5)) 6)))
-         (if (not (= rd 0)) (rv64:set-x! cpu rd (+ (rv64:get-x cpu rd) imm)) #f)
+                                      (shift-left (bitwise-and (shift-right h16 12) 1) 5)) 6))
+              (iv (rv64-split imm)))
+         (if (not (= rd 0))
+             (rv64-setv! cpu rd (rv64-add (rv64-xlo cpu rd) (rv64-xhi cpu rd) (vector-ref iv 0) (vector-ref iv 1)))
+             #f)
          (rv64:set-pc! cpu next-pc)))
       ((and (= op 1) (= f3 2)) ;; C.LI rd, imm6
        (let* ((rd  (bitwise-and (shift-right h16 7) 31))
               (imm (sext (bitwise-ior (bitwise-and (shift-right h16 2) 31)
-                                      (shift-left (bitwise-and (shift-right h16 12) 1) 5)) 6)))
-         (rv64:set-x! cpu rd imm)
+                                      (shift-left (bitwise-and (shift-right h16 12) 1) 5)) 6))
+              (iv (rv64-split imm)))
+         (rv64-setlohi! cpu rd (vector-ref iv 0) (vector-ref iv 1))
          (rv64:set-pc! cpu next-pc)))
       ((and (= op 1) (= f3 6)) ;; C.BEQZ rs1', off
        (let* ((rs1 (+ 8 (bitwise-and (shift-right h16 7) 7)))
@@ -160,7 +286,7 @@
               (b5  (bitwise-and (shift-right h16 2) 1))
               (off (sext (+ (shift-left b8 8) (shift-left b76 6) (shift-left b5 5)
                             (shift-left b43 3) (shift-left b21 1)) 9)))
-         (rv64:set-pc! cpu (if (= (rv64:get-x cpu rs1) 0) (+ pc off) next-pc))))
+         (rv64:set-pc! cpu (if (rv64-zero? (rv64-xlo cpu rs1) (rv64-xhi cpu rs1)) (+ pc off) next-pc))))
       ((and (= op 1) (= f3 7)) ;; C.BNEZ rs1', off
        (let* ((rs1 (+ 8 (bitwise-and (shift-right h16 7) 7)))
               (b8  (bitwise-and (shift-right h16 12) 1))
@@ -170,7 +296,7 @@
               (b5  (bitwise-and (shift-right h16 2) 1))
               (off (sext (+ (shift-left b8 8) (shift-left b76 6) (shift-left b5 5)
                             (shift-left b43 3) (shift-left b21 1)) 9)))
-         (rv64:set-pc! cpu (if (not (= (rv64:get-x cpu rs1) 0)) (+ pc off) next-pc))))
+         (rv64:set-pc! cpu (if (not (rv64-zero? (rv64-xlo cpu rs1) (rv64-xhi cpu rs1))) (+ pc off) next-pc))))
       ;; Quadrant 2 (op = 2)
       ((and (= op 2) (= f3 4)) ;; C.MV / C.ADD / C.JR / C.JALR
        (let ((b12 (bitwise-and (shift-right h16 12) 1))
@@ -178,12 +304,12 @@
              (rs2 (bitwise-and (shift-right h16 2) 31)))
          (cond
            ((and (= b12 0) (= rs2 0) (not (= rd 0))) ;; C.JR rs1
-            (rv64:set-pc! cpu (rv64:get-x cpu rd)))
+            (rv64:set-pc! cpu (rv64-addr (rv64-xlo cpu rd) (rv64-xhi cpu rd))))
            ((and (= b12 0) (not (= rs2 0))) ;; C.MV rd, rs2
-            (rv64:set-x! cpu rd (rv64:get-x cpu rs2))
+            (rv64-setlohi! cpu rd (rv64-xlo cpu rs2) (rv64-xhi cpu rs2))
             (rv64:set-pc! cpu next-pc))
            ((and (= b12 1) (not (= rs2 0))) ;; C.ADD rd, rs2
-            (rv64:set-x! cpu rd (+ (rv64:get-x cpu rd) (rv64:get-x cpu rs2)))
+            (rv64-setv! cpu rd (rv64-add (rv64-xlo cpu rd) (rv64-xhi cpu rd) (rv64-xlo cpu rs2) (rv64-xhi cpu rs2)))
             (rv64:set-pc! cpu next-pc))
            (else (rv64:set-pc! cpu next-pc)))))
       (else
@@ -218,125 +344,179 @@
                    (next-pc (+ pc 4)))
               (cond
                 ((= opcode 55) ;; LUI
-                 (rv64:set-x! cpu rd imm-u) (rv64:set-pc! cpu next-pc))
+                 (let ((iv (rv64-split imm-u))) (rv64-setlohi! cpu rd (vector-ref iv 0) (vector-ref iv 1)))
+                 (rv64:set-pc! cpu next-pc))
                 ((= opcode 23) ;; AUIPC
-                 (rv64:set-x! cpu rd (+ pc imm-u)) (rv64:set-pc! cpu next-pc))
+                 (let ((iv (rv64-split (+ pc imm-u)))) (rv64-setlohi! cpu rd (vector-ref iv 0) (vector-ref iv 1)))
+                 (rv64:set-pc! cpu next-pc))
                 ((= opcode 111) ;; JAL
                  (let ((imm-j (sext (+ (shift-left (bitwise-and (shift-right w 21) 1023) 1)
                                        (shift-left (bitwise-and (shift-right w 20) 1) 11)
                                        (shift-left (bitwise-and (shift-right w 12) 255) 12)
-                                       (shift-left (bitwise-and (shift-right w 31) 1) 20)) 21)))
-                   (rv64:set-x! cpu rd next-pc)
+                                       (shift-left (bitwise-and (shift-right w 31) 1) 20)) 21))
+                       (lv (rv64-split next-pc)))
+                   (rv64-setlohi! cpu rd (vector-ref lv 0) (vector-ref lv 1))
                    (rv64:set-pc! cpu (+ pc imm-j))))
                 ((= opcode 103) ;; JALR
-                 (let ((tgt (bitwise-and (+ (rv64:get-x cpu rs1) imm-i) -2)))
-                   (rv64:set-x! cpu rd next-pc)
-                   (rv64:set-pc! cpu tgt)))
+                 (let* ((iv (rv64-split imm-i))
+                        (t  (rv64-add (rv64-xlo cpu rs1) (rv64-xhi cpu rs1) (vector-ref iv 0) (vector-ref iv 1)))
+                        (lv (rv64-split next-pc)))
+                   (rv64-setlohi! cpu rd (vector-ref lv 0) (vector-ref lv 1))
+                   (rv64:set-pc! cpu (bitwise-and (rv64-addr (vector-ref t 0) (vector-ref t 1)) -2))))
                 ((= opcode 99) ;; BRANCH
-                 (let ((a (rv64:get-x cpu rs1)) (b (rv64:get-x cpu rs2)))
+                 (let ((alo (rv64-xlo cpu rs1)) (ahi (rv64-xhi cpu rs1))
+                       (blo (rv64-xlo cpu rs2)) (bhi (rv64-xhi cpu rs2)))
                    (let ((taken?
                           (cond
-                            ((= f3 0) (= a b))
-                            ((= f3 1) (not (= a b)))
-                            ((= f3 4) (< a b))
-                            ((= f3 5) (>= a b))
-                            ((= f3 6) (< (u32 a) (u32 b)))
-                            ((= f3 7) (>= (u32 a) (u32 b)))
+                            ((= f3 0) (rv64-eq? alo ahi blo bhi))
+                            ((= f3 1) (not (rv64-eq? alo ahi blo bhi)))
+                            ((= f3 4) (rv64-slt? alo ahi blo bhi))
+                            ((= f3 5) (not (rv64-slt? alo ahi blo bhi)))
+                            ((= f3 6) (rv64-ult? alo ahi blo bhi))
+                            ((= f3 7) (not (rv64-ult? alo ahi blo bhi)))
                             (else #f))))
                      (rv64:set-pc! cpu (if taken? (+ pc imm-b) next-pc)))))
                 ((= opcode 3) ;; LOAD (LB/LH/LW/LD/LBU/LHU/LWU)
-                 (let ((addr (+ (rv64:get-x cpu rs1) imm-i)))
-                   (rv64:set-x! cpu rd
-                     (cond
-                       ((= f3 0) (sext (mem:read-u8 mem addr) 8))
-                       ((= f3 1) (sext (mem:read-u16 mem addr) 16))
-                       ((= f3 2) (sext (mem:read-u32 mem addr) 32))
-                       ((= f3 3) (mem:read-u64 mem addr))
-                       ((= f3 4) (mem:read-u8 mem addr))
-                       ((= f3 5) (mem:read-u16 mem addr))
-                       ((= f3 6) (mem:read-u32 mem addr))
-                       (else 0)))
+                 (let* ((iv (rv64-split imm-i))
+                        (ea (rv64-add (rv64-xlo cpu rs1) (rv64-xhi cpu rs1) (vector-ref iv 0) (vector-ref iv 1)))
+                        (addr (rv64-addr (vector-ref ea 0) (vector-ref ea 1))))
+                   (cond
+                     ((= f3 0) (let ((v (sext (mem:read-u8 mem addr) 8))) (rv64-setlohi! cpu rd (bitwise-and v *m32*) (if (< v 0) *m32* 0))))
+                     ((= f3 1) (let ((v (sext (mem:read-u16 mem addr) 16))) (rv64-setlohi! cpu rd (bitwise-and v *m32*) (if (< v 0) *m32* 0))))
+                     ((= f3 2) (rv64-setv! cpu rd (rv64-sext32 (mem:read-u32 mem addr))))
+                     ((= f3 3) (rv64-setlohi! cpu rd (mem:read-u64-lo mem addr) (mem:read-u64-hi mem addr)))
+                     ((= f3 4) (rv64-setlohi! cpu rd (mem:read-u8 mem addr) 0))
+                     ((= f3 5) (rv64-setlohi! cpu rd (mem:read-u16 mem addr) 0))
+                     ((= f3 6) (rv64-setlohi! cpu rd (mem:read-u32 mem addr) 0))
+                     (else #f))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 35) ;; STORE (SB/SH/SW/SD)
-                 (let ((addr (+ (rv64:get-x cpu rs1) imm-s))
-                       (val  (rv64:get-x cpu rs2)))
+                 (let* ((iv (rv64-split imm-s))
+                        (ea (rv64-add (rv64-xlo cpu rs1) (rv64-xhi cpu rs1) (vector-ref iv 0) (vector-ref iv 1)))
+                        (addr (rv64-addr (vector-ref ea 0) (vector-ref ea 1)))
+                        (vlo (rv64-xlo cpu rs2))
+                        (vhi (rv64-xhi cpu rs2)))
                    (cond
-                     ((= f3 0) (mem:write-u8! mem addr (bitwise-and val 255)))
-                     ((= f3 1) (mem:write-u16! mem addr (bitwise-and val 65535)))
-                     ((= f3 2) (mem:write-u32! mem addr (u32 val)))
-                     ((= f3 3) (mem:write-u64! mem addr val)))
+                     ((= f3 0) (mem:write-u8! mem addr (bitwise-and vlo 255)))
+                     ((= f3 1) (mem:write-u16! mem addr (bitwise-and vlo 65535)))
+                     ((= f3 2) (mem:write-u32! mem addr vlo))
+                     ((= f3 3) (mem:write-u64-lohi! mem addr vlo vhi)))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 19) ;; OP-IMM
-                 (let ((a (rv64:get-x cpu rs1)) (sh (bitwise-and imm-i 63)))
-                   (rv64:set-x! cpu rd
+                 (let ((alo (rv64-xlo cpu rs1)) (ahi (rv64-xhi cpu rs1))
+                       (sh (bitwise-and imm-i 63))
+                       (iv (rv64-split imm-i)))
+                   (let ((ilo (vector-ref iv 0)) (ihi (vector-ref iv 1)))
                      (cond
-                       ((= f3 0) (+ a imm-i))
-                       ((= f3 2) (if (< a imm-i) 1 0))
-                       ((= f3 4) (bitwise-xor a imm-i))
-                       ((= f3 6) (bitwise-ior a imm-i))
-                       ((= f3 7) (bitwise-and a imm-i))
-                       ((= f3 1) (shift-left a sh))
-                       ((= f3 5) (if (= (bitwise-and (shift-right w 30) 1) 1) (shift-right a sh) (rv64-srl a sh)))
-                       (else 0)))
+                       ((= f3 0) (rv64-setv! cpu rd (rv64-add alo ahi ilo ihi)))
+                       ((= f3 2) (rv64-setlohi! cpu rd (if (rv64-slt? alo ahi ilo ihi) 1 0) 0))
+                       ((= f3 3) (rv64-setlohi! cpu rd (if (rv64-ult? alo ahi ilo ihi) 1 0) 0))
+                       ((= f3 4) (rv64-setlohi! cpu rd (bitwise-xor alo ilo) (bitwise-xor ahi ihi)))
+                       ((= f3 6) (rv64-setlohi! cpu rd (bitwise-ior alo ilo) (bitwise-ior ahi ihi)))
+                       ((= f3 7) (rv64-setlohi! cpu rd (bitwise-and alo ilo) (bitwise-and ahi ihi)))
+                       ((= f3 1) (rv64-setv! cpu rd (u64:lsl alo ahi sh)))
+                       ((= f3 5) (rv64-setv! cpu rd (if (= (bitwise-and (shift-right w 30) 1) 1)
+                                                        (u64:asr alo ahi sh) (u64:lsr alo ahi sh))))
+                       (else #f)))
+                   (rv64:set-pc! cpu next-pc)))
+                ((= opcode 27) ;; OP-IMM-32 (ADDIW/SLLIW/SRLIW/SRAIW)
+                 (let* ((alo (rv64-xlo cpu rs1))
+                        (sh5 (bitwise-and imm-i 31))
+                        (iv (rv64-split imm-i)))
+                   (cond
+                     ((= f3 0) (let ((s (rv64-add alo (rv64-xhi cpu rs1) (vector-ref iv 0) (vector-ref iv 1))))
+                                 (rv64-setv! cpu rd (rv64-sext32 (vector-ref s 0)))))
+                     ((= f3 1) (rv64-setv! cpu rd (rv64-sext32 (u64:lsl32 alo sh5))))
+                     ((= f3 5) (rv64-setv! cpu rd (rv64-sext32 (if (= (bitwise-and (shift-right w 30) 1) 1)
+                                                                   (u64:asr32 alo sh5) (u64:lsr32 alo sh5)))))
+                     (else #f))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 51) ;; OP (RV64I + RV64M)
-                 (let ((a (rv64:get-x cpu rs1)) (b (rv64:get-x cpu rs2)))
-                   (rv64:set-x! cpu rd
-                     (if (= f7 1) ;; RV64M
-                         (cond
-                           ((= f3 0) (* a b))
-                           ((= f3 4) (if (= b 0) -1 (quotient a b)))
-                           ((= f3 5) (if (= b 0) -1 (quotient a b)))
-                           ((= f3 6) (if (= b 0) a (remainder a b)))
-                           ((= f3 7) (if (= b 0) a (remainder a b)))
-                           (else 0))
-                         (cond ;; RV64I
-                           ((and (= f3 0) (= f7 0))  (+ a b))
-                           ((and (= f3 0) (= f7 32)) (- a b))
-                           ((= f3 1) (shift-left a (bitwise-and b 63)))
-                           ((= f3 2) (if (< a b) 1 0))
-                           ((= f3 4) (bitwise-xor a b))
-                           ((= f3 5) (if (= f7 32) (shift-right a (bitwise-and b 63)) (rv64-srl a (bitwise-and b 63))))
-                           ((= f3 6) (bitwise-ior a b))
-                           ((= f3 7) (bitwise-and a b))
-                           (else 0))))
+                 (let ((alo (rv64-xlo cpu rs1)) (ahi (rv64-xhi cpu rs1))
+                       (blo (rv64-xlo cpu rs2)) (bhi (rv64-xhi cpu rs2)))
+                   (if (= f7 1) ;; RV64M
+                       (cond
+                         ((= f3 0) (rv64-setv! cpu rd (rv64-mul alo ahi blo bhi)))
+                         ((= f3 1) (rv64-setv! cpu rd (u64:smulh alo ahi blo bhi)))
+                         ((= f3 2) (rv64-setv! cpu rd (rv64-mulhsu alo ahi blo bhi)))
+                         ((= f3 3) (rv64-setv! cpu rd (u64:umulh alo ahi blo bhi)))
+                         ((= f3 4) (rv64-setv! cpu rd (rv64-sdiv alo ahi blo bhi)))
+                         ((= f3 5) (rv64-setv! cpu rd (rv64-udiv-r alo ahi blo bhi)))
+                         ((= f3 6) (rv64-setv! cpu rd (rv64-srem alo ahi blo bhi)))
+                         ((= f3 7) (rv64-setv! cpu rd (rv64-urem alo ahi blo bhi)))
+                         (else #f))
+                       (cond ;; RV64I
+                         ((and (= f3 0) (= f7 0))  (rv64-setv! cpu rd (rv64-add alo ahi blo bhi)))
+                         ((and (= f3 0) (= f7 32)) (rv64-setv! cpu rd (rv64-sub alo ahi blo bhi)))
+                         ((= f3 1) (rv64-setv! cpu rd (u64:lsl alo ahi (bitwise-and blo 63))))
+                         ((= f3 2) (rv64-setlohi! cpu rd (if (rv64-slt? alo ahi blo bhi) 1 0) 0))
+                         ((= f3 3) (rv64-setlohi! cpu rd (if (rv64-ult? alo ahi blo bhi) 1 0) 0))
+                         ((= f3 4) (rv64-setlohi! cpu rd (bitwise-xor alo blo) (bitwise-xor ahi bhi)))
+                         ((= f3 5) (rv64-setv! cpu rd (if (= f7 32) (u64:asr alo ahi (bitwise-and blo 63))
+                                                                     (u64:lsr alo ahi (bitwise-and blo 63)))))
+                         ((= f3 6) (rv64-setlohi! cpu rd (bitwise-ior alo blo) (bitwise-ior ahi bhi)))
+                         ((= f3 7) (rv64-setlohi! cpu rd (bitwise-and alo blo) (bitwise-and ahi bhi)))
+                         (else #f)))
+                   (rv64:set-pc! cpu next-pc)))
+                ((= opcode 59) ;; OP-32 (ADDW/SUBW/shifts/RV64M W)
+                 (let ((alo (rv64-xlo cpu rs1)) (ahi (rv64-xhi cpu rs1))
+                       (blo (rv64-xlo cpu rs2)) (bhi (rv64-xhi cpu rs2)))
+                   (cond
+                     ((and (= f7 1) (= f3 0)) (let ((p (rv64-mul alo ahi blo bhi))) (rv64-setv! cpu rd (rv64-sext32 (vector-ref p 0)))))
+                     ((and (= f7 1) (= f3 4)) (rv64-setv! cpu rd (rv64-w-divw alo blo)))
+                     ((and (= f7 1) (= f3 5)) (rv64-setv! cpu rd (rv64-w-divuw alo blo)))
+                     ((and (= f7 1) (= f3 6)) (rv64-setv! cpu rd (rv64-w-remw alo blo)))
+                     ((and (= f7 1) (= f3 7)) (rv64-setv! cpu rd (rv64-w-remuw alo blo)))
+                     ((and (= f3 0) (= f7 0)) (let ((s (rv64-add alo ahi blo bhi))) (rv64-setv! cpu rd (rv64-sext32 (vector-ref s 0)))))
+                     ((and (= f3 0) (= f7 32)) (let ((s (rv64-sub alo ahi blo bhi))) (rv64-setv! cpu rd (rv64-sext32 (vector-ref s 0)))))
+                     ((= f3 1) (rv64-setv! cpu rd (rv64-sext32 (u64:lsl32 alo (bitwise-and blo 31)))))
+                     ((= f3 5) (rv64-setv! cpu rd (rv64-sext32 (if (= f7 32) (u64:asr32 alo (bitwise-and blo 31))
+                                                                              (u64:lsr32 alo (bitwise-and blo 31))))))
+                     (else #f))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 47) ;; RV64A (Atomic LR/SC/AMO)
                  (let* ((f5   (shift-right f7 2))
-                        (addr (rv64:get-x cpu rs1))
-                        (val  (rv64:get-x cpu rs2))
-                        (old  (if (= f3 3) (mem:read-u64 mem addr) (sext (mem:read-u32 mem addr) 32))))
+                        (addr (rv64-addr (rv64-xlo cpu rs1) (rv64-xhi cpu rs1)))
+                        (vlo  (rv64-xlo cpu rs2))
+                        (vhi  (rv64-xhi cpu rs2))
+                        (oldlo (if (= f3 3) (mem:read-u64-lo mem addr) (mem:read-u32 mem addr)))
+                        (oldhi (if (= f3 3) (mem:read-u64-hi mem addr) 0)))
                    (cond
                      ((= f5 2) ;; LR
                       (vector-set! cpu 9 addr)
-                      (rv64:set-x! cpu rd old))
+                      (if (= f3 3) (rv64-setlohi! cpu rd oldlo oldhi) (rv64-setv! cpu rd (rv64-sext32 oldlo))))
                      ((= f5 3) ;; SC
                       (if (= (vector-ref cpu 9) addr)
                           (begin
-                            (if (= f3 3) (mem:write-u64! mem addr val) (mem:write-u32! mem addr (u32 val)))
+                            (if (= f3 3) (mem:write-u64-lohi! mem addr vlo vhi) (mem:write-u32! mem addr vlo))
                             (vector-set! cpu 9 -1)
-                            (rv64:set-x! cpu rd 0))
-                          (rv64:set-x! cpu rd 1)))
+                            (rv64-setlohi! cpu rd 0 0))
+                          (rv64-setlohi! cpu rd 1 0)))
                      (else ;; AMOSWAP=1, AMOADD=0, AMOXOR=4, AMOAND=12, AMOOR=8
-                      (let ((nw (cond
-                                  ((= f5 0) (+ old val))
-                                  ((= f5 1) val)
-                                  ((= f5 4) (bitwise-xor old val))
-                                  ((= f5 8) (bitwise-ior old val))
-                                  ((= f5 12) (bitwise-and old val))
-                                  (else old))))
-                        (if (= f3 3) (mem:write-u64! mem addr nw) (mem:write-u32! mem addr (u32 nw)))
-                        (rv64:set-x! cpu rd old))))
+                      (let* ((nw (cond
+                                   ((= f5 0) (rv64-add oldlo oldhi vlo vhi))
+                                   ((= f5 1) (vector vlo vhi))
+                                   ((= f5 4) (vector (bitwise-xor oldlo vlo) (bitwise-xor oldhi vhi)))
+                                   ((= f5 8) (vector (bitwise-ior oldlo vlo) (bitwise-ior oldhi vhi)))
+                                   ((= f5 12) (vector (bitwise-and oldlo vlo) (bitwise-and oldhi vhi)))
+                                   (else (vector oldlo oldhi))))
+                             (nwlo (vector-ref nw 0))
+                             (nwhi (vector-ref nw 1)))
+                        (if (= f3 3)
+                            (begin (mem:write-u64-lohi! mem addr nwlo nwhi) (rv64-setlohi! cpu rd oldlo oldhi))
+                            (begin (mem:write-u32! mem addr nwlo)
+                                   (rv64-setv! cpu rd (rv64-sext32 oldlo)))))))
                    (rv64:set-pc! cpu next-pc)))
-                ((= opcode 83) ;; RV64F/D FP arithmetic (FADD.D=1, FSUB.D=5, FMUL.D=9, FDIV.D=13, FCVT.D.L=105, FCVT.L.D=97)
+                ((= opcode 83) ;; RV64F/D FP arithmetic
                  (let ((a (rv64:get-f cpu rs1)) (b (rv64:get-f cpu rs2)))
                    (cond
                      ((= f7 1)   (rv64:set-f! cpu rd (+ a b)))
                      ((= f7 5)   (rv64:set-f! cpu rd (- a b)))
                      ((= f7 9)   (rv64:set-f! cpu rd (* a b)))
                      ((= f7 13)  (rv64:set-f! cpu rd (/ a b)))
-                     ((= f7 105) (rv64:set-f! cpu rd (* 1.0 (rv64:get-x cpu rs1))))
-                     ((= f7 97)  (rv64:set-x! cpu rd (inexact->exact (round a))))
+                     ((= f7 105) (rv64:set-f! cpu rd (rv64-signed (rv64-xlo cpu rs1) (rv64-xhi cpu rs1))))
+                     ((= f7 97)  (let ((v (rv64-split (inexact->exact (round a)))))
+                                   (rv64-setlohi! cpu rd (vector-ref v 0) (vector-ref v 1))))
                      (else #f))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 115) ;; SYSTEM (ECALL / EBREAK)
@@ -353,3 +533,4 @@
     (if (or (>= n max-insts) (rv64:halted? cpu))
         n
         (begin (rv64:step! cpu) (lp (+ n 1))))))
+
