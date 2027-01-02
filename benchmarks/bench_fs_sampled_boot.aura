@@ -13,7 +13,7 @@
   (let* ((dtb    (sim:fs-image "arm64" dtb-name))
          (initrd (sim:fs-image "arm64" initrd-name))
          (rf     (arm64fs:boot-real! func-eng img dtb initrd max-insts))
-         (rs     (fs:boot-sampled! samp-eng img dtb initrd max-insts 15000000 512 4096 128))
+         (rs     (fs:boot-sampled! samp-eng img dtb initrd max-insts 1000000 256 1024 1400))
          (fms    (arm64fs:res-ms rf))
          (sms    (hash-ref rs "ms"))
          (ratio  (/ (* 1.0 sms) fms)))

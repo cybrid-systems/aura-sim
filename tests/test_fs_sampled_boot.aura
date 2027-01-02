@@ -41,7 +41,7 @@
 (define initrd  (sim:fs-image "arm64" "initramfs.cpio"))
 
 (define r-func  (arm64fs:boot-real! func-eng img dtb initrd 1150000000))
-(define r-samp  (fs:boot-sampled! samp-eng img dtb initrd 1150000000 15000000 512 4096 128))
+(define r-samp  (fs:boot-sampled! samp-eng img dtb initrd 1150000000 1000000 256 1024 1400))
 
 (define u-func (arm64fs:res-uart r-func))
 (define u-samp (hash-ref r-samp "uart"))
@@ -61,6 +61,7 @@
              (> (hash-ref r-samp "est-ipc") 0.1)
              (< (hash-ref r-samp "est-ipc") 4.0)
              (> (hash-ref r-samp "ci997-pct") 0.0)
+             (<= (hash-ref r-samp "ci997-pct") 5.0)
              (>= (hash-ref r-samp "el1-wins") 50))
         (string-append "wins=" (number->string (hash-ref r-samp "n-wins"))
                        " el1_wins=" (number->string (hash-ref r-samp "el1-wins"))
@@ -78,7 +79,7 @@
 (define initrd-ub (sim:fs-image "arm64" "initramfs_ub.cpio"))
 
 (define r-ub-func (arm64fs:boot-real! func-eng img dtb-ub initrd-ub 1220000000))
-(define r-ub-samp (fs:boot-sampled! samp-eng img dtb-ub initrd-ub 1220000000 15000000 512 4096 128))
+(define r-ub-samp (fs:boot-sampled! samp-eng img dtb-ub initrd-ub 1220000000 1000000 256 1024 1400))
 
 (define u-ub-func (arm64fs:res-uart r-ub-func))
 (define u-ub-samp (hash-ref r-ub-samp "uart"))
@@ -95,7 +96,9 @@
 (check! "ub_urma boot: sampled OOO windows >= 50 with finite IPC & 99.7% CI"
         (and (>= (hash-ref r-ub-samp "n-wins") 50)
              (> (hash-ref r-ub-samp "est-ipc") 0.1)
-             (< (hash-ref r-ub-samp "est-ipc") 4.0))
+             (< (hash-ref r-ub-samp "est-ipc") 4.0)
+             (> (hash-ref r-ub-samp "ci997-pct") 0.0)
+             (<= (hash-ref r-ub-samp "ci997-pct") 5.0))
         (string-append "wins=" (number->string (hash-ref r-ub-samp "n-wins"))
                        " el1_wins=" (number->string (hash-ref r-ub-samp "el1-wins"))
                        " el0_wins=" (number->string (hash-ref r-ub-samp "el0-wins"))
