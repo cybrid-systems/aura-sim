@@ -1,0 +1,67 @@
+;; tests/test_ooo_btb_loop_bp.aura — Deterministic P1 Microarchitecture Verification
+;; Verifies BTB, Alpha-21264 TournamentBP, optional Loop Predictor, IQ/SQ/2-port LSU,
+;; byte-exact output across all 4 held-out ELFs (including qsort_heldout.elf runnable on gem5.fast),
+;; and 4-ELF held-out MAPE <= 3.5% vs same-config gem5 v24.1 ArmO3CPU (both full OOO and sampled+memo).
+;; Zero wall-clock assertions.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/ooo_csub_runner" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/jit_timed_bb" all:)
+
+(test:begin "test_ooo_btb_loop_bp")
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura" "/tmp/aura-sim-ooocsub-cache"))
+(define *feat-eng* (feat:load-engine!    *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!     *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+(define *ooo-cfg*  (list 4 32 3 12 6 60))
+
+(define (pct-diff a b) (* 100.0 (/ (abs (- a b)) b)))
+
+(test:case "btb-tournament-bp-4-heldout-mape-under-3.5-pct"
+  (lambda ()
+    (let ((elves (list (list "workloads/arm64/coremark_1m.elf"     1.809 "CM1M_CRC=0xa5eb
+"      "/tmp/aura-sim-jit-p1-cm1m" #t)
+                       (list "workloads/arm64/stencil_heldout.elf" 2.356 "STENCIL_CHK=0x1d32
+"   "/tmp/aura-sim-jit-p1-sten" #t)
+                       (list "workloads/arm64/sieve_heldout.elf"   1.832 "SIEVE_CHK=0x8c4c
+"     "/tmp/aura-sim-jit-p1-siev" #t)
+                       (list "workloads/arm64/qsort_heldout.elf"   0.876 "QSORT_CHK=0xa7befbd5
+" "/tmp/aura-sim-jit-p1-qsrt" #f)))
+          (sum-ooo 0.0)
+          (sum-smm 0.0))
+      (for-each
+        (lambda (e)
+          (let* ((elf   (list-ref e 0))
+                 (g5    (list-ref e 1))
+                 (want  (list-ref e 2))
+                 (jdir  (list-ref e 3))
+                 (long? (list-ref e 4))
+                 (rooo  (ooocsub:bench-elf! *ooo-eng* elf 5000000 1 *ooo-cfg*))
+                 (eooo  (pct-diff (ooocsub:res-ipc rooo) g5))
+                 (c-smm (btc:make 1))
+                 (sk    (if long? 40000 2500))
+                 (rsmm  (jit-tbb:run-sampled-memo! *feat-eng* *btc-eng* c-smm elf (sampler:systematic sk (if long? 2000 600) (if long? 1000 300) 5000000) jdir *ooo-cfg*))
+                 (esmm  (pct-diff (cdr (assq 'ipc rsmm)) g5)))
+            (set! sum-ooo (+ sum-ooo eooo))
+            (set! sum-smm (+ sum-smm esmm))
+            (display (string-append "  [P1] " elf " gem5=" (number->string g5)
+                                    " ooo=" (number->string (ooocsub:res-ipc rooo)) " (" (number->string eooo) "%)"
+                                    " smm=" (number->string (cdr (assq 'ipc rsmm))) " (" (number->string esmm) "%)"
+                                    " bp_m=" (number->string (ooocsub:res-bp-misses rooo)) "
+"))
+            (test:assert-eq (ooocsub:res-stdout rooo) want (string-append elf " OOO byte-exact output"))
+            (test:assert-eq (cdr (assq 'stdout rsmm)) want (string-append elf " sampled+memo byte-exact output"))
+            (btc:free! c-smm)))
+        elves)
+      (let ((mape-ooo (/ sum-ooo 4.0))
+            (mape-smm (/ sum-smm 4.0)))
+        (display (string-append "  [P1-MAPE] 4-heldout OOO=" (number->string mape-ooo) "% sampled+memo=" (number->string mape-smm) "% (budget <= 3.5%)
+"))
+        (test:assert-true (<= mape-ooo 3.5) "4-heldout detailed OOO MAPE vs gem5 O3 <= 3.5%")
+        (test:assert-true (<= mape-smm 3.5) "4-heldout sampled+memo MAPE vs gem5 O3 <= 3.5%")))))
+
+(test:finish)

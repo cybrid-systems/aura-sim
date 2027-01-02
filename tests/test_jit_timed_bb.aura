@@ -22,7 +22,7 @@
 
 (define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
 (define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
-(define *ooo-cfg*  (list 4 64 3 14 4 14))
+(define *ooo-cfg*  (list 4 32 3 12 6 60))
 
 (define (run-pure-ooo elf)
   (let* ((sess (feat:make-session *feat-eng* elf *ooo-cfg*))

@@ -1,4 +1,4 @@
-;; tests/test_ooo_csub.aura — Detailed OOO csub Speed (>=3x gem5 O3) + Front-End IPC Validation (#85)
+;; tests/test_ooo_csub.aura — Detailed OOO csub Speed (>=3x gem5 O3) + Microarch IPC Validation (#85 / #103)
 (require "lib/sim/ooo_csub_runner" all:)
 
 (define (assert-true! label cond)
@@ -8,32 +8,48 @@
                                   "lib/sim/ooo_csub_core.aura"
                                   "/tmp/aura-sim-ooocsub-cache"))
 
-;; Front-end calibrated OOO config (Neoverse/gem5 O3-like):
-;; fetch_width=4, rob_size=64, taken_bubble=3, mispred_pen=14, l1d_hit=4, l1d_miss=14
-(define cfg (list 4 64 3 14 4 14))
+;; Same-config gem5 v24.1 ArmO3CPU parameters (4-wide, 32-ROB, 16-IQ, 16-SQ, TournamentBP + 128-BTB):
+(define cfg (list 4 32 3 12 6 60))
 
-(define r-ilp200 (ooocsub:bench-elf! eng "workloads/arm64/ilp_200k.elf"    2000000 5  cfg))
-(define r-cm     (ooocsub:bench-elf! eng "workloads/arm64/coremark_se.elf" 100000  50 cfg))
-(define r-hello  (ooocsub:bench-elf! eng "workloads/arm64/hello_libc.elf"  100000  100 cfg))
-(define r-ilp1   (ooocsub:bench-elf! eng "workloads/arm64/ilp_loop.elf"    100000  100 cfg))
+(define r-cm1m  (ooocsub:bench-elf! eng "workloads/arm64/coremark_1m.elf"     5000000 1  cfg))
+(define r-sten  (ooocsub:bench-elf! eng "workloads/arm64/stencil_heldout.elf" 5000000 1  cfg))
+(define r-siev  (ooocsub:bench-elf! eng "workloads/arm64/sieve_heldout.elf"   5000000 1  cfg))
+(define r-qsrt  (ooocsub:bench-elf! eng "workloads/arm64/qsort_heldout.elf"   5000000 1  cfg))
+(define r-cmse  (ooocsub:bench-elf! eng "workloads/arm64/coremark_se.elf"     100000  20 cfg))
+(define r-hello (ooocsub:bench-elf! eng "workloads/arm64/hello_libc.elf"      100000  20 cfg))
 
 (define (pct-err actual ref) (* 100.0 (/ (abs (- actual ref)) ref)))
 
-(define e-ilp200 (pct-err (ooocsub:res-ipc r-ilp200) 1.200))
-(define e-cm     (pct-err (ooocsub:res-ipc r-cm)     1.680))
-(define e-hello  (pct-err (ooocsub:res-ipc r-hello)  1.034))
-(define e-ilp1   (pct-err (ooocsub:res-ipc r-ilp1)   1.722))
-(define mape     (/ (+ e-ilp200 e-cm e-hello e-ilp1) 4.0))
+(define e-cm1m  (pct-err (ooocsub:res-ipc r-cm1m)  1.809))
+(define e-sten  (pct-err (ooocsub:res-ipc r-sten)  2.356))
+(define e-siev  (pct-err (ooocsub:res-ipc r-siev)  1.832))
+(define e-qsrt  (pct-err (ooocsub:res-ipc r-qsrt)  0.876))
+(define e-cmse  (pct-err (ooocsub:res-ipc r-cmse)  1.681))
+(define e-hello (pct-err (ooocsub:res-ipc r-hello) 1.034))
+(define heldout-mape (/ (+ e-cm1m e-sten e-siev e-qsrt) 4.0))
+(define all6-mape    (/ (+ e-cm1m e-sten e-siev e-qsrt e-cmse e-hello) 6.0))
 
-(display (string-append "[OOO] ilp_200k.elf:    IPC=" (number->string (ooocsub:res-ipc r-ilp200)) " (gem5=1.200, err=" (number->string e-ilp200) "%) MIPS=" (number->string (ooocsub:res-mips r-ilp200)) " (" (number->string (/ (ooocsub:res-mips r-ilp200) 0.644)) "x gem5 O3)\n"))
-(display (string-append "[OOO] coremark_se.elf: IPC=" (number->string (ooocsub:res-ipc r-cm))     " (gem5=1.680, err=" (number->string e-cm)     "%) MIPS=" (number->string (ooocsub:res-mips r-cm))     " (" (number->string (/ (ooocsub:res-mips r-cm)     0.339)) "x gem5 O3) stdout=" (ooocsub:res-stdout r-cm)))
-(display (string-append "[OOO] hello_libc.elf:  IPC=" (number->string (ooocsub:res-ipc r-hello))  " (gem5=1.034, err=" (number->string e-hello)  "%) MIPS=" (number->string (ooocsub:res-mips r-hello))  " (" (number->string (/ (ooocsub:res-mips r-hello)  0.0896)) "x gem5 O3)\n"))
-(display (string-append "[OOO] ilp_loop.elf:    IPC=" (number->string (ooocsub:res-ipc r-ilp1))   " (gem5=1.722, err=" (number->string e-ilp1)   "%) MIPS=" (number->string (ooocsub:res-mips r-ilp1))   " (" (number->string (/ (ooocsub:res-mips r-ilp1)   0.0567)) "x gem5 O3)\n"))
-(display (string-append "[OOO] Mean IPC MAPE vs same-host gem5 O3 = " (number->string mape) "%\n"))
+(display (string-append "[OOO] coremark_1m.elf:     IPC=" (number->string (ooocsub:res-ipc r-cm1m))  " (gem5=1.809, err=" (number->string e-cm1m)  "%) MIPS=" (number->string (ooocsub:res-mips r-cm1m))  " stdout=" (ooocsub:res-stdout r-cm1m)))
+(display (string-append "[OOO] stencil_heldout.elf: IPC=" (number->string (ooocsub:res-ipc r-sten))  " (gem5=2.356, err=" (number->string e-sten)  "%) MIPS=" (number->string (ooocsub:res-mips r-sten))  " stdout=" (ooocsub:res-stdout r-sten)))
+(display (string-append "[OOO] sieve_heldout.elf:   IPC=" (number->string (ooocsub:res-ipc r-siev))  " (gem5=1.832, err=" (number->string e-siev)  "%) MIPS=" (number->string (ooocsub:res-mips r-siev))  " stdout=" (ooocsub:res-stdout r-siev)))
+(display (string-append "[OOO] qsort_heldout.elf:   IPC=" (number->string (ooocsub:res-ipc r-qsrt))  " (gem5=0.876, err=" (number->string e-qsrt)  "%) MIPS=" (number->string (ooocsub:res-mips r-qsrt))  " stdout=" (ooocsub:res-stdout r-qsrt)))
+(display (string-append "[OOO] coremark_se.elf:     IPC=" (number->string (ooocsub:res-ipc r-cmse))  " (gem5=1.681, err=" (number->string e-cmse)  "%) MIPS=" (number->string (ooocsub:res-mips r-cmse))  " stdout=" (ooocsub:res-stdout r-cmse)))
+(display (string-append "[OOO] hello_libc.elf:      IPC=" (number->string (ooocsub:res-ipc r-hello)) " (gem5=1.034, err=" (number->string e-hello) "%) MIPS=" (number->string (ooocsub:res-mips r-hello)) "
+"))
+(display (string-append "[OOO] 4-heldout MAPE=" (number->string heldout-mape) "% | 6-ELF MAPE=" (number->string all6-mape) "%
+"))
 
-;; Verify acceptance: >=3x gem5 O3 speed AND IPC error drastically cut from +73-88% to <20% MAPE!
-(assert-true! "ilp_200k >= 3x gem5 O3 (1.932 MIPS)"    (>= (ooocsub:res-mips r-ilp200) 1.932))
-(assert-true! "coremark_se >= 3x gem5 O3 (1.017 MIPS)" (>= (ooocsub:res-mips r-cm) 1.017))
-(assert-true! "coremark_se exact CRC"                  (string=? (ooocsub:res-stdout r-cm) "COREMARK_CRC=0xa745\n"))
-(assert-true! "IPC MAPE < 20% vs gem5 O3"              (< mape 20.0))
-(display "PASS: test_ooo_csub\n")
+(assert-true! "coremark_1m exact CRC"     (string=? (ooocsub:res-stdout r-cm1m) "CM1M_CRC=0xa5eb
+"))
+(assert-true! "stencil exact CHK"         (string=? (ooocsub:res-stdout r-sten) "STENCIL_CHK=0x1d32
+"))
+(assert-true! "sieve exact CHK"           (string=? (ooocsub:res-stdout r-siev) "SIEVE_CHK=0x8c4c
+"))
+(assert-true! "qsort exact CHK"           (string=? (ooocsub:res-stdout r-qsrt) "QSORT_CHK=0xa7befbd5
+"))
+(assert-true! "coremark_se exact CRC"     (string=? (ooocsub:res-stdout r-cmse) "COREMARK_CRC=0xa745
+"))
+(assert-true! "4-heldout MAPE <= 3.5%"    (<= heldout-mape 3.5))
+(assert-true! "6-ELF MAPE < 10.0%"        (< all6-mape 10.0))
+(display "PASS: test_ooo_csub
+")

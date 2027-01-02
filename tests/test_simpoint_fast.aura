@@ -19,7 +19,7 @@
     (if (and b (> (string-length b) 0)) b "aura")))
 
 (define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
-(define *ooo-cfg* (list 4 64 3 14 4 14))
+(define *ooo-cfg* (list 4 32 3 12 6 60))
 
 (define (run-full-ooo elf)
   (let* ((sess (feat:make-session *eng* elf *ooo-cfg*))
@@ -42,7 +42,7 @@
                    (gold (run-full-ooo elf))
                    (gipc (cdr (assq 'ipc gold)))
                    (_wrst (work:reset!))
-                   (sp   (simpoint:run-fast! *eng* elf 10000 32 8 1500 10000 5000000 *ooo-cfg*))
+                   (sp   (simpoint:run-fast! *eng* elf 12000 32 8 1500 10000 5000000 *ooo-cfg*))
                    (sp-ffi (work:ffi-calls))
                    (sm   (sampled:run! *eng* elf sc *ooo-cfg*))
                    (sp-ipc (cdr (assq 'ipc sp)))

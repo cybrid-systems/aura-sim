@@ -71,6 +71,7 @@
                                           " fast_mips=" (number->string (cdr (assq 'fastest-path-mips r))) "
 ")))
                 (cdr (assq 'calibrated-rows rep)))
-      (test:assert-true (cdr (assq 'all-crc-ok rep)) "all 4 held-out ELFs bit-exact CRC/checksum match gem5"))))
+      (test:assert-true (cdr (assq 'all-crc-ok rep)) "all 4 held-out ELFs bit-exact CRC/checksum match gem5")
+      (test:assert-true (<= (cdr (assq 'calibrated-all4-mape rep)) 3.0) "calibrated 4-ELF held-out MAPE vs gem5 O3 <= 3.0%"))))
 
 (test:finish)

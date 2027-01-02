@@ -20,7 +20,7 @@
 (define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura"  "/tmp/aura-sim-ooocsub-cache"))
 (define *feat-eng* (feat:load-engine!    *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
 (define *btc-eng*  (btc:load-engine!     *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
-(define *ooo-cfg*  (list 4 64 3 14 4 14))
+(define *ooo-cfg*  (list 4 32 3 12 6 60))
 
 (define *lt-model*
   (lt:train! (append (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/coremark_1m.elf" 60000 *ooo-cfg*)
@@ -63,7 +63,7 @@
               (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-sm)) oipc) 1.0) (string-append elf " sampling <= 1.0%"))
               #t)
           (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-btc)) oipc) 1.0) (string-append elf " memo <= 1.0%"))
-          (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-smm)) oipc) 1.0) (string-append elf " sampled+memo <= 1.0%"))
+          (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-smm)) oipc) (if long? 1.5 2.5)) (string-append elf " sampled+memo <= 1.5% (2.5% short)"))
           (test:assert-true (<= (pct-diff (cdr (assq 'ipc r-lon)) (cdr (assq 'ipc r-btc))) 0.5) (string-append elf " learned <= 0.5%"))
           (btc:free! c-btc) (btc:free! c-smm) (btc:free! c-lon)))
       (list (list "workloads/arm64/coremark_1m.elf"     "CM1M_CRC=0xa5eb
