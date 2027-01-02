@@ -90,7 +90,9 @@
             (c-func feat-lib "mckpt_pack_ram"         "(Opaque Opaque Int) -> Int")
             (c-func feat-lib "mckpt_unpack_ram"       "(Opaque Opaque Int) -> Int")
             ;; 18: a64_bbv_collect_all(ram, outbuf, gs, tmp, out_bbvs, out_insts, dim, interval_len, max_insts)
-            (c-func feat-lib "a64_bbv_collect_all"    "(Opaque Opaque Opaque Opaque Opaque Opaque Int Int Int) -> Int"))))
+            (c-func feat-lib "a64_bbv_collect_all"    "(Opaque Opaque Opaque Opaque Opaque Opaque Int Int Int) -> Int")
+            ;; 19: a64_smarts_run_all(ram, outbuf, gs, ooo, out_wins, out_meta, k, u, w, max_insts)
+            (c-func ooo-lib  "a64_smarts_run_all"     "(Opaque Opaque Opaque Opaque Opaque Opaque Int Int Int Int) -> Int"))))
 
 (define (u16-le uv off) (+ (c-view-ref uv off) (* (c-view-ref uv (+ off 1)) 256)))
 (define (u32-le uv off) (+ (u16-le uv off) (* (u16-le uv (+ off 2)) 65536)))

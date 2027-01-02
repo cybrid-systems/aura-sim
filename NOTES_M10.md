@@ -17,3 +17,13 @@
   - 0-diff BBV vs interpreter across all intervals + exact instruction-boundary exit.
   - `coremark_1m.elf`: plain fast-forward `79.6–83.1 MIPS`, BBV-enabled `65.9–76.5 MIPS` (**`82.8%–92.0%`**, bar `>=70%`). Default interpreter/fast-forward files `arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura` **0 bytes changed** (`0.0%` drop).
   - Micro-checkpoint on `coremark_1m.elf` at 500k insts: `save = 7–8 ms`, `load = 4–5 ms` (bar `<=50 ms`), **0-cycle divergence** (`ref_cyc = 582,464 == res_cyc = 582,464`), exact BP/L1D misses & `CM1M_CRC=0xa5eb`.
+
+## 3. Issue #90 — SMARTS Systematic Sampling, Functional Warmup & Confidence Intervals (DONE)
+- Added `lib/sim/sampler.aura` (`sampler:systematic`, `sampler:plan`, `sampler:detailed-fraction`).
+- Added `lib/sim/warmup.aura` (`warm:functional!`, `warm:adaptive-length` MRRL reuse-distance estimator, `warm:sufficiency-check` W vs 2W < 0.5%).
+- Added `lib/sim/sampled_run.aura` (`sampled:run!`, `sampled:aggregate`, `sampled:confidence` 95%/99.7% ratio-estimator CI, unified `sample-result` schema, `sampled:parse-cli-args`) backed by single-call C driver `a64-smarts-run-all` in `lib/sim/ooo_csub_core.aura` (default `arm64_csub_cpu.aura` / `arm64_fs_cpu.aura` / `rv64_csub_cpu.aura` still 0 bytes modified).
+- Added `tests/test_smarts_sampled.aura` (3/3 pass; `k=40000, u=1600, w=1500`):
+  - `coremark_1m.elf` (1.91M): gold IPC `1.7143`, est `1.7056`, err **`0.51%`**, in 99.7% CI `[1.570, 1.866]`, det `3.93%`, **`79.65 MIPS`**, `CM1M_CRC=0xa5eb`
+  - `stencil_heldout.elf` (1.53M): gold IPC `2.3383`, est `2.3172`, err **`0.90%`**, in 99.7% CI `[2.231, 2.411]`, det `3.97%`, **`80.53 MIPS`**, `STENCIL_CHK=0x1d32`
+  - `sieve_heldout.elf` (1.64M): gold IPC `0.8610`, est `0.8530`, err **`0.93%`**, in 99.7% CI `[0.735, 1.016]`, det `4.00%`, **`96.57 MIPS`**, `SIEVE_CHK=0x8c4c`
+  - Warmup sufficiency: W=1500 vs 2W=3000 delta = **`0.395%`** (<0.5%), MRRL adaptive W = `2580`.

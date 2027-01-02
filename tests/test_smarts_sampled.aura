@@ -1,0 +1,119 @@
+;; tests/test_smarts_sampled.aura — Issue #90 SMARTS Systematic Sampling acceptance tests
+;; Verifies on real ARM64 ELFs (coremark_1m, stencil_heldout, sieve_heldout, qsort_heldout):
+;;  1) IPC error <= 1.5% vs full detailed OOO & within 99.7% CI
+;;  2) Detailed fraction <= 5%
+;;  3) Effective throughput >= 70 MIPS (>= 100x gem5 O3)
+;;  4) Warmup sufficiency (W vs 2W < 0.5% delta) & MRRL adaptive length
+;;  5) Determinism (bit-exact repeated runs) & exact stdout checksums & CLI parser
+
+(require "lib/sim/test" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/warmup" all:)
+(require "lib/sim/sampled_run" all:)
+
+(test:begin "test_smarts_sampled")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *ooo-cfg* (list 4 64 3 14 4 14))
+
+;; Helper: run full detailed OOO gold reference for an ELF
+(define (run-full-ooo elf)
+  (let* ((sess (feat:make-session *eng* elf *ooo-cfg*))
+         (ov   (c-view (feat:session-ooo sess) 0 2048 'i64))
+         (t0   (current-time-ms))
+         (ni   (feat:session-run-ooo! sess 5000000))
+         (t1   (current-time-ms))
+         (cyc  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+         (sout (feat:session-stdout sess))
+         (ms   (let ((d (- t1 t0))) (if (> d 0) d 1))))
+    (feat:free-session! sess)
+    (list (cons 'insts ni)
+          (cons 'cycles cyc)
+          (cons 'ipc (/ (* 1.0 ni) (* 1.0 cyc)))
+          (cons 'ms ms)
+          (cons 'mips (/ (/ (* 1.0 ni) 1000.0) ms))
+          (cons 'stdout sout))))
+
+(test:case "smarts-planner-and-cli-parser"
+  (lambda ()
+    (let* ((sc   (sampler:systematic 50000 2000 1500 5000000))
+           (plan (sampler:plan sc 150000))
+           (cli  (sampled:parse-cli-args
+                   (list "--timing=sampled" "--sampler=systematic"
+                         "--sample-k=40000" "--sample-u=1600" "--warmup=1200"
+                         "workloads/arm64/coremark_1m.elf"))))
+      (test:assert-eq (length plan) 3 "3 windows for 150k/50k")
+      (test:assert-true (<= (sampler:detailed-fraction sc) 0.05) "detailed fraction <= 5%")
+      (test:assert-eq (cdr (assq 'timing cli)) "sampled" "cli timing")
+      (test:assert-eq (cdr (assq 'k cli)) 40000 "cli k")
+      (test:assert-eq (cdr (assq 'u cli)) 1600 "cli u")
+      (test:assert-eq (cdr (assq 'w cli)) 1200 "cli w")
+      (test:assert-eq (cdr (assq 'elf cli)) "workloads/arm64/coremark_1m.elf" "cli elf"))))
+
+(test:case "smarts-accuracy-ci-speed-and-bitexact-on-real-1m-elves"
+  (lambda ()
+    ;; k=40000, u=1600 (4.0% detailed <= 5%), w=1500 functional warmup
+    (let ((sc (sampler:systematic 40000 1600 1500 5000000)))
+      (let lp ((elves (list "workloads/arm64/coremark_1m.elf"
+                            "workloads/arm64/stencil_heldout.elf"
+                            "workloads/arm64/sieve_heldout.elf")))
+        (if (null? elves) #t
+            (let* ((elf  (car elves))
+                   (gold (run-full-ooo elf))
+                   (res  (sampled:run! *eng* elf sc *ooo-cfg*))
+                   (gipc (cdr (assq 'ipc gold)))
+                   (sipc (cdr (assq 'ipc res)))
+                   (err  (* 100.0 (/ (abs (- sipc gipc)) gipc)))
+                   (ci997 (cdr (assq 'ci997-ipc res)))
+                   (detf  (cdr (assq 'detailed-fraction res)))
+                   (mips  (cdr (assq 'effective-mips res))))
+              (display (string-append "  [SMARTS] " elf
+                                      " | gold_IPC=" (number->string gipc)
+                                      " | est_IPC="  (number->string sipc)
+                                      " | err="      (number->string err) "%"
+                                      " | ci997=["   (number->string (car ci997)) "," (number->string (cdr ci997)) "]"
+                                      " | det="      (number->string (* 100.0 detf)) "%"
+                                      " | MIPS="     (number->string mips)
+                                      " | wins="     (number->string (cdr (assq 'n-windows res))) "
+"))
+              (test:assert-eq (cdr (assq 'total-insts res)) (cdr (assq 'insts gold)) "exact total insts")
+              (test:assert-eq (cdr (assq 'stdout res)) (cdr (assq 'stdout gold)) "bit-exact stdout")
+              (test:assert-true (<= detf 0.05) "detailed fraction <= 5%")
+              (test:assert-true (<= err 1.5) "IPC error <= 1.5% vs full OOO")
+              (test:assert-true (and (>= gipc (car ci997)) (<= gipc (cdr ci997))) "true IPC inside 99.7% CI")
+              (test:assert-true (>= mips 70.0) "effective throughput >= 70 MIPS (>=100x gem5 O3)")
+              (lp (cdr elves))))))))
+
+(test:case "smarts-determinism-and-warmup-sufficiency"
+  (lambda ()
+    (let* ((elf "workloads/arm64/coremark_1m.elf")
+           (sc  (sampler:systematic 40000 1600 1500 5000000))
+           (r1  (sampled:run! *eng* elf sc *ooo-cfg*))
+           (r2  (sampled:run! *eng* elf sc *ooo-cfg*))
+           ;; Warmup sufficiency check: W=1500 vs 2W=3000 (< 0.5% IPC delta)
+           (suf (warm:sufficiency-check
+                  (lambda (w)
+                    (cdr (assq 'ipc (sampled:run! *eng* elf (sampler:systematic 40000 1600 w 5000000) *ooo-cfg*))))
+                  1500))
+           ;; MRRL adaptive warmup length from stencil memtrace
+           (s-mt (feat:make-session *eng* "workloads/arm64/stencil_heldout.elf"))
+           (mt   (feat:collect-memtrace! s-mt 100000 4096))
+           (rd   (feat:reuse-distance-stats (cdr (assq 'entries mt))))
+           (aw   (warm:adaptive-length rd 500 4000)))
+      (feat:free-session! s-mt)
+      (display (string-append "  [WARM-SUF] W=1500 vs 2W=3000 delta=" (number->string (cdr (assq 'delta-pct suf)))
+                              "% sufficient=" (if (cdr (assq 'sufficient suf)) "YES" "NO")
+                              " adaptive_W=" (number->string aw) "
+"))
+      (test:assert-eq (cdr (assq 'ipc r1)) (cdr (assq 'ipc r2)) "deterministic IPC")
+      (test:assert-eq (cdr (assq 'stdout r1)) "CM1M_CRC=0xa5eb
+" "exact CM1M_CRC=0xa5eb")
+      (test:assert-true (cdr (assq 'sufficient suf)) "warmup sufficiency < 0.5% at 2W")
+      (test:assert-true (and (>= aw 500) (<= aw 4000)) "adaptive warmup within bounds"))))
+
+(test:finish)

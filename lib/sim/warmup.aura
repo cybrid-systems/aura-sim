@@ -1,0 +1,45 @@
+;; lib/sim/warmup.aura — Functional Warmup & MRRL Adaptive Warmup Estimator
+;; Issue #90: Warms BP + L1D tags at near-fast-forward speed, resets pipeline window cleanly,
+;; estimates adaptive warmup length from reuse-distance stats, and checks W vs 2W sufficiency.
+
+(require "lib/sim/feature_profile" all:)
+
+(export sim:warmup-info
+        warm:functional!
+        warm:adaptive-length
+        warm:sufficiency-check)
+
+(define (sim:warmup-info)
+  (list "warmup" "Functional BP/L1D warmup, MRRL adaptive warmup length, and 2W sufficiency check"))
+
+;; Run functional warmup for n-insts (updating gshare BP & 128x4 L1D tags)
+;; then reset per-window pipeline/ROB/cycle counters while preserving warmed BP & L1D.
+(define (warm:functional! sess n-insts)
+  (let ((done (if (> n-insts 0) (feat:session-run-warm! sess n-insts) 0)))
+    (feat:session-reset-ooo-window! sess)
+    done))
+
+;; MRRL-inspired adaptive warmup length from reuse-distance stats (from feat:reuse-distance-stats)
+;; Uses max(p99-reuse * 4, unique-lines * 8) clamped to [min-w, max-w].
+(define (warm:adaptive-length reuse-stats min-w max-w)
+  (let* ((p99   (let ((p (assq 'p99-reuse reuse-stats)))    (if p (cdr p) 0)))
+         (uniq  (let ((p (assq 'unique-lines reuse-stats))) (if p (cdr p) 0)))
+         (est   (max (* p99 4) (* uniq 8))))
+    (cond
+      ((< est min-w) min-w)
+      ((> est max-w) max-w)
+      (else est))))
+
+;; Sufficiency check: compare IPC at warmup W vs 2W using run-fn(w) -> ipc
+;; Passes when |ipc(2W) - ipc(W)| / ipc(2W) < 0.5% (0.005).
+(define (warm:sufficiency-check run-with-w-fn w)
+  (let* ((ipc-w  (run-with-w-fn w))
+         (ipc-2w (run-with-w-fn (* 2 w)))
+         (rel    (if (> ipc-2w 0.0) (/ (abs (- ipc-2w ipc-w)) ipc-2w) 0.0)))
+    (list (cons 'w          w)
+          (cons 'w2         (* 2 w))
+          (cons 'ipc-w      ipc-w)
+          (cons 'ipc-2w     ipc-2w)
+          (cons 'rel-delta  rel)
+          (cons 'delta-pct  (* 100.0 rel))
+          (cons 'sufficient (< rel 0.005)))))

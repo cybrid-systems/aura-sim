@@ -1,0 +1,62 @@
+;; lib/sim/sampler.aura — Systematic Sampling Schedule (SMARTS)
+;; Issue #90: Deterministic systematic periodic sampling (stride k, detailed unit u, warmup w).
+;; Zero third-party libs.
+
+(export sim:sampler-info
+        sampler:systematic
+        sampler:kind
+        sampler:k
+        sampler:u
+        sampler:w
+        sampler:max-insts
+        sampler:detailed-fraction
+        sampler:plan)
+
+(define (sim:sampler-info)
+  (list "sampler" "Deterministic SMARTS systematic sampling planner (k, u, w)"))
+
+;; Construct a systematic sampler configuration
+;; k: sampling period (instructions), u: detailed window size, w: functional warmup size
+(define (sampler:systematic k u w . args)
+  (let ((max-insts (if (pair? args) (car args) 20000000)))
+    (if (<= k 0) (error "sampler:systematic: k must be > 0") #t)
+    (if (<= u 0) (error "sampler:systematic: u must be > 0") #t)
+    (if (< w 0)  (error "sampler:systematic: w must be >= 0") #t)
+    (if (> (+ u w) k)
+        (error "sampler:systematic: u + w must be <= k")
+        #t)
+    (vector 'sampler-cfg 'systematic k u w max-insts)))
+
+(define (sampler:kind cfg)      (vector-ref cfg 1))
+(define (sampler:k cfg)         (vector-ref cfg 2))
+(define (sampler:u cfg)         (vector-ref cfg 3))
+(define (sampler:w cfg)         (vector-ref cfg 4))
+(define (sampler:max-insts cfg) (vector-ref cfg 5))
+
+(define (sampler:detailed-fraction cfg)
+  (/ (* 1.0 (sampler:u cfg)) (* 1.0 (sampler:k cfg))))
+
+;; Build deterministic schedule for a known or budgeted instruction count
+;; Returns list of alists: '((id . I) (ff . F) (warm . W) (detail . U) (start-inst . S))
+(define (sampler:plan cfg total-insts)
+  (let* ((k    (sampler:k cfg))
+         (u    (sampler:u cfg))
+         (w    (sampler:w cfg))
+         (ff   (- k (+ u w))))
+    (let lp ((id 0) (pos 0) (acc '()))
+      (if (>= pos total-insts)
+          (reverse acc)
+          (let* ((rem   (- total-insts pos))
+                 (ff-n  (min ff rem))
+                 (rem1  (- rem ff-n))
+                 (w-n   (min w rem1))
+                 (rem2  (- rem1 w-n))
+                 (u-n   (min u rem2)))
+            (lp (+ id 1)
+                (+ pos (+ ff-n (+ w-n u-n)))
+                (cons (list (cons 'id         id)
+                            (cons 'ff         ff-n)
+                            (cons 'warm       w-n)
+                            (cons 'detail     u-n)
+                            (cons 'start-inst pos))
+                      acc)))))))
