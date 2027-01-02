@@ -7,6 +7,7 @@
 (require "lib/sim/branch_pred" all:)
 (require "lib/sim/ooo_core" all:)
 (require "lib/sim/ooo_opt" all:)
+(require "lib/sim/decode_cache" all:)
 
 (test:begin "test_ooo_opt")
 
@@ -71,7 +72,17 @@
       (test:assert-eq 12502500 (cpu:get-x-lo (cdr p-memo) 1) "Bit-exact X1 = 12502500")
       (test:assert-eq 5000     (cpu:get-x-lo (cdr p-memo) 2) "Bit-exact X2 = 5000")
       (test:assert-true (< err-pct 5.0) "Memoized IPC error < 5% vs exact OOO core")
-      (test:assert-true (> (cdr (assq 'inst/s r-memo)) 30000) "Memoized OOO throughput > 30,000 inst/s (>20x over unmemoized)")
+      ;; Check the work memoization avoids. Absolute inst/s depends on the runner's
+      ;; CPU speed and load, so the wall-clock measurement is reported below only.
+      (let ((dc (cpu:decode-cache (cdr p-memo)))
+            (warm-insts (cdr (assq 'warmup-insts r-memo)))
+            (memo-insts (cdr (assq 'memo-insts r-memo))))
+        (test:assert-eq 45 (cdr (assq 'warmup-cycles r-memo)) "Detailed OOO core runs only the 45 warmup cycles")
+        (test:assert-eq 30003 (+ warm-insts memo-insts) "Warmup + memoized instructions = 30003")
+        (test:assert-true (> (* memo-insts 100) (* 30003 99)) "More than 99% of instructions bypass detailed OOO execution")
+        (test:assert-true (if dc #t #f) "Memoized execution attaches the decode cache")
+        (test:assert-true (>= (dcache:hits dc) memo-insts) "Memoized instructions reuse cached decodes")
+        (test:assert-true (<= (dcache:misses dc) 9) "Decode cache decodes at most the 9 instructions of the program"))
       (display (list 'BENCH_OOO_MEMO
                      'ref-ipc ref-ipc 'memo-ipc m-ipc 'ipc-err-pct err-pct
                      'total-insts (cdr (assq 'total-insts r-memo))
