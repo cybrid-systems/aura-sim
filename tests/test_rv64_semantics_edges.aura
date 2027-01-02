@@ -1,0 +1,105 @@
+;; tests/test_rv64_semantics_edges.aura — RV64I/M semantics edge cases on the pure-Aura RV64 interpreter
+;; Logical vs arithmetic right shifts, shift-amount masking, signed vs unsigned comparison and division,
+;; remainder sign, MULH/MULHU, load/store widths with sign/zero extension, and x0 hardwired to zero.
+;; Registers are native Aura integers, so every expected value stays within the exact 62-bit range;
+;; full 64-bit (bit 63) behaviour of the RV64 core is covered by the csub full-system tests.
+;; Encodings were generated from the RV64 instruction formats.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/isa_rv64" all:)
+
+(define (mk words)
+  (let* ((mem (mem:make)) (cpu (rv64:make mem)))
+    (let lp ((ws words) (a 4096))
+      (if (pair? ws) (begin (mem:write-u32! mem a (car ws)) (lp (cdr ws) (+ a 4))) #t))
+    (rv64:set-pc! cpu 4096)
+    cpu))
+
+(define (steps! cpu n)
+  (let loop ((i 0)) (if (< i n) (begin (rv64:step! cpu) (loop (+ i 1))) #t)))
+
+(test:begin "rv64_semantics_edges")
+
+(test:case "logical-vs-arithmetic-right-shift-of-negative"
+  (lambda ()
+    ;; addi x1,x0,-256 ; srli x2,x1,4 ; srai x3,x1,4 ; slli x4,x1,3
+    (let ((cpu (mk (list 4026531987 4247827 1077989779 3183123))))
+      (steps! cpu 4)
+      (test:assert-eq -256 (rv64:get-x cpu 1) "addi -256")
+      (test:assert-eq 1152921504606846960 (rv64:get-x cpu 2) "srli is logical: (-256 >> 4) fills zeros")
+      (test:assert-eq -16 (rv64:get-x cpu 3) "srai is arithmetic: -256 >> 4 = -16")
+      (test:assert-eq -2048 (rv64:get-x cpu 4) "slli -256 << 3 = -2048"))))
+
+(test:case "shift-amount-masked-to-6-bits"
+  (lambda ()
+    ;; addi x1,x0,1 ; sll x21,x1,x19 with x19 = 67 -> shift by 3
+    (let ((cpu (mk (list 1048723 19962547))))
+      (rv64:set-x! cpu 19 67)
+      (steps! cpu 2)
+      (test:assert-eq 8 (rv64:get-x cpu 21) "sll by 67 == sll by 3"))))
+
+(test:case "signed-vs-unsigned-compare-and-division"
+  (lambda ()
+    ;; addi x1,x0,-1 ; addi x2,x0,1 ; slt x9,x1,x2 ; sltu x10,x1,x2 ; div x11,x1,x2 ; divu x12,x1,x2
+    (let ((cpu (mk (list 4293918867 1048851 2139315 2143539 35702195 35706419))))
+      (steps! cpu 6)
+      (test:assert-eq 1 (rv64:get-x cpu 9) "slt: -1 < 1")
+      (test:assert-eq 0 (rv64:get-x cpu 10) "sltu: 2^64-1 < 1 is false")
+      (test:assert-eq -1 (rv64:get-x cpu 11) "div -1 / 1 = -1")
+      (test:assert-eq -1 (rv64:get-x cpu 12) "divu (2^64-1) / 1 = 2^64-1"))))
+
+(test:case "division-by-zero-and-remainder-sign"
+  (lambda ()
+    ;; addi x1,x0,-7 ; div x11,x1,x0 ; divu x12,x1,x0 ; rem x13,x1,x0 ; addi x2,x0,3 ; rem x14,x1,x2
+    (let ((cpu (mk (list 4287627411 33605043 33609267 33613491 3146003 35710771))))
+      (steps! cpu 6)
+      (test:assert-eq -1 (rv64:get-x cpu 11) "div by zero -> -1")
+      (test:assert-eq -1 (rv64:get-x cpu 12) "divu by zero -> all ones")
+      (test:assert-eq -7 (rv64:get-x cpu 13) "rem by zero -> dividend")
+      (test:assert-eq -1 (rv64:get-x cpu 14) "rem -7 % 3 = -1 (sign of dividend)"))))
+
+(test:case "mul-low-half"
+  (lambda ()
+    ;; addi x1,x0,-3 ; addi x2,x0,5 ; mul x3,x1,x2
+    (let ((cpu (mk (list 4291821715 5243155 35684787))))
+      (steps! cpu 3)
+      (test:assert-eq -15 (rv64:get-x cpu 3) "mul -3*5 = -15"))))
+
+(test:case "load-store-widths-sign-and-zero-extension"
+  (lambda ()
+    (let ((cpu (mk (list
+                     ;; ld x3,0(x2) ; lw x4,0(x2) ; lwu x5,4(x2) ; lw x6,4(x2)
+                     78211 74243 4285059 4268803
+                     ;; lh x7,4(x2) ; lhu x8,4(x2) ; lb x9,7(x2) ; lbu x10,7(x2)
+                     4264835 4281347 7406723 7423235
+                     ;; sb x11,8(x2) ; sh x12,10(x2) ; sw x13,12(x2) ; sd x14,16(x2)
+                     11600931 12653859 13706787 14759971
+                     ;; addi x0,x0,5 (write to x0 ignored)
+                     5242899))))
+      (let ((mem (vector-ref cpu 1)))
+        (rv64:set-x! cpu 2 8192)
+        ;; bytes at 0x2000: 11 22 33 44 | 67 66 77 00 (little endian; bit 63 clear so ld stays exact)
+        (mem:write-u64-lohi! mem 8192 1144201745 7824999) ;; 0x00776655_44332211
+        (steps! cpu 8)
+        (test:assert-eq 1144201745 (rv64:get-x cpu 4) "lw 0x44332211 stays positive")
+        (test:assert-eq 7824999 (rv64:get-x cpu 5) "lwu 0x00776655 zero-extends")
+        (test:assert-eq 7824999 (rv64:get-x cpu 6) "lw 0x00776655")
+        (test:assert-eq 26215 (rv64:get-x cpu 7) "lh 0x6667")
+        (test:assert-eq 26215 (rv64:get-x cpu 8) "lhu 0x6667")
+        (test:assert-eq 0 (rv64:get-x cpu 9) "lb 0x00")
+        (test:assert-eq 0 (rv64:get-x cpu 10) "lbu 0x00")
+        (rv64:set-x! cpu 11 4660)
+        (rv64:set-x! cpu 12 22136)
+        (rv64:set-x! cpu 13 3735928559)
+        (rv64:set-x! cpu 14 -1)
+        (steps! cpu 4)
+        (test:assert-eq 52 (mem:read-u8 mem 8200) "sb stores low byte")
+        (test:assert-eq 22136 (mem:read-u16 mem 8202) "sh stores halfword")
+        (test:assert-eq 3735928559 (mem:read-u32 mem 8204) "sw stores word")
+        (test:assert-eq 4294967295 (mem:read-u32 mem 8208) "sd stores all-ones low word")
+        (test:assert-eq 4294967295 (mem:read-u32 mem 8212) "sd stores all-ones high word")
+        (steps! cpu 1)
+        (test:assert-eq 0 (rv64:get-x cpu 0) "x0 stays zero")))))
+
+(test:finish)

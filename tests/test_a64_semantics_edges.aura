@@ -1,0 +1,246 @@
+;; tests/test_a64_semantics_edges.aura — AArch64 integer semantics edge cases on the pure-Aura interpreter
+;; Flags (NZCV) of ADDS/SUBS/ADCS/SBCS/CMP/CMN incl. carry and signed overflow, shifts by 0/31/32/63,
+;; 64-bit arithmetic across the 32-bit boundary (lo/hi halves), W-register zero-extension,
+;; load/store widths and sign extension, division corner cases, conditional select, and
+;; undefined-instruction exceptions. Encodings were produced by aarch64-linux-gnu-as.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/u64" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/cpu_a64_ext" all:)
+
+(define (load-words! mem base words)
+  (let loop ((xs words) (addr base))
+    (if (null? xs) addr
+        (begin (mem:write-u32! mem addr (car xs)) (loop (cdr xs) (+ addr 4))))))
+
+;; Fresh CPU at 0x1000 with the given instruction words.
+(define (mk words)
+  (let* ((mem (mem:make)) (cpu (cpu:make mem)))
+    (load-words! mem 4096 words)
+    (cpu:set-pc! cpu 4096)
+    cpu))
+
+(define (steps! cpu n)
+  (let loop ((i 0)) (if (< i n) (begin (cpu:step! cpu) (loop (+ i 1))) #t)))
+
+(define (x= cpu r lo hi) (and (= (cpu:get-x-lo cpu r) lo) (= (cpu:get-x-hi cpu r) hi)))
+
+(test:begin "a64_semantics_edges")
+
+(test:case "adds-64-carry-out-and-zero"
+  (lambda ()
+    ;; adds x0, x1, x2 : 0xffffffffffffffff + 1 = 0, NZCV = Z,C (0110 = 6)
+    (let ((cpu (mk (list 2869035040))))
+      (cpu:set-x! cpu 1 4294967295 4294967295)
+      (cpu:set-x! cpu 2 1 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 0 0 0) "adds wraps to 0")
+      (test:assert-eq 6 (cpu:nzcv cpu) "Z=1 C=1"))))
+
+(test:case "adds-64-signed-overflow"
+  (lambda ()
+    ;; INT64_MAX + 1 = INT64_MIN, NZCV = N,V (1001 = 9)
+    (let ((cpu (mk (list 2869035040))))
+      (cpu:set-x! cpu 1 4294967295 2147483647)
+      (cpu:set-x! cpu 2 1 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 0 0 2147483648) "result is INT64_MIN")
+      (test:assert-eq 9 (cpu:nzcv cpu) "N=1 V=1"))))
+
+(test:case "subs-borrow-sets-carry-clear"
+  (lambda ()
+    ;; subs x3, x4, #1 with x4 = 0 -> 0xffffffffffffffff, C=0 N=1 (1000 = 8)
+    (let ((cpu (mk (list 4043310211))))
+      (cpu:set-x! cpu 4 0 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 3 4294967295 4294967295) "0 - 1 = all ones")
+      (test:assert-eq 8 (cpu:nzcv cpu) "N=1 C=0 (borrow)"))))
+
+(test:case "subs-no-borrow-sets-carry"
+  (lambda ()
+    ;; subs x3, x4, #1 with x4 = 1 -> 0, Z=1 C=1 (0110 = 6)
+    (let ((cpu (mk (list 4043310211))))
+      (cpu:set-x! cpu 4 1 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 3 0 0) "1 - 1 = 0")
+      (test:assert-eq 6 (cpu:nzcv cpu) "Z=1 C=1 (no borrow)"))))
+
+(test:case "adcs-uses-carry-in"
+  (lambda ()
+    ;; adcs x5, x6, x7 : 1 + 1 + C(1) = 3
+    (let ((cpu (mk (list 3121021125))))
+      (cpu:set-x! cpu 6 1 0)
+      (cpu:set-x! cpu 7 1 0)
+      (cpu:set-nzcv! cpu 2)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 5 3 0) "adcs adds carry in")
+      (test:assert-eq 0 (cpu:nzcv cpu) "no flags"))))
+
+(test:case "adcs-carry-propagates-across-32-bit-boundary"
+  (lambda ()
+    ;; 0x00000000ffffffff + 1 + 0 = 0x0000000100000000
+    (let ((cpu (mk (list 3121021125))))
+      (cpu:set-x! cpu 6 4294967295 0)
+      (cpu:set-x! cpu 7 1 0)
+      (cpu:set-nzcv! cpu 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 5 0 1) "carry from lo32 into hi32"))))
+
+(test:case "sbcs-borrow-across-32-bit-boundary"
+  (lambda ()
+    ;; sbcs x8, x9, x10 : x9 - x10 - !C. With C=1 (no borrow): 0x100000000 - 1 = 0xffffffff
+    (let ((cpu (mk (list 4194959656))))
+      (cpu:set-x! cpu 9 0 1)
+      (cpu:set-x! cpu 10 1 0)
+      (cpu:set-nzcv! cpu 2)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 8 4294967295 0) "borrow from hi32 into lo32"))))
+
+(test:case "cmp-unsigned-and-cmn"
+  (lambda ()
+    ;; cmp x23, x24 : 1 vs 2 -> N=1 C=0 (1000 = 8); cmn x25, #1 : 0xffffffffffffffff + 1 -> Z C (6)
+    (let ((cpu (mk (list 3944219391 2969569087))))
+      (cpu:set-x! cpu 23 1 0)
+      (cpu:set-x! cpu 24 2 0)
+      (steps! cpu 1)
+      (test:assert-eq 8 (cpu:nzcv cpu) "cmp 1,2 -> N")
+      (cpu:set-x! cpu 25 4294967295 4294967295)
+      (steps! cpu 1)
+      (test:assert-eq 6 (cpu:nzcv cpu) "cmn -1,#1 -> Z,C"))))
+
+(test:case "shifts-64-by-63"
+  (lambda ()
+    ;; lsl x11,x12,#63 ; lsr x13,x14,#63 ; asr x15,x16,#63 ; ror x17,x18,#32
+    (let ((cpu (mk (list 3544252811 3548380621 2474638863 2480046673))))
+      (cpu:set-x! cpu 12 1 0)
+      (cpu:set-x! cpu 14 0 2147483648)
+      (cpu:set-x! cpu 16 0 2147483648)
+      (cpu:set-x! cpu 18 3735928559 0) ;; 0xdeadbeef
+      (steps! cpu 4)
+      (test:assert-true (x= cpu 11 0 2147483648) "lsl #63 -> bit 63")
+      (test:assert-true (x= cpu 13 1 0) "lsr #63 of 1<<63 -> 1")
+      (test:assert-true (x= cpu 15 4294967295 4294967295) "asr #63 of negative -> -1")
+      (test:assert-true (x= cpu 17 0 3735928559) "ror #32 swaps halves"))))
+
+(test:case "shifts-32-bit-w-registers-zero-extend"
+  (lambda ()
+    ;; lsl w19, w20, #31 ; asr w21, w22, #31
+    (let ((cpu (mk (list 1392575123 320831189))))
+      (cpu:set-x! cpu 20 1 4294967295) ;; high half ignored and cleared
+      (cpu:set-x! cpu 22 2147483648 0) ;; w22 = 0x80000000
+      (steps! cpu 2)
+      (test:assert-true (x= cpu 19 2147483648 0) "lsl w #31 -> 0x80000000, hi=0")
+      (test:assert-true (x= cpu 21 4294967295 0) "asr w #31 -> 0xffffffff, hi=0"))))
+
+(test:case "csel-cset-follow-flags"
+  (lambda ()
+    ;; csel x26, x27, x28, eq ; cset x29, lt
+    (let ((cpu (mk (list 2593915770 2594154493 2593915770 2594154493))))
+      (cpu:set-x! cpu 27 11 0)
+      (cpu:set-x! cpu 28 22 0)
+      (cpu:set-nzcv! cpu 4) ;; Z
+      (steps! cpu 2)
+      (test:assert-true (x= cpu 26 11 0) "csel eq with Z=1 picks first")
+      (test:assert-true (x= cpu 29 0 0) "cset lt with N=V=0 -> 0")
+      (cpu:set-nzcv! cpu 8) ;; N
+      (steps! cpu 2)
+      (test:assert-true (x= cpu 26 22 0) "csel eq with Z=0 picks second")
+      (test:assert-true (x= cpu 29 1 0) "cset lt with N!=V -> 1"))))
+
+(test:case "add-extended-register-sxtw"
+  (lambda ()
+    ;; add x0, x1, w2, sxtw #2 : x1=0x10, w2=0xffffffff (-1) -> 0x10 - 4 = 0xc
+    (let ((cpu (mk (list 2334312480))))
+      (cpu:set-x! cpu 1 16 0)
+      (cpu:set-x! cpu 2 4294967295 0)
+      (steps! cpu 1)
+      (test:assert-true (x= cpu 0 12 0) "sxtw of -1 shifted by 2"))))
+
+(test:case "movz-movk-movn-64"
+  (lambda ()
+    ;; movz x0, #0xffff, lsl #48 ; movk x0, #0x1234 ; movn x1, #0
+    (let ((cpu (mk (list 3539992544 4068624000 2457862145))))
+      (steps! cpu 3)
+      (test:assert-true (x= cpu 0 4660 4294901760) "x0 = 0xffff000000001234")
+      (test:assert-true (x= cpu 1 4294967295 4294967295) "movn #0 -> all ones"))))
+
+(test:case "load-store-widths-and-sign-extension"
+  (lambda ()
+    ;; x1 = 0x2000; store 0x8877665544332211 there via memory, then load widths
+    (let ((cpu (mk (list 4181721120 3107980322 2034240547 960502820 964697125 3112174630
+                        4177528871 956325928 2030056489 2839686186 688206892))))
+      (let ((mem (cpu:mem cpu)))
+        (cpu:set-x! cpu 1 8192 0)
+        (mem:write-u64-lohi! mem 8192 1144201745 2289526357) ;; 0x88776655_44332211
+        (steps! cpu 6)
+        (test:assert-true (x= cpu 0 1144201745 2289526357) "ldr x 64-bit")
+        (test:assert-true (x= cpu 2 2289526357 0) "ldr w [x1,#4] loads 0x88776655 and zero-extends")
+        (test:assert-eq 34935 (cpu:get-x-lo cpu 3) "ldrh [x1,#6] = 0x8877")
+        (test:assert-eq 136 (cpu:get-x-lo cpu 4) "ldrb [x1,#7] = 0x88")
+        (test:assert-true (x= cpu 5 4294967176 4294967295) "ldrsb 0x88 -> -120")
+        (test:assert-true (x= cpu 6 2289526357 4294967295) "ldrsw 0x88776655 -> negative")
+        ;; stores: str x7,[x1,#16]; strb w8,[x1,#24]; strh w9,[x1,#26]
+        (cpu:set-x! cpu 7 2864434397 3735928559) ;; 0xdeadbeef_aabbccdd
+        (cpu:set-x! cpu 8 4660 0)
+        (cpu:set-x! cpu 9 22136 0)
+        (steps! cpu 3)
+        (test:assert-eq 2864434397 (mem:read-u32 mem 8208) "str x low word at [x1,#16] (little endian)")
+        (test:assert-eq 3735928559 (mem:read-u32 mem 8212) "str x high word at [x1,#20]")
+        (test:assert-eq 52 (mem:read-u8 mem 8216) "strb writes low byte 0x34")
+        (test:assert-eq 22136 (mem:read-u16 mem 8218) "strh writes halfword")
+        ;; ldp x10, x11, [x1, #32] ; stp w12, w13, [x1, #40]
+        (mem:write-u64-lohi! mem 8224 1 2)
+        (mem:write-u64-lohi! mem 8232 3 4)
+        (cpu:set-x! cpu 12 12 99)
+        (cpu:set-x! cpu 13 13 99)
+        (steps! cpu 2)
+        (test:assert-true (and (x= cpu 10 1 2) (x= cpu 11 3 4)) "ldp loads pair")
+        (test:assert-true (and (= (mem:read-u32 mem 8232) 12) (= (mem:read-u32 mem 8236) 13)) "stp w stores two words")))))
+
+(test:case "division-corner-cases"
+  (lambda ()
+    ;; udiv x14, x15, x16 ; sdiv x17, x18, x19
+    (let ((cpu (mk (list 2597325294 2597523025 2597325294 2597523025))))
+      (cpu:set-x! cpu 15 100 0)
+      (cpu:set-x! cpu 16 0 0)
+      (cpu:set-x! cpu 18 100 0)
+      (cpu:set-x! cpu 19 0 0)
+      (steps! cpu 2)
+      (test:assert-true (x= cpu 14 0 0) "udiv by zero -> 0")
+      (test:assert-true (x= cpu 17 0 0) "sdiv by zero -> 0")
+      ;; unsigned: 0xffffffffffffffff / 2 = 0x7fffffffffffffff
+      (cpu:set-pc! cpu 4096)
+      (cpu:set-x! cpu 15 4294967295 4294967295)
+      (cpu:set-x! cpu 16 2 0)
+      ;; signed: INT64_MIN / -1 = INT64_MIN
+      (cpu:set-x! cpu 18 0 2147483648)
+      (cpu:set-x! cpu 19 4294967295 4294967295)
+      (steps! cpu 2)
+      (test:assert-true (x= cpu 14 4294967295 2147483647) "udiv treats operands unsigned")
+      (test:assert-true (x= cpu 17 0 2147483648) "sdiv INT64_MIN / -1 = INT64_MIN"))))
+
+(test:case "multiply-high-signed-unsigned"
+  (lambda ()
+    ;; mul x20,x21,x22 ; umulh x23,x24,x25 ; smulh x26,x27,x28
+    (let ((cpu (mk (list 2601942708 2614722327 2606530426))))
+      (cpu:set-x! cpu 21 4294967295 4294967295)
+      (cpu:set-x! cpu 22 2 0)
+      (cpu:set-x! cpu 24 4294967295 4294967295)
+      (cpu:set-x! cpu 25 4294967295 4294967295)
+      (cpu:set-x! cpu 27 0 2147483648)
+      (cpu:set-x! cpu 28 0 2147483648)
+      (steps! cpu 3)
+      (test:assert-true (x= cpu 20 4294967294 4294967295) "mul low 64 of -1*2")
+      (test:assert-true (x= cpu 23 4294967294 4294967295) "umulh of (2^64-1)^2")
+      (test:assert-true (x= cpu 26 0 1073741824) "smulh of INT64_MIN^2 = 2^126 >> 64"))))
+
+(test:case "undefined-instruction-raises-exception"
+  (lambda ()
+    (let ((cpu (mk (list 0))))
+      (steps! cpu 1)
+      (test:assert-true (cpu:halted? cpu) "udf #0 stops the CPU")
+      (test:assert-eq 'undefined-instruction (car (cpu:exception cpu)) "exception kind"))))
+
+(test:finish)

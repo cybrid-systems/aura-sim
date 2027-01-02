@@ -1,0 +1,61 @@
+;; tests/test_fs_smoke.aura — Fast full-system smoke for the ARM64 and RV64 csub cores
+;; Runs small self-contained machine-code programs on the real full-system engines (device MMIO)
+;; and checks exact UART output, halt state, instruction counts and run-to-run determinism.
+;; Needs no kernel images, so it runs everywhere aura test runs (seconds, including engine build).
+
+(load "lib/sim/arm64_fs.aura")
+(load "lib/sim/rv64_fs.aura")
+
+(require "lib/sim/test" all:)
+
+(define (aura-bin) (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+
+(test:begin "fs_smoke")
+
+;; ARM64 raw program (same as tests/test_arm64_fs.aura): writes "OK\n" with STRB to PL011 0x09000000, then PSCI SYSTEM_OFF
+(define *a64-ok* (list 3533774849 3531606498 956301346 3531606370 956301346 3531604290 956301346 3531604224 4071653376 3556769794))
+;; RV64 raw program (same as tests/test_rv64_fs.aura): writes "OK\n" with SB to ns16550a 0x10000000
+(define *rv64-ok* (list 268436151 82838291 6455331 78643987 6455331 10486547 6455331 111))
+
+(define *a64-eng* (arm64fs:load-engine! (aura-bin) "lib/sim/arm64_fs_cpu.aura" "/tmp/aura-sim-arm64fs-cache"))
+(define *rv64-eng* (rv64fs:load-engine! (aura-bin) "lib/sim/rv64_csub_cpu.aura" "/tmp/aura-sim-rv64fs-cache"))
+
+(test:case "arm64-raw-mmio-uart-and-psci-off"
+  (lambda ()
+    (let ((r (arm64fs:boot-raw-program! *a64-eng* *a64-ok* 32)))
+      (test:assert-eq "OK\n" (arm64fs:res-uart r) "PL011 output")
+      (test:assert-eq 1 (arm64fs:res-halted r) "halted via PSCI SYSTEM_OFF")
+      (test:assert-eq 0 (arm64fs:res-bad-inst r) "no unknown instructions")
+      (test:assert-true (> (arm64fs:res-insts r) 0) "instructions executed"))))
+
+(test:case "arm64-raw-run-is-deterministic"
+  (lambda ()
+    (let ((r1 (arm64fs:boot-raw-program! *a64-eng* *a64-ok* 32))
+          (r2 (arm64fs:boot-raw-program! *a64-eng* *a64-ok* 32)))
+      (test:assert-eq (arm64fs:res-uart r1) (arm64fs:res-uart r2) "same UART bytes")
+      (test:assert-eq (arm64fs:res-insts r1) (arm64fs:res-insts r2) "same instruction count")
+      (test:assert-eq (arm64fs:res-pc-lo r1) (arm64fs:res-pc-lo r2) "same final PC")
+      (test:assert-eq (arm64fs:res-traps r1) (arm64fs:res-traps r2) "same trap count"))))
+
+(test:case "arm64-instruction-budget-stops-before-halt"
+  (lambda ()
+    ;; With a budget of 2 instructions the program cannot reach PSCI SYSTEM_OFF.
+    (let ((r (arm64fs:boot-raw-program! *a64-eng* *a64-ok* 2)))
+      (test:assert-eq 0 (arm64fs:res-halted r) "not halted when the budget runs out")
+      (test:assert-true (<= (arm64fs:res-insts r) 2) "executed at most the budget"))))
+
+(test:case "rv64-raw-mmio-uart"
+  (lambda ()
+    (let ((r (rv64fs:boot-raw-program! *rv64-eng* *rv64-ok* 16)))
+      (test:assert-eq "OK\n" (rv64fs:res-uart r) "ns16550a output")
+      (test:assert-true (> (rv64fs:res-insts r) 0) "instructions executed"))))
+
+(test:case "rv64-raw-run-is-deterministic"
+  (lambda ()
+    (let ((r1 (rv64fs:boot-raw-program! *rv64-eng* *rv64-ok* 16))
+          (r2 (rv64fs:boot-raw-program! *rv64-eng* *rv64-ok* 16)))
+      (test:assert-eq (rv64fs:res-uart r1) (rv64fs:res-uart r2) "same UART bytes")
+      (test:assert-eq (rv64fs:res-insts r1) (rv64fs:res-insts r2) "same instruction count")
+      (test:assert-eq (rv64fs:res-pc r1) (rv64fs:res-pc r2) "same final PC"))))
+
+(test:finish)

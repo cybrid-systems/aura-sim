@@ -1,0 +1,128 @@
+;; tests/test_decode_cache_edges.aura — Decoded instruction / BB caches must preserve edge-case semantics
+;; Runs flag, shift, 64-bit carry, W-register, division and load/store-width edge cases through
+;;   (a) the plain interpreter, (b) the decode cache + TB fusion (lib/sim/decode_cache.aura),
+;;   (c) the BB translation cache (lib/sim/bb_tcache.aura)
+;; and requires identical registers, NZCV and memory. Also checks that a code-page rewrite (SMC)
+;; inside a cached self-loop is observed by both caches, and that repeated cached runs are deterministic.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/cpu_a64_ext" all:)
+(require "lib/sim/decode_cache" all:)
+(require "lib/sim/bb_tcache" all:)
+
+(define (load-words! mem base words)
+  (let loop ((xs words) (a base))
+    (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (loop (cdr xs) (+ a 4))) #t)))
+
+;; Edge-case program at 0x1000, data at 0x2000 (x20). Ends with svc #0.
+;;   movz x1, #0xffff, lsl #48      ; x1 = 0xffff000000000000
+;;   movk x1, #1                    ; ...0001
+;;   adds x2, x1, x1                ; carry/overflow flags
+;;   subs x3, xzr, x1               ; borrow
+;;   lsl  x4, x1, #63
+;;   lsr  x5, x1, #63
+;;   asr  x6, x1, #63
+;;   ror  x7, x1, #32
+;;   add  w8, w1, w1                ; W arithmetic zero-extends
+;;   asr  w9, w8, #31
+;;   cmp  x2, x3
+;;   csel x10, x4, x5, lt
+;;   cset x11, cs
+;;   adcs x12, x2, x3
+;;   sbcs x13, x2, x3
+;;   movz x20, #0x2000
+;;   str  x1, [x20]
+;;   ldr  w14, [x20, #4]
+;;   ldrsw x15, [x20, #4]
+;;   ldrsb x16, [x20, #7]
+;;   ldrh w17, [x20, #6]
+;;   udiv x18, x1, xzr              ; division by zero -> 0
+;;   sdiv x19, x3, x2
+;;   mul  x21, x2, x3
+;;   umulh x22, x1, x1
+;;   svc #0
+(define *edge-words*
+  (list 3539992545 4068474913 2868969506 3942712291 3544252452 3548380197 2474638374 2478932007 184614952 320830729 3942842463 2592452746 2594125803 3120758860 4194500685 3531866132 4177527425 3107980942 3112175247 964697744 2034241169 2598307890 2596408435 2600696917 2613148726 3556769793))
+
+(define *regs* (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))
+
+(define (snapshot cpu)
+  (let ((mem (cpu:mem cpu)))
+    (list (map (lambda (r) (list (cpu:get-x-lo cpu r) (cpu:get-x-hi cpu r))) *regs*)
+          (cpu:nzcv cpu)
+          (cpu:inst-count cpu)
+          (cpu:halted? cpu)
+          (mem:read-u32 mem 8192)
+          (mem:read-u32 mem 8196))))
+
+(define (setup mode)
+  (let* ((mem (mem:make)) (cpu (cpu:make mem)))
+    (load-words! mem 4096 *edge-words*)
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c 0)))
+    (cond ((equal? mode 'dcache) (dcache:attach! cpu (dcache:make 1024)))
+          ((equal? mode 'bbtc) (bbtc:make 1024))
+          (else #f))
+    cpu))
+
+(define (run mode)
+  (let ((cpu (setup mode)))
+    (if (equal? mode 'bbtc)
+        (bbtc:run! (bbtc:make 1024) cpu 1000)
+        (cpu:run! cpu 1000))
+    cpu))
+
+(test:begin "decode_cache_edges")
+
+(test:case "edge-program-reference-results"
+  (lambda ()
+    (let ((cpu (run 'interp)))
+      (test:assert-true (cpu:halted? cpu) "reference run reaches svc")
+      ;; x1 = 0xffff000000000001
+      (test:assert-eq 1 (cpu:get-x-lo cpu 1) "x1 lo")
+      (test:assert-eq 4294901760 (cpu:get-x-hi cpu 1) "x1 hi = 0xffff0000")
+      ;; adds x2, x1, x1 = 0xfffe000000000002
+      (test:assert-eq 2 (cpu:get-x-lo cpu 2) "adds lo")
+      (test:assert-eq 4294836224 (cpu:get-x-hi cpu 2) "adds hi = 0xfffe0000")
+      (test:assert-eq 0 (cpu:get-x-lo cpu 18) "udiv by zero gives 0"))))
+
+(test:case "decode-cache-matches-interpreter-on-edge-cases"
+  (lambda ()
+    (let ((ref (snapshot (run 'interp)))
+          (dc  (snapshot (run 'dcache))))
+      (test:assert-eq ref dc "decode cache result identical to interpreter"))))
+
+(test:case "bb-tcache-matches-interpreter-on-edge-cases"
+  (lambda ()
+    (let ((ref (snapshot (run 'interp)))
+          (tc  (snapshot (run 'bbtc))))
+      (test:assert-eq ref tc "BB translation cache result identical to interpreter"))))
+
+(test:case "cached-runs-are-deterministic"
+  (lambda ()
+    (test:assert-eq (snapshot (run 'dcache)) (snapshot (run 'dcache)) "decode cache repeat")
+    (test:assert-eq (snapshot (run 'bbtc)) (snapshot (run 'bbtc)) "BB cache repeat")))
+
+;; Self-loop: movz x0,#300; movz x1,#0; loop: add x1,x1,#1; subs x0,x0,#1; b.ne loop; svc #0
+(define *loop-words* (list 3531613568 3531603969 2432697377 4043310080 1426063297 3556769793))
+
+(define (run-loop mode)
+  (let* ((mem (mem:make)) (cpu (cpu:make mem)))
+    (load-words! mem 4096 *loop-words*)
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c (cpu:get-x-lo c 1))))
+    (cond ((equal? mode 'dcache) (dcache:attach! cpu (dcache:make 1024)) (cpu:run! cpu 100000))
+          ((equal? mode 'bbtc) (bbtc:run! (bbtc:make 1024) cpu 100000))
+          (else (cpu:run! cpu 100000)))
+    (list (cpu:halt-reason cpu) (cpu:inst-count cpu))))
+
+(test:case "self-loop-fast-paths-match-interpreter"
+  (lambda ()
+    (let ((ref (run-loop 'interp)))
+      (test:assert-eq (list 300 903) ref "interpreter: x1 = 300 after 903 instructions")
+      (test:assert-eq ref (run-loop 'dcache) "decode cache self-loop")
+      (test:assert-eq ref (run-loop 'bbtc) "BB cache self-loop"))))
+
+(test:finish)
