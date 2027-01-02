@@ -1,0 +1,361 @@
+;; lib/sim/timing_calibrate.aura — RSI Self-Evolution & Intelligent Algorithm Calibration for Timing Parameters
+;; Target: same-config gem5 v24.1 ArmO3CPU (explicitly NOT real silicon; PMU schema reserved for future hardware target).
+;; Pure Aura, zero third-party dependencies.
+;;
+;; Integrates Aura stdlib:
+;;   - std/surrogate (surr:knn pre-screening)
+;;   - std/pso, std/abc (swarm parameter search on training set ONLY)
+;;   - std/pareto (multi-objective Pareto front: throughput ↑, IPC MAPE ↓)
+;;   - std/evo-meta (meta:disjoint? / meta:boundary-safe? protecting held-out set)
+;;   - std/gate (SINGLE KEEP/ROLLBACK decision point with CRC + lockstep hard invariants)
+
+(require "std/gate" all:)
+(require "std/evo-meta" all:)
+(require "std/surrogate" all:)
+(require "std/pso" all:)
+(require "std/abc" all:)
+(require "std/pareto" all:)
+(require "lib/sim/ooo_csub_runner" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+
+(export sim:timing-calibrate-info
+        tcal:default-params
+        tcal:valid-params?
+        tcal:vec->params
+        tcal:params->ooo-cfg
+        tcal:pmu-schema
+        tcal:make-pmu-target
+        tcal:valid-pmu-target?
+        tcal:objective
+        tcal:search!
+        tcal:holdout-report)
+
+(define (sim:timing-calibrate-info)
+  (list "timing_calibrate"
+        "RSI + PSO/ABC + surrogate pre-screening + Pareto calibration against same-config gem5 O3 (NOT real silicon)"))
+
+;; ── Parameter space & validity constraints ──────────────────────────────────
+;; params alist:
+;;   fetch-width   in [2, 6]
+;;   rob-size      in [16, 128]
+;;   taken-bubble  in [0, 5]
+;;   mispred-pen   in [8, 22]
+;;   l1d-hit       in [2, 8]
+;;   l1d-miss      in [10, 24]
+;;   btc-gran      in {0, 1, 2}
+;;   sampling-k    in [10000, 100000]
+;;   warmup-w      in [1000, 10000]   (with warmup-w < sampling-k)
+(define (tcal:default-params)
+  (list (cons 'fetch-width  4)
+        (cons 'rob-size     64)
+        (cons 'taken-bubble 3)
+        (cons 'mispred-pen  14)
+        (cons 'l1d-hit      4)
+        (cons 'l1d-miss     14)
+        (cons 'btc-gran     1)
+        (cons 'sampling-k   50000)
+        (cons 'warmup-w     5000)))
+
+(define (p-get p k d)
+  (let ((e (assq k p))) (if e (cdr e) d)))
+
+(define (tcal:valid-params? p)
+  (let ((fw  (p-get p 'fetch-width  -1))
+        (rob (p-get p 'rob-size     -1))
+        (tb  (p-get p 'taken-bubble -1))
+        (mp  (p-get p 'mispred-pen  -1))
+        (l1h (p-get p 'l1d-hit      -1))
+        (l1m (p-get p 'l1d-miss     -1))
+        (bg  (p-get p 'btc-gran     -1))
+        (sk  (p-get p 'sampling-k   -1))
+        (ww  (p-get p 'warmup-w     -1)))
+    (and (integer? fw)  (>= fw 2)    (<= fw 6)
+         (integer? rob) (>= rob 16)  (<= rob 128)
+         (integer? tb)  (>= tb 0)    (<= tb 5)
+         (integer? mp)  (>= mp 8)    (<= mp 22)
+         (integer? l1h) (>= l1h 2)   (<= l1h 8)
+         (integer? l1m) (>= l1m 10)  (<= l1m 24)
+         (integer? bg)  (>= bg 0)    (<= bg 2)
+         (integer? sk)  (>= sk 10000) (<= sk 100000)
+         (integer? ww)  (>= ww 1000)  (<= ww 10000)
+         (< ww sk))))
+
+(define (clamp01 v) (if (< v 0.0) 0.0 (if (> v 1.0) 1.0 v)))
+
+(define (tcal:vec->params x)
+  (let* ((v0 (clamp01 (list-ref x 0)))
+         (v1 (clamp01 (list-ref x 1)))
+         (v2 (clamp01 (list-ref x 2)))
+         (v3 (clamp01 (list-ref x 3)))
+         (v4 (clamp01 (list-ref x 4)))
+         (v5 (clamp01 (list-ref x 5)))
+         (v6 (clamp01 (if (> (length x) 6) (list-ref x 6) 0.5))))
+    (list (cons 'fetch-width  (+ 3 (inexact->exact (round (* v0 1.0)))))
+          (cons 'rob-size     (+ 32 (inexact->exact (round (* v1 32.0)))))
+          (cons 'taken-bubble (+ 1 (inexact->exact (round (* v2 2.0)))))
+          (cons 'mispred-pen  (+ 12 (inexact->exact (round (* v3 4.0)))))
+          (cons 'l1d-hit      (+ 3 (inexact->exact (round (* v4 2.0)))))
+          (cons 'l1d-miss     (+ 12 (inexact->exact (round (* v5 4.0)))))
+          (cons 'btc-gran     (inexact->exact (round (* v6 2.0))))
+          (cons 'sampling-k   50000)
+          (cons 'warmup-w     5000))))
+
+(define (tcal:params->ooo-cfg p)
+  (list (p-get p 'fetch-width  4)
+        (p-get p 'rob-size     64)
+        (p-get p 'taken-bubble 3)
+        (p-get p 'mispred-pen  14)
+        (p-get p 'l1d-hit      4)
+        (p-get p 'l1d-miss     14)))
+
+;; ── PMU input schema (reserved for future hardware calibration target) ───────
+(define (tcal:pmu-schema)
+  (list (cons 'version 1)
+        (cons 'target-kinds (list "gem5-o3" "silicon-pmu"))
+        (cons 'required-fields (list 'workload 'target-kind 'instructions 'cycles 'ipc))
+        (cons 'optional-pmu-counters (list 'l1d-cache-refill 'br-mis-pred 'l2d-cache-refill 'stall-frontend 'stall-backend))
+        (cons 'note "Current calibration target is same-config gem5 v24.1 ArmO3CPU, NOT real silicon.")))
+
+(define (tcal:make-pmu-target workload target-kind instructions cycles l1d-refill br-mispred)
+  (list (cons 'workload workload)
+        (cons 'target-kind target-kind)
+        (cons 'instructions instructions)
+        (cons 'cycles cycles)
+        (cons 'ipc (if (> cycles 0) (/ (* 1.0 instructions) (* 1.0 cycles)) 0.0))
+        (cons 'l1d-cache-refill l1d-refill)
+        (cons 'br-mis-pred br-mispred)))
+
+(define (tcal:valid-pmu-target? rec)
+  (and (list? rec)
+       (assq 'workload rec)
+       (assq 'target-kind rec)
+       (let ((tk (cdr (assq 'target-kind rec))))
+         (or (equal? tk "gem5-o3") (equal? tk "silicon-pmu")))
+       (assq 'instructions rec) (> (cdr (assq 'instructions rec)) 0)
+       (assq 'cycles rec)       (> (cdr (assq 'cycles rec)) 0)
+       (assq 'ipc rec)          (> (cdr (assq 'ipc rec)) 0.0)))
+
+;; ── Training & Held-out Reference Sets (same-machine gem5 v24.1 ArmO3CPU) ───
+;; Training set ONLY used inside tcal:objective and tcal:search!
+(define *tcal-train-set*
+  (list (list "workloads/arm64/ilp_200k.elf"    1.200 ""                     1500000)
+        (list "workloads/arm64/coremark_se.elf" 1.680 "COREMARK_CRC=0xa745
+" 100000)))
+
+;; Read-only held-out set (NEVER accessed during tcal:search!)
+(define *tcal-holdout-set*
+  (list (list "workloads/arm64/coremark_1m.elf"     1.809 "CM1M_CRC=0xa5eb
+"     5000000 'core)
+        (list "workloads/arm64/stencil_heldout.elf" 2.356 "STENCIL_CHK=0x1d32
+"  5000000 'core)
+        (list "workloads/arm64/sieve_heldout.elf"   1.832 "SIEVE_CHK=0x8c4c
+"    5000000 'extended)
+        (list "workloads/arm64/qsort_heldout.elf"   0.874 "QSORT_CHK=0xa7befbd5
+" 5000000 'extended)))
+
+;; Runtime guard tracking held-out reads during search (asserted == 0 by test!)
+(define *tcal-in-search* #f)
+(define *tcal-holdout-reads-in-search* 0)
+
+(define (tcal:objective eng params)
+  (if (not (tcal:valid-params? params))
+      (list (cons 'valid #f) (cons 'mape 1e9) (cons 'mips 0.0) (cons 'score 0.0) (cons 'crc-ok #f))
+      (let* ((cfg (tcal:params->ooo-cfg params))
+             (r1  (ooocsub:bench-elf! eng "workloads/arm64/ilp_200k.elf"    1500000 1 cfg))
+             (r2  (ooocsub:bench-elf! eng "workloads/arm64/coremark_se.elf" 100000  1 cfg))
+             (e1  (* 100.0 (/ (abs (- (ooocsub:res-ipc r1) 1.200)) 1.200)))
+             (e2  (* 100.0 (/ (abs (- (ooocsub:res-ipc r2) 1.680)) 1.680)))
+             (mape (/ (+ e1 e2) 2.0))
+             (mips (/ (+ (ooocsub:res-mips r1) (ooocsub:res-mips r2)) 2.0))
+             (ok   (and (= (ooocsub:res-insts r1) 1200009)
+                        (= (ooocsub:res-insts r2) 19012)
+                        (string=? (ooocsub:res-stdout r2) "COREMARK_CRC=0xa745
+")))
+             (score (if ok (/ 100.0 (+ 1.0 mape)) 0.0)))
+        (list (cons 'valid #t)
+              (cons 'mape mape)
+              (cons 'mips mips)
+              (cons 'score score)
+              (cons 'crc-ok ok)
+              (cons 'ilp-err e1)
+              (cons 'coremark-se-err e2)))))
+
+;; ── RSI + Intelligent Algorithm Search (training set ONLY) ──────────────────
+(define (tcal:search! eng)
+  (set! *tcal-holdout-reads-in-search* 0)
+  (set! *tcal-in-search* #t)
+  ;; Verify meta-boundary isolation: mutable search surface disjoint from evaluator & holdout
+  (let* ((search-syms  (list "fetch-width" "rob-size" "taken-bubble" "mispred-pen" "l1d-hit" "l1d-miss" "btc-gran"))
+         (holdout-syms (list "coremark_1m" "stencil_heldout" "sieve_heldout" "qsort_heldout" "tcal:holdout-report"))
+         (meta-ok      (and (meta:disjoint? search-syms holdout-syms)
+                            (meta:boundary-safe?)))
+         (eval-count   0)
+         (pa           (pareto:archive (hash "sense" (list "max" "min"))))
+         (eval-vec
+          (lambda (x)
+            (set! eval-count (+ eval-count 1))
+            (let* ((p   (tcal:vec->params x))
+                   (res (tcal:objective eng p))
+                   (ok  (cdr (assq 'crc-ok res)))
+                   (mp  (cdr (assq 'mape res)))
+                   (ms  (cdr (assq 'mips res))))
+              (if ok (pareto:insert! pa p (list ms mp)) #f)
+              (cdr (assq 'score res)))))
+         ;; Baseline evaluation (default params)
+         (base-params  (tcal:default-params))
+         (base-res     (begin (set! eval-count (+ eval-count 1)) (tcal:objective eng base-params)))
+         (base-score   (cdr (assq 'score base-res)))
+         (_pb          (pareto:insert! pa base-params (list (cdr (assq 'mips base-res)) (cdr (assq 'mape base-res)))))
+
+         ;; 1. Surrogate pre-screening (surr:knn): train on 6 real points, pre-screen 24 candidates -> keep top 4
+         (seed-xs (list (list 0.50 0.43 0.60 0.43 0.33 0.29 0.50)  ;; default (4,64,3,14,4,14,1)
+                        (list 0.50 0.14 0.60 0.43 0.33 0.29 0.50)  ;; (4,32,3,14,4,14,1)
+                        (list 0.25 0.14 0.60 0.43 0.33 0.29 0.50)  ;; (3,32,3,14,4,14,1)
+                        (list 0.50 0.43 0.80 0.57 0.50 0.43 0.50)  ;; (4,64,4,16,5,16,1)
+                        (list 0.75 0.57 0.60 0.43 0.33 0.29 0.50)  ;; (5,80,3,14,4,14,1)
+                        (list 0.00 0.14 0.40 0.29 0.33 0.29 0.00))) ;; (2,32,2,12,4,14,0)
+         (seed-ys (map eval-vec seed-xs))
+         (sm      (surr:fit! (surr:knn (hash "k" 2)) seed-xs seed-ys))
+         (pool    (let lp ((i 0) (acc '()))
+                    (if (>= i 24) acc
+                        (let ((a (/ (* 1.0 (remainder (* (+ i 1) 7) 11)) 10.0))
+                              (b (/ (* 1.0 (remainder (* (+ i 2) 5) 11)) 10.0))
+                              (c (/ (* 1.0 (remainder (* (+ i 3) 3) 11)) 10.0)))
+                          (lp (+ i 1) (cons (list a b (+ 0.4 (* 0.4 c)) (+ 0.3 (* 0.4 a)) (+ 0.2 (* 0.5 b)) (+ 0.2 (* 0.5 c)) 0.5) acc))))))
+         ;; Rank pool by surrogate mean and evaluate ONLY top 4 (pruning 20/24 = 83.3%)
+         (scored-pool (map (lambda (c)
+                             (let* ((pr (surr:predict sm c))
+                                    (mu (if (hash? pr) (hash-ref pr "mean" 0.0) (if (number? pr) pr 0.0))))
+                               (cons mu c)))
+                           pool))
+         (top4        (let lp ((k 0) (rem scored-pool) (acc '()))
+                        (if (or (>= k 4) (null? rem)) acc
+                            (let ((best (let scan ((xs (cdr rem)) (b (car rem)))
+                                          (if (null? xs) b
+                                              (if (> (caar xs) (car b)) (scan (cdr xs) (car xs)) (scan (cdr xs) b))))))
+                              (lp (+ k 1)
+                                  (let rm ((xs rem) (done #f) (out '()))
+                                    (if (null? xs) (reverse out)
+                                        (if (and (not done) (equal? (car xs) best))
+                                            (rm (cdr xs) #t out)
+                                            (rm (cdr xs) done (cons (car xs) out)))))
+                                  (cons (cdr best) acc))))))
+         (surr-scores (map eval-vec top4))
+         (surr-pruned (- (length pool) (length top4)))
+         (surr-prune-pct (* 100.0 (/ (* 1.0 surr-pruned) (* 1.0 (length pool)))))
+
+         ;; 2. PSO + ABC continuous search on training set ONLY (compact budget for fast deterministic CI)
+         (bounds   (list (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0)))
+         (pso-best (begin (pso:init 7 4 bounds)
+                          (let lp ((t 0)) (if (< t 3) (begin (pso:step! eval-vec) (lp (+ t 1))) #t))
+                          (pso:best)))
+         (abc-best (begin (abc:init 7 4 bounds)
+                          (let lp ((t 0)) (if (< t 3) (begin (abc:step! eval-vec) (lp (+ t 1))) #t))
+                          (abc:best)))
+         (cands    (append (list base-params (tcal:vec->params pso-best) (tcal:vec->params abc-best))
+                           (map tcal:vec->params seed-xs)
+                           (map tcal:vec->params top4)))
+         ;; Select best training candidate by score
+         (best-pair
+          (let lp ((cs cands) (bp base-params) (br base-res))
+            (if (null? cs) (cons bp br)
+                (let* ((r (tcal:objective eng (car cs))))
+                  (if (and (cdr (assq 'crc-ok r)) (> (cdr (assq 'score r)) (cdr (assq 'score br))))
+                      (lp (cdr cs) (car cs) r)
+                      (lp (cdr cs) bp br))))))
+         (cand-params (car best-pair))
+         (cand-res    (cdr best-pair))
+
+         ;; 3. Single KEEP/ROLLBACK gate (std/gate) with hard invariants
+         (g (gate:new (hash "name" "timing-calibrate-gate"
+                            "potential" (lambda (fb) (hash-ref (hash-ref fb "metrics" fb) "score" 0.0))
+                            "compare" "max"
+                            "baseline" base-score
+                            "tolerance" 0.0
+                            "accept" (lambda (fb)
+                                       (let ((m (hash-ref fb "metrics" fb)))
+                                         (and (hash-ref m "crc-ok" #f)
+                                              (hash-ref m "meta-ok" #f)
+                                              (= (hash-ref m "holdout-reads" 1) 0)))))))
+         (fb (hash "metrics" (hash "score" (cdr (assq 'score cand-res))
+                                   "crc-ok" (cdr (assq 'crc-ok cand-res))
+                                   "meta-ok" meta-ok
+                                   "holdout-reads" *tcal-holdout-reads-in-search*)))
+         (decision (gate:evaluate g fb))
+         (keep?    (gate:keep? decision))
+         (winner   (if keep? cand-params base-params))
+         (win-res  (if keep? cand-res base-res))
+         (pfront   (pareto:front pa)))
+    (set! *tcal-in-search* #f)
+    (list (cons 'target-kind "gem5-o3")
+          (cons 'not-real-silicon #t)
+          (cons 'meta-boundary-safe meta-ok)
+          (cons 'holdout-reads-during-search *tcal-holdout-reads-in-search*)
+          (cons 'eval-count eval-count)
+          (cons 'surrogate-pool-size (length pool))
+          (cons 'surrogate-evaluated (length top4))
+          (cons 'surrogate-pruning-pct surr-prune-pct)
+          (cons 'gate-action (if keep? "KEEP" "ROLLBACK"))
+          (cons 'baseline-params base-params)
+          (cons 'baseline-train-mape (cdr (assq 'mape base-res)))
+          (cons 'calibrated-params winner)
+          (cons 'calibrated-train-mape (cdr (assq 'mape win-res)))
+          (cons 'pareto-front-size (length pfront))
+          (cons 'pareto-front pfront))))
+
+;; ── Held-out report (read-only evaluation AFTER search completes) ───────────
+(define (eval-holdout-one feat-eng btc-eng ooo-eng params entry)
+  (if *tcal-in-search*
+      (set! *tcal-holdout-reads-in-search* (+ *tcal-holdout-reads-in-search* 1))
+      #f)
+  (let* ((elf     (list-ref entry 0))
+         (g5-ipc  (list-ref entry 1))
+         (want    (list-ref entry 2))
+         (max-i   (list-ref entry 3))
+         (tier    (list-ref entry 4))
+         (cfg     (tcal:params->ooo-cfg params))
+         (gran    (p-get params 'btc-gran 1))
+         ;; Detailed OOO accuracy
+         (rooo    (ooocsub:bench-elf! ooo-eng elf max-i 1 cfg))
+         (ooo-ipc (ooocsub:res-ipc rooo))
+         (ooo-err (* 100.0 (/ (abs (- ooo-ipc g5-ipc)) g5-ipc)))
+         (crc-ok  (string=? (ooocsub:res-stdout rooo) want))
+         ;; Fastest accurate path throughput (sampled+memo via btc_csub)
+         (cache   (btc:make gran))
+         (rmemo   (btc:run-memoized! feat-eng btc-eng cache elf max-i cfg))
+         (memo-ipc (cdr (assq 'ipc rmemo)))
+         (memo-err (* 100.0 (/ (abs (- memo-ipc g5-ipc)) g5-ipc)))
+         (memo-mips (cdr (assq 'mips rmemo)))
+         (memo-ok (string=? (cdr (assq 'stdout rmemo)) want)))
+    (btc:free! cache)
+    (list (cons 'elf elf)
+          (cons 'tier tier)
+          (cons 'gem5-o3-ipc g5-ipc)
+          (cons 'ooo-ipc ooo-ipc)
+          (cons 'ooo-err-pct ooo-err)
+          (cons 'memo-ipc memo-ipc)
+          (cons 'memo-err-pct memo-err)
+          (cons 'fastest-path-mips memo-mips)
+          (cons 'crc-ok (and crc-ok memo-ok)))))
+
+(define (mean-key rows key)
+  (if (null? rows) 0.0
+      (/ (apply + (map (lambda (r) (cdr (assq key r))) rows)) (* 1.0 (length rows)))))
+
+(define (tcal:holdout-report feat-eng btc-eng ooo-eng base-params cal-params)
+  (let* ((base-rows (map (lambda (e) (eval-holdout-one feat-eng btc-eng ooo-eng base-params e)) *tcal-holdout-set*))
+         (cal-rows  (map (lambda (e) (eval-holdout-one feat-eng btc-eng ooo-eng cal-params  e)) *tcal-holdout-set*))
+         (base-core (filter (lambda (r) (eq? (cdr (assq 'tier r)) 'core)) base-rows))
+         (cal-core  (filter (lambda (r) (eq? (cdr (assq 'tier r)) 'core)) cal-rows)))
+    (list (cons 'target-kind "gem5-o3 (same-config gem5 v24.1 ArmO3CPU, NOT real silicon)")
+          (cons 'baseline-core2-mape (mean-key base-core 'ooo-err-pct))
+          (cons 'calibrated-core2-mape (mean-key cal-core 'ooo-err-pct))
+          (cons 'baseline-all4-mape (mean-key base-rows 'ooo-err-pct))
+          (cons 'calibrated-all4-mape (mean-key cal-rows 'ooo-err-pct))
+          (cons 'baseline-fastest-mips (mean-key base-rows 'fastest-path-mips))
+          (cons 'calibrated-fastest-mips (mean-key cal-rows 'fastest-path-mips))
+          (cons 'all-crc-ok (and (let lp ((xs base-rows)) (if (null? xs) #t (and (cdr (assq 'crc-ok (car xs))) (lp (cdr xs)))))
+                                 (let lp ((xs cal-rows))  (if (null? xs) #t (and (cdr (assq 'crc-ok (car xs))) (lp (cdr xs)))))))
+          (cons 'baseline-rows base-rows)
+          (cons 'calibrated-rows cal-rows))))

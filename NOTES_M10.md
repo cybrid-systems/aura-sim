@@ -106,3 +106,14 @@
   1. **微架构状态失同步级联**：在线 `btc_csub` 中对学习块改跑 `a64-ff-run-bb` 会跳过 `ooo` 的 PHT / L1D / reg-ready 更新；仅补齐 `ooo[15] = nghr` 后 `9.1%` 占比下 `stencil=0.399%`、`sieve=0.272%`，但分支/缓存敏感的 `qsort` 仍达 `3.18%`（不补 `nghr` 时高达 `10.33%`）。收紧采样周期至 `1/256`（`~0.37–0.41%` 学习占比）后 3 个留出集全部 `≤ 0.5%`（`stencil 0.311%`、`sieve 0.003%`、`qsort 0.170%`），架构锁步 0 差异。
   2. **低复用 `qsort` 吞吐 `≥ 1.2×` 的阿姆达尔定律约束**：`a64-ff-run-bb` 仅比 `a64-ooo-run-bb` 快 `~1.70×`，而 `#95` 同时限定学习占比 `≤ 10%`，理论上即使学习预测零开销、零失同步，上限也被阿姆达尔定律锁死在 `1 / (0.90 + 0.10 / 1.70) = 1.043×`（即便无限快也仅 `1.111× < 1.2×`）；实测开启每块 9-维特征扫描后 `qsort` 20 次内核总耗时 `off=21 ms` vs `on=36 ms`（`0.58×`，特征提取开销高于节省）。
 - **结论**：保留 3-类 × 9-维纯 Aura 模型与确定性验收测试（`tests/test_learned_timing.aura` `2 passed, 0 failed`），`#95` **保持 OPEN**，转入 `#96` 与 `#97`。
+
+## #96 RSI 自演化与智能算法参数校准（已合入基础设施与测试，因 4-ELF 留出集 MAPE 未达 ≤3.0% 保持 OPEN）
+
+- **新增模块**：`lib/sim/timing_calibrate.aura`（`tcal:objective`、`tcal:search!`、`tcal:holdout-report`、`tcal:pmu-schema`）与确定性测试 `tests/test_timing_calibrate.aura`（`3 passed, 0 failed`）。
+- **搜索与门禁实测（仅训练集 `ilp_200k + coremark_se`，留出集读取次数 = 0）**：
+  - 集成 Aura stdlib `std/surrogate`（`surr:knn`，预筛 24 个候选仅实测前 4 个，**代理筛减率 83.33%**）、`std/pso`、`std/abc`、`std/pareto`（Pareto 前沿 `吞吐 ↑ × IPC MAPE ↓`）、`std/evo-meta`（`meta:disjoint?` / `meta:boundary-safe?`）与唯一门禁 `std/gate`；共执行 **52 次真实 OOO 评估**。
+  - 已明确标注校准目标为**同配置 gem5 v24.1 ArmO3CPU（非真实硅片）**，并定义 `tcal:pmu-schema` 预留给 #57。
+- **留出集同配置 gem5 O3 真实对照（全部 4 个留出集输出校验与 gem5 逐字节一致）**：
+  - 原 2-ELF 留出集（`coremark_1m + stencil_heldout`）：**`2.995% → 2.995%`**（`≤ 3.00%`，吞吐不回退：`73.5–76.5 MIPS`）。
+  - 扩充 4-ELF 留出集（加入 `sieve_heldout` 与 `qsort_heldout`）：**`20.18% → 20.18%`**（`coremark_1m 5.24%`、`stencil 0.75%`、`sieve 53.00%`、`qsort 21.74%`）。
+  - **根因**：`sieve_heldout`（gem5 O3 IPC `1.832` vs aura `0.861`）与 `qsort_heldout`（gem5 `0.874` vs aura `0.684`）由 3 指令紧循环主导，`ooo_csub_core` 缺少 BTB/循环预测器而对每次预测命中的回跳都固定罚 `taken_bubble=3` 周期；纯调参无法在保证 `coremark_1m + stencil` 不回退的同时将 4-ELF MAPE 压至 `≤ 3.0%`（放宽物理先验时 PSO/ABC 会过拟合 `ilp_200k` 将训练 MAPE 降至 `6.55%` 但令 4-ELF 留出恶化至 `29.48%`）。因此 `#96` 保持 **OPEN**。

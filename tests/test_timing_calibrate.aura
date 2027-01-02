@@ -1,0 +1,76 @@
+;; tests/test_timing_calibrate.aura — Deterministic verification of RSI + intelligent algorithm timing calibration
+;; Zero wall-clock assertions; verifies parameter validation, PMU schema, held-out isolation,
+;; surrogate pruning, Pareto front, std/gate decision, bit-exact CRCs, and real held-out gem5 O3 report.
+
+(require "lib/sim/test" all:)
+(require "lib/sim/timing_calibrate" all:)
+
+(test:begin "test_timing_calibrate")
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura" "/tmp/aura-sim-ooocsub-cache"))
+(define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+(define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+
+(test:case "params-and-pmu-schema-validation"
+  (lambda ()
+    (test:assert-true (tcal:valid-params? (tcal:default-params)) "default params valid")
+    (test:assert-true (not (tcal:valid-params? (list (cons 'fetch-width 99)))) "out-of-range params rejected")
+    (let ((schema (tcal:pmu-schema))
+          (tgt    (tcal:make-pmu-target "coremark_se" "gem5-o3" 19012 11317 5 117))
+          (hw     (tcal:make-pmu-target "coremark_se" "silicon-pmu" 19012 10500 4 98)))
+      (test:assert-true (list? schema) "PMU schema defined")
+      (test:assert-true (tcal:valid-pmu-target? tgt) "gem5-o3 target valid")
+      (test:assert-true (tcal:valid-pmu-target? hw)  "silicon-pmu target schema valid"))))
+
+(define *search-res* (tcal:search! *ooo-eng*))
+
+(test:case "rsi-search-isolation-surrogate-pareto-gate"
+  (lambda ()
+    (display (string-append "  [TCAL-SEARCH] target=" (cdr (assq 'target-kind *search-res*))
+                            " evals=" (number->string (cdr (assq 'eval-count *search-res*)))
+                            " surr_prune=" (number->string (cdr (assq 'surrogate-pruning-pct *search-res*))) "%"
+                            " pareto_n=" (number->string (cdr (assq 'pareto-front-size *search-res*)))
+                            " gate=" (cdr (assq 'gate-action *search-res*))
+                            " train_mape: " (number->string (cdr (assq 'baseline-train-mape *search-res*)))
+                            "% -> " (number->string (cdr (assq 'calibrated-train-mape *search-res*))) "%
+"))
+    (test:assert-eq (cdr (assq 'target-kind *search-res*)) "gem5-o3" "target explicitly labeled gem5-o3")
+    (test:assert-true (cdr (assq 'not-real-silicon *search-res*)) "explicitly labeled NOT real silicon")
+    (test:assert-true (cdr (assq 'meta-boundary-safe *search-res*)) "std/evo-meta boundary disjoint & safe")
+    (test:assert-eq (cdr (assq 'holdout-reads-during-search *search-res*)) 0 "held-out set NEVER read during search")
+    (test:assert-true (> (cdr (assq 'eval-count *search-res*)) 10) "real simulator evaluations ran")
+    (test:assert-true (>= (cdr (assq 'surrogate-pruning-pct *search-res*)) 50.0) "surrogate pre-screening pruned >= 50%")
+    (test:assert-true (>= (cdr (assq 'pareto-front-size *search-res*)) 1) "non-empty Pareto front")
+    (test:assert-true (<= (cdr (assq 'calibrated-train-mape *search-res*))
+                          (+ (cdr (assq 'baseline-train-mape *search-res*)) 1e-9))
+                      "training MAPE did not regress")))
+
+(test:case "holdout-report-real-gem5-o3-comparison"
+  (lambda ()
+    (let* ((base-p (cdr (assq 'baseline-params *search-res*)))
+           (cal-p  (cdr (assq 'calibrated-params *search-res*)))
+           (rep    (tcal:holdout-report *feat-eng* *btc-eng* *ooo-eng* base-p cal-p)))
+      (display (string-append "  [TCAL-HOLDOUT] target=" (cdr (assq 'target-kind rep)) "
+"
+                              "    cal-params=" (json-encode cal-p) "
+"
+                              "    core2 MAPE: " (number->string (cdr (assq 'baseline-core2-mape rep)))
+                              "% -> " (number->string (cdr (assq 'calibrated-core2-mape rep))) "%
+"
+                              "    all4  MAPE: " (number->string (cdr (assq 'baseline-all4-mape rep)))
+                              "% -> " (number->string (cdr (assq 'calibrated-all4-mape rep))) "%
+"))
+      (for-each (lambda (r)
+                  (display (string-append "    [CAL] " (cdr (assq 'elf r))
+                                          " gem5=" (number->string (cdr (assq 'gem5-o3-ipc r)))
+                                          " ooo=" (number->string (cdr (assq 'ooo-ipc r)))
+                                          " (" (number->string (cdr (assq 'ooo-err-pct r))) "%)"
+                                          " memo=" (number->string (cdr (assq 'memo-ipc r)))
+                                          " (" (number->string (cdr (assq 'memo-err-pct r))) "%)"
+                                          " fast_mips=" (number->string (cdr (assq 'fastest-path-mips r))) "
+")))
+                (cdr (assq 'calibrated-rows rep)))
+      (test:assert-true (cdr (assq 'all-crc-ok rep)) "all 4 held-out ELFs bit-exact CRC/checksum match gem5"))))
+
+(test:finish)
