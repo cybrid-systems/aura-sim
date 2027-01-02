@@ -99,7 +99,7 @@
                           (let ((um (list-ref cfg 6)))
                             (c-view-set! ov 2041 um)
                             (if (= um 1)
-                                (begin (c-view-set! ov 28 1) (c-view-set! ov 2035 16))
+                                (begin (c-view-set! ov 28 0) (c-view-set! ov 2035 16))
                                 #t))
                           #t)
                       (c-view-set! gv 31 15728640)

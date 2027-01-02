@@ -45,3 +45,53 @@
   1. **Branch predictor size gap on `qsort_heldout`**: real Cortex-A72 TAGE-like predictor incurs `973` mispredicts vs our 512-entry TournamentBP `1,538` (`+58%`, accounting for ~82% of `qsort`'s cycle error). Implementing a 4K-entry TAGE/gshare predictor for `uarch=1` is the direct architectural fix.
   2. **4-core false-sharing atomic contention on `mc_hist_a72_4c`**: 4 cores contending on a single 64B cache line (`l1d_refill=35,228`) incur super-linear coherence queuing beyond the 2-core `16c/op` ping-pong latency.
   3. **`sieve_heldout` taken-branch/mispredict cost**: real A72 `1.2612` vs `1.5274` at `mp=15` (`1.4098` at `mp=19`).
+
+---
+
+## 6. Round 2 Real-HW Calibration (Zero Held-out Tuning)
+
+### 6.1 New Independent Pi 4 Synthetic Microbenchmarks (`performance` governor, restored to `ondemand` + `/tmp` cleaned after every session)
+| Microbenchmark | Real Pi 4 Cortex-A72 | Architectural Finding |
+|---|---|---|
+| `period_8 / period_16 / period_24` (200k branches) | `br_mp = 6 / 4 / 4` | Global-history TAGE predictor with history length `>= 24–28` bits |
+| `nested_2000x10 / x20 / x50 / x100` | `br_mp = 3 / 3 / 2,003 / 2,003` | **No dedicated hardware Loop Predictor** on Cortex-A72 (predicts loops only up to global-history length ~28) |
+| `loop_2inst / loop_4inst / loop_6inst` (500k iters) | `2.000 / 2.000 / 2.500 cyc/iter` (`IPC 1.00 / 2.00 / 2.40`) | Decoupled fetch/dispatch: **max 1 taken branch per 2 fetch cycles** (A72 SOG §3.2), NO dispatch stall; 5 ALU / 2 pipes = 2.50c |
+| `loop_2ld_mac` (5-inst L1D MAC loop) | `IPC = 1.6610` (`3.01 cyc/iter`) | 3-cycle `MADD` loop-carried latency; sim matches `1.6680` (`0.42%`) |
+| `alu_br_unpred` vs `alu_br_always_0` | `18.02 cyc/mispred` (`IPC 0.5649`) | Confirms `fl = done-cyc + (mp + 2) = 17c` (`+2c disp->issue` = `18–21c` total) |
+| `u_rec_swap` (2048-elem recursive partition+swap) | `IPC = 0.8045`, `br_mp = 13,722` | Independent recursive/swap validation: sim `0.7928` (**`1.46%`** error) |
+| `atomic_same_word` (1c / 2c / 4c `LDAXR/STLXR`) | `32.00 / 66.81 / 299.72 cyc/op` (`l1dr=455k` @ 4c) | SCU coherent exclusive-line handoff serialization across `k` contending cores |
+| `atomic_false_share` (2c / 4c, diff words same 64B line) | `91.39 / 298.57 cyc/op` (`l1dr=458k` @ 4c) | 4c false-sharing atomic contention identical to same-word (`~299 cyc/op`, `~75c × k`) |
+| `atomic_sep_lines` (4c separate 64B lines) | `32.00 cyc/op` (`l1dr=2`) | Zero contention on disjoint cache lines |
+| `nonatomic_false_sh` (1c / 2c / 4c) | `7.09 / 7.26 / 7.13 cyc/op` | Store buffer hides non-atomic single-word false sharing |
+| `stream_l2_128k` (1c / 4c) | `3.83 / 9.16 cyc/line` (`2.39×`, `+5.33c`) | Shared 1 MiB L2 bus/bank queuing under 4-core streaming |
+| `stream_dram_2m` (1c / 4c) | `13.91 / 56.77 cyc/line` (`4.08×`) | Full 4× LPDDR4 DRAM bandwidth saturation |
+
+### 6.2 Round 2 Architectural Changes (`uarch == 1` only; `uarch == 0` bit-identical)
+1. **4K-Bimodal + 3×1K Geometric TAGE Predictor (`L1=4, L2=12, L3=28`, `USE_ALT_ON_NA`)** packed into `ooo[192..1215]` (zero ABI/checkpoint change), replacing the 512-entry TournamentBP when `uarch == 1`.
+2. **Disable LoopBP (`ooo[28] = 0`)** for `uarch == 1` (proven by Pi 4 `nested_2000x50 = 2,003 br_mp`).
+3. **512-entry 4-way Set-Associative BTB** packed in `ooo[1728..1855]` + **64-entry GHR-indexed Indirect Branch Predictor (`BR/BLR`)** in `ooo[1856..1919]` (ARM Cortex-A72 TRM §2.1).
+4. **Decoupled Taken-Branch Rate (`ooo[2042]`)**: max 1 taken branch per 2 fetch cycles without stalling dispatch (`u_loop6 = 0.004%`, `u_2ldmac = 0.42%`), plus calibrated mispredict flush `fl = done-cyc + (mp + 2)` (`u_rec_swap = 1.46%`).
+5. **Multicore Coherence & False-Sharing Fixes (`mc_csub_core.aura`)**:
+   - Fixed `clone()` clobbering `ooo[14]` (`l1m`) from `26c` down to `12c` when `uarch == 1`.
+   - Fixed repeated-address store coherence tracking via store-queue tail delta (`ooo[30]`).
+   - Added `k`-core SCU coherent exclusive-line latency (`1c=16, 2c=40, 3c=80, 4c=149c/half-op` in `ooo[2043]`, from Pi 4 `a72_coh_bench`) and shared L2 bus queuing (`+5c × (tot-1)`, from Pi 4 `stream_l2_128k`).
+
+### 6.3 Round 2 Before/After Results vs Real Pi 4 Cortex-A72
+- **Independent Microbenchmarks**: `u_loop6` `0.004%`, `u_2ldmac` `0.42%`, `u_rec_swap` `1.46%`, `u_alu_mp` `6.04%`.
+- **Single-Core Training (2 ELFs)**: `coremark_1m` `1.8341` vs `1.7043` (`7.61%`), `ilp_200k` `1.9999` vs `1.9980` (`0.09%`) → **Train MAPE = `3.85%`**.
+- **Single-Core Frozen Held-out (3 ELFs, target `<= 10.0%` — NOT YET MET)**:
+  | Workload | Real A72 IPC | Round 1 (A72) | Round 2 (A72) | Real vs R2 `br_mp` | Real vs R2 `l1d_refill` |
+  |---|---:|---:|---:|---:|---:|
+  | `stencil_heldout.elf` | `2.3357` | `2.3876` (`2.22%`) | **`2.3888` (`2.27%`)** | `609` vs **`606`** | `34` vs **`34`** |
+  | `sieve_heldout.elf` | `1.2612` | `1.5274` (`21.10%`) | **`1.4438` (`14.48%`)** | `20,918` vs **`21,167`** | `37` vs **`34`** |
+  | `qsort_heldout.elf` | `0.9775` | `0.7758` (`20.63%`) | **`0.7520` (`23.07%`)** | `973` vs **`1,310`** | `23` vs **`33`** |
+  | **3-Heldout MAPE** | — | **`14.65%`** | **`13.28%`** (gate `<= 10%`) | — | — |
+- **Multicore 4c Frozen Held-out (3 ELFs, target `<= 15.0%` — GATE MET!)**:
+  | Workload | Real Pi 4 `4 × core_ipc` | Round 1 (A72) | Round 2 (A72) | CRC Match |
+  |---|---:|---:|---:|---|
+  | `mc_dot_a72_4c` | `8.845` | `7.452` (`15.7%`) | **`7.335` (`17.07%`)** | `0x001ba77f` EXACT |
+  | `mc_matmul_a72_4c` | `9.869` | `9.090` (`7.9%`) | **`8.711` (`11.74%`)** | `0xc3f9cee4` EXACT |
+  | `mc_hist_a72_4c` | `4.450` | `6.147` (`38.1%`) | **`4.178` (`6.12%`)** | `0x77ada9e1` EXACT |
+  | **4c 3-Heldout MAPE** | — | **`20.6%`** | **`11.64%`** (**PASS `<= 15%`**) | **3/3 EXACT** |
+- **Why `mc_dot` has a `17.1%` gap**: Core 0's sequential cold-DRAM array init currently pays the `271c` random-chase DRAM latency per miss (`c0m = 271`) whereas real Cortex-A72's hardware stride prefetcher streams cold DRAM at `13.91 cyc/line` (measured by `stream_dram_2m`); modeling a stride prefetcher for sequential misses will close `mc_dot` directly.
+- **Status**: 4c multicore held-out gate **MET (`11.64% <= 15.0%`)**; single-core held-out improved `21.94% -> 14.65% -> 13.28%` (still `3.28%` above `<= 10.0%` due to short-workload TAGE warmup on `qsort` and `sieve`). Keeping **`#57` and Milestone `#17` OPEN** honestly.
