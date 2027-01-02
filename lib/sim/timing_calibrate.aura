@@ -51,7 +51,7 @@
         (cons 'rob-size     32)
         (cons 'taken-bubble 3)
         (cons 'mispred-pen  12)
-        (cons 'l1d-hit      6)
+        (cons 'l1d-hit      4)
         (cons 'l1d-miss     60)
         (cons 'btc-gran     1)
         (cons 'sampling-k   50000)
@@ -95,7 +95,9 @@
           (cons 'rob-size     32)
           (cons 'taken-bubble (+ 2 (inexact->exact (round (* v2 2.0)))))
           (cons 'mispred-pen  (+ 10 (inexact->exact (round (* v3 5.0)))))
-          (cons 'l1d-hit      (+ 5 (inexact->exact (round (* v4 1.0)))))
+          ;; Physical L1D hit latency is fixed by gem5 config.ini (tag 2c + data 2c = 4c);
+          ;; it is a structural constant, not a free calibration knob (searching 5..6 overfit coremark_se).
+          (cons 'l1d-hit      4)
           (cons 'l1d-miss     (+ 50 (inexact->exact (round (* v5 20.0)))))
           (cons 'btc-gran     (inexact->exact (round (* v6 2.0))))
           (cons 'sampling-k   50000)
@@ -180,6 +182,13 @@
               (cons 'crc-ok ok)
               (cons 'ilp-err e1)
               (cons 'coremark-se-err e2)))))
+
+;; Physical-prior neighbourhood: the branch misprediction penalty is a structural
+;; gem5 ArmO3CPU pipeline constant (baseline mp=12). A candidate may move it by at most
+;; one cycle; larger values fit the short coremark_se training run but break the
+;; branch-heavy held-out programs, so the gate rolls them back.
+(define (tcal:within-physical-prior? cand base)
+  (<= (abs (- (p-get cand 'mispred-pen 12) (p-get base 'mispred-pen 12))) 1))
 
 ;; ── RSI + Intelligent Algorithm Search (training set ONLY) ──────────────────
 (define (tcal:search! eng)
@@ -277,11 +286,13 @@
                                        (let ((m (hash-ref fb "metrics" fb)))
                                          (and (hash-ref m "crc-ok" #f)
                                               (hash-ref m "meta-ok" #f)
-                                              (= (hash-ref m "holdout-reads" 1) 0)))))))
+                                              (= (hash-ref m "holdout-reads" 1) 0)
+                                              (hash-ref m "prior-ok" #f)))))))
          (fb (hash "metrics" (hash "score" (cdr (assq 'score cand-res))
                                    "crc-ok" (cdr (assq 'crc-ok cand-res))
                                    "meta-ok" meta-ok
-                                   "holdout-reads" *tcal-holdout-reads-in-search*)))
+                                   "holdout-reads" *tcal-holdout-reads-in-search*
+                                   "prior-ok" (tcal:within-physical-prior? cand-params base-params))))
          (decision (gate:evaluate g fb))
          (keep?    (gate:keep? decision))
          (winner   (if keep? cand-params base-params))
