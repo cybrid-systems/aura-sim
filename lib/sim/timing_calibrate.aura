@@ -35,6 +35,27 @@
   (list "timing_calibrate"
         "RSI + PSO/ABC + surrogate pre-screening + Pareto calibration against same-config gem5 O3 (NOT real silicon)"))
 
+;; Structural parameters fixed by the same-config gem5 v24.1 ArmO3CPU
+;; (scripts/run_gem5_se.py -> m5out/config.ini). These are pinned, never searched.
+;;
+;; l1d-hit = 4: [system.cpu.dcache] tag_latency=2, data_latency=2, sequential_access=false.
+;;   Parallel lookup max(tag_latency, data_latency) = 2c, plus 1c address generation
+;;   and 1c wakeup = 4c. Training run coremark_se: lsq0.loadToUse::min_value=3
+;;   (issue to completion) + 1c wakeup = 4c.
+;;
+;; mispred-pen = 12: gem5 has no explicit mispredict-penalty field; the penalty comes from
+;;   the [system.cpu] pipeline: IEW reports the mispredict to commit (iewToCommitDelay=1),
+;;   commit redirects fetch (commitToFetchDelay=1), fetch refetches through [system.cpu.icache]
+;;   (tag_latency=2, data_latency=2, sequential_access=false), and the target traverses
+;;   fetchToDecodeDelay=1, decodeToRenameDelay=1, renameToIEWDelay=2, issueToExecuteDelay=1.
+;;   Measured with exactly this config on an independent synthetic 6000-iteration xorshift loop
+;;   (neither the training nor the held-out programs): a random conditional branch gave
+;;   3037 mispredicts in 54114 cycles; the same loop with a predictable branch gave
+;;   27 mispredicts in 18452 cycles.
+;;   (54114 - 18452) / (3037 - 27) = 11.85 cycles per mispredict, rounded to 12.
+(define *tcal-pinned-l1d-hit* 4)
+(define *tcal-pinned-mispred-pen* 12)
+
 ;; ── Parameter space & validity constraints ──────────────────────────────────
 ;; params alist:
 ;;   fetch-width   in [2, 6]
@@ -50,8 +71,8 @@
   (list (cons 'fetch-width  4)
         (cons 'rob-size     32)
         (cons 'taken-bubble 3)
-        (cons 'mispred-pen  12)
-        (cons 'l1d-hit      4)
+        (cons 'mispred-pen  *tcal-pinned-mispred-pen*)
+        (cons 'l1d-hit      *tcal-pinned-l1d-hit*)
         (cons 'l1d-miss     60)
         (cons 'btc-gran     1)
         (cons 'sampling-k   50000)
@@ -83,23 +104,19 @@
 
 (define (clamp01 v) (if (< v 0.0) 0.0 (if (> v 1.0) 1.0 v)))
 
+;; Search vector: only the free parameters (taken-bubble l1d-miss btc-gran), each in [0, 1].
+;; fetch-width (4), rob-size (32), mispred-pen and l1d-hit are fixed structural parameters.
 (define (tcal:vec->params x)
   (let* ((v0 (clamp01 (list-ref x 0)))
          (v1 (clamp01 (list-ref x 1)))
-         (v2 (clamp01 (list-ref x 2)))
-         (v3 (clamp01 (list-ref x 3)))
-         (v4 (clamp01 (list-ref x 4)))
-         (v5 (clamp01 (list-ref x 5)))
-         (v6 (clamp01 (if (> (length x) 6) (list-ref x 6) 0.5))))
+         (v2 (clamp01 (list-ref x 2))))
     (list (cons 'fetch-width  4)
           (cons 'rob-size     32)
-          (cons 'taken-bubble (+ 2 (inexact->exact (round (* v2 2.0)))))
-          (cons 'mispred-pen  (+ 10 (inexact->exact (round (* v3 5.0)))))
-          ;; Physical L1D hit latency is fixed by gem5 config.ini (tag 2c + data 2c = 4c);
-          ;; it is a structural constant, not a free calibration knob (searching 5..6 overfit coremark_se).
-          (cons 'l1d-hit      4)
-          (cons 'l1d-miss     (+ 50 (inexact->exact (round (* v5 20.0)))))
-          (cons 'btc-gran     (inexact->exact (round (* v6 2.0))))
+          (cons 'taken-bubble (+ 2 (inexact->exact (round (* v0 2.0)))))
+          (cons 'mispred-pen  *tcal-pinned-mispred-pen*)
+          (cons 'l1d-hit      *tcal-pinned-l1d-hit*)
+          (cons 'l1d-miss     (+ 50 (inexact->exact (round (* v1 20.0)))))
+          (cons 'btc-gran     (inexact->exact (round (* v2 2.0))))
           (cons 'sampling-k   50000)
           (cons 'warmup-w     5000))))
 
@@ -183,19 +200,12 @@
               (cons 'ilp-err e1)
               (cons 'coremark-se-err e2)))))
 
-;; Physical-prior neighbourhood: the branch misprediction penalty is a structural
-;; gem5 ArmO3CPU pipeline constant (baseline mp=12). A candidate may move it by at most
-;; one cycle; larger values fit the short coremark_se training run but break the
-;; branch-heavy held-out programs, so the gate rolls them back.
-(define (tcal:within-physical-prior? cand base)
-  (<= (abs (- (p-get cand 'mispred-pen 12) (p-get base 'mispred-pen 12))) 1))
-
 ;; ── RSI + Intelligent Algorithm Search (training set ONLY) ──────────────────
 (define (tcal:search! eng)
   (set! *tcal-holdout-reads-in-search* 0)
   (set! *tcal-in-search* #t)
   ;; Verify meta-boundary isolation: mutable search surface disjoint from evaluator & holdout
-  (let* ((search-syms  (list "fetch-width" "rob-size" "taken-bubble" "mispred-pen" "l1d-hit" "l1d-miss" "btc-gran"))
+  (let* ((search-syms  (list "taken-bubble" "l1d-miss" "btc-gran"))
          (holdout-syms (list "coremark_1m" "stencil_heldout" "sieve_heldout" "qsort_heldout" "tcal:holdout-report"))
          (meta-ok      (and (meta:disjoint? search-syms holdout-syms)
                             (meta:boundary-safe?)))
@@ -218,12 +228,13 @@
          (_pb          (pareto:insert! pa base-params (list (cdr (assq 'mips base-res)) (cdr (assq 'mape base-res)))))
 
          ;; 1. Surrogate pre-screening (surr:knn): train on 6 real points, pre-screen 24 candidates -> keep top 4
-         (seed-xs (list (list 0.50 0.43 0.60 0.43 0.33 0.29 0.50)  ;; default (4,64,3,14,4,14,1)
-                        (list 0.50 0.14 0.60 0.43 0.33 0.29 0.50)  ;; (4,32,3,14,4,14,1)
-                        (list 0.25 0.14 0.60 0.43 0.33 0.29 0.50)  ;; (3,32,3,14,4,14,1)
-                        (list 0.50 0.43 0.80 0.57 0.50 0.43 0.50)  ;; (4,64,4,16,5,16,1)
-                        (list 0.75 0.57 0.60 0.43 0.33 0.29 0.50)  ;; (5,80,3,14,4,14,1)
-                        (list 0.00 0.14 0.40 0.29 0.33 0.29 0.00))) ;; (2,32,2,12,4,14,0)
+         ;; Seeds span the free parameters: default, then the corners/midpoints of each axis.
+         (seed-xs (list (list 0.50 0.50 0.50)  ;; default (taken-bubble=3, l1d-miss=60, btc-gran=1)
+                        (list 0.00 0.00 0.00)
+                        (list 1.00 1.00 1.00)
+                        (list 0.00 1.00 0.50)
+                        (list 1.00 0.00 0.50)
+                        (list 0.50 1.00 0.00)))
          (seed-ys (map eval-vec seed-xs))
          (sm      (surr:fit! (surr:knn (hash "k" 2)) seed-xs seed-ys))
          (pool    (let lp ((i 0) (acc '()))
@@ -231,7 +242,7 @@
                         (let ((a (/ (* 1.0 (remainder (* (+ i 1) 7) 11)) 10.0))
                               (b (/ (* 1.0 (remainder (* (+ i 2) 5) 11)) 10.0))
                               (c (/ (* 1.0 (remainder (* (+ i 3) 3) 11)) 10.0)))
-                          (lp (+ i 1) (cons (list a b (+ 0.4 (* 0.4 c)) (+ 0.3 (* 0.4 a)) (+ 0.2 (* 0.5 b)) (+ 0.2 (* 0.5 c)) 0.5) acc))))))
+                          (lp (+ i 1) (cons (list a b c) acc))))))
          ;; Rank pool by surrogate mean and evaluate ONLY top 4 (pruning 20/24 = 83.3%)
          (scored-pool (map (lambda (c)
                              (let* ((pr (surr:predict sm c))
@@ -255,11 +266,11 @@
          (surr-prune-pct (* 100.0 (/ (* 1.0 surr-pruned) (* 1.0 (length pool)))))
 
          ;; 2. PSO + ABC continuous search on training set ONLY (compact budget for fast deterministic CI)
-         (bounds   (list (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0)))
-         (pso-best (begin (pso:init 7 4 bounds)
+         (bounds   (list (list 0.0 1.0) (list 0.0 1.0) (list 0.0 1.0)))
+         (pso-best (begin (pso:init (length bounds) 4 bounds)
                           (let lp ((t 0)) (if (< t 3) (begin (pso:step! eval-vec) (lp (+ t 1))) #t))
                           (pso:best)))
-         (abc-best (begin (abc:init 7 4 bounds)
+         (abc-best (begin (abc:init (length bounds) 4 bounds)
                           (let lp ((t 0)) (if (< t 3) (begin (abc:step! eval-vec) (lp (+ t 1))) #t))
                           (abc:best)))
          (cands    (append (list base-params (tcal:vec->params pso-best) (tcal:vec->params abc-best))
@@ -286,13 +297,11 @@
                                        (let ((m (hash-ref fb "metrics" fb)))
                                          (and (hash-ref m "crc-ok" #f)
                                               (hash-ref m "meta-ok" #f)
-                                              (= (hash-ref m "holdout-reads" 1) 0)
-                                              (hash-ref m "prior-ok" #f)))))))
+                                              (= (hash-ref m "holdout-reads" 1) 0)))))))
          (fb (hash "metrics" (hash "score" (cdr (assq 'score cand-res))
                                    "crc-ok" (cdr (assq 'crc-ok cand-res))
                                    "meta-ok" meta-ok
-                                   "holdout-reads" *tcal-holdout-reads-in-search*
-                                   "prior-ok" (tcal:within-physical-prior? cand-params base-params))))
+                                   "holdout-reads" *tcal-holdout-reads-in-search*)))
          (decision (gate:evaluate g fb))
          (keep?    (gate:keep? decision))
          (winner   (if keep? cand-params base-params))
