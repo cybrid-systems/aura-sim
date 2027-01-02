@@ -19,3 +19,12 @@
 ## Next Milestone (Do NOT start until authorized / next phase)
 - **P3 (`milestone/16`: `#98` + `#99`)**: Dual-engine cross-ISA RV64 + ARM64 & Full-System (FS) Linux boot sampling.
 - **P4 (`milestone/17`: `#57`, deferred)**: Real-HW ARM64 PMU calibration on Raspberry Pi 5 Cortex-A76 / Pi 4 A72.
+
+
+## P3 (Milestone 16: #98, #99) — Completed & Verified (2027-01-02)
+- **Commits pushed to `origin/main`**:
+  - `e4f05ab`: OOO csub hot-path recovery (`ooo-account-alu` + `-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS`) + multicore ISA ops (`DMB`, `LDAXR`, `STLXR`, `ROR`, `SVC #220 clone`, `#94 exit_group`). 4-heldout MAPE preserved at **2.365% / 2.426%**; Detailed Full OOO at **38.25–41.04 MIPS**.
+  - `4d55cea`: `#98` pure-Aura/csub multicore sampling + Aura native `fiber:spawn`/`fiber:join` parallel detailed segments (`lib/sim/mc_csub_core.aura`, `lib/sim/mc_pdes_sim.aura`, `tests/test_mc_pdes_sampling.aura` 13/13 PASS, `benchmarks/bench_mc_pdes.aura` 2.82×–3.04× on T=4, byte-exact CRCs vs gem5 v24.1, 0.56%–1.73% sampled vs full OOO error). Issue `#98` closed.
+  - `19ba543`: `#99` pure-Aura/csub ARM64 FS boot online EL-aware sampled detailed OOO (`lib/sim/fs_sampled_csub.aura`, `lib/sim/fs_sampled_boot.aura`, `tests/test_fs_sampled_boot.aura` 6/6 PASS, `benchmarks/bench_fs_sampled_boot.aura` 1.035×–1.037× overhead, 100% byte-identical PL011 UART on standard + `ub_urma.ko`, RV64 FS boot PASS). Issue `#99` closed.
+- **Default functional paths**: 0 lines modified in `arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura`.
+- **Next**: P4 (`#57`) remains deferred per user direction.

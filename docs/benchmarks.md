@@ -61,3 +61,27 @@ aura --grant macro,ffi,exec,read:/tmp/,read:/workspace/,write:/tmp/ tests/test_t
 aura --grant macro,ffi,exec,read:/tmp/,read:/workspace/,write:/tmp/ benchmarks/bench_dse_sweep.aura
 aura --grant macro,ffi,exec,read:/tmp/,read:/workspace/,write:/tmp/ benchmarks/bench_m10_verify.aura
 ```
+
+
+## P3 Benchmarks — Multicore Sampling + Aura Fiber PDES (#98) & ARM64 FS Sampled Boot (#99)
+
+All simulator logic is implemented in **pure Aura / `std/csub`** (zero standalone C simulator files, zero pthreads, zero third-party deps); parallel detailed window replay uses Aura native `fiber:spawn` / `fiber:join`. Default functional paths (`arm64_csub_cpu.aura`, `arm64_fs_cpu.aura`, `rv64_csub_cpu.aura`) have **0 lines modified**.
+
+### Detailed Full OOO Hot-Path Recovery (0.00% MAPE change)
+- Added `ooo-account-alu` fast path in `lib/sim/ooo_csub_core.aura` + `-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS` on csub runners (`e4f05ab`).
+- 4-heldout MAPE unchanged: **2.365% (Full OOO)** / **2.426% (`sampled+memo`)**.
+- Detailed Full OOO throughput: **38.25–41.04 MIPS** (`coremark_1m`: 40.67 MIPS, `stencil_heldout`: 38.25 MIPS, `sieve_heldout`: 41.04 MIPS); `#94 JIT`: **521–726 MIPS**; `#94 sampled+memo`: **478–765 MIPS**.
+
+### Multicore Sampling + Aura Fiber PDES (#98, `benchmarks/bench_mc_pdes.aura`)
+| Workload | Cores | Dyn Insts | CRC vs gem5 v24.1 | T=1/2/4 Determinism | Sampled vs Full OOO | Full vs gem5 O3 | T=4 Parallel Speedup |
+|---|---:|---:|---|---|---|---|---:|
+| `mc_dot_1m.elf` | 4 | 1,309,716 | `0x706cab13` (byte-exact) | ✅ bit-exact | **0.56%** | 13.16% (L2 bus queuing) | **2.94×** (141ms→48ms) |
+| `mc_dot_2c_1m.elf` | 2 | 1,187,570 | `0x7632f57c` (byte-exact) | ✅ bit-exact | **1.73%** | 5.89% | **3.04×** (79ms→26ms) |
+| `mc_stencil_1m.elf` | 4 | 1,336,645 | `0x76fb90aa` (byte-exact) | ✅ bit-exact | **1.36%** | **1.93%** | **2.82×** (124ms→44ms) |
+
+### ARM64 Full-System Boot Sampled Detailed Simulation (#99, `benchmarks/bench_fs_sampled_boot.aura`)
+| Boot Path | Dyn Insts | PL011 UART vs Func | Func Boot | Sampled Boot | Overhead | Windows (EL1/EL0) | Est. IPC (99.7% CI) |
+|---|---:|---|---:|---:|---:|---|---|
+| Debian 6.12.107 -> EL0 `/init` | 1.15B (EL0=31) | ✅ 14,668 B identical | 14,444 ms (79.62 MIPS) | 14,943 ms (76.96 MIPS) | **1.035×** | 78 (77 / 1) | **1.8045** (±28.38%) |
+| Debian 6.12.107 + `ub_urma.ko` | 1.22B (EL0=440) | ✅ 15,136 B identical | 15,163 ms (80.46 MIPS) | 15,721 ms (77.60 MIPS) | **1.037×** | 82 (81 / 1) | **1.7996** (±12.72%, EL0=0.4310) |
+| RV64 FS (OpenSBI -> Linux -> `/init`) | 1.35B (U=16) | ✅ 15,369 B PASS | 12,974 ms (104.05 MIPS) | — | 0 regression | — | — |
