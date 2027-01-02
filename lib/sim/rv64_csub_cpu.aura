@@ -21,6 +21,8 @@
   (bb-len (Array U8 4096))
   (bb-code (Array U32 131072))
   (bb-imm (Array U32 131072))
+;; @INTERP-ONLY   (code-bm (Array U32 2048)))
+;; @DBT-ONLY-BEGIN
   (code-bm (Array U32 2048))
   (dbt-meta (Array U32 16))
   (bb-hits (Array U32 4096))
@@ -32,6 +34,7 @@
   (dbt-code-bm (Array U32 2048)))
 
 (c-extern rv-dbt-run-block ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 96)) (Ptr (Array Int 8192)) Int Int Int Int Int Int Int Int Int) -> Int)
+;; @DBT-ONLY-END
 
 (c-sig ram-get32 ((Ptr Ram256) Int) -> Int)
 (define (ram-get32 ram widx)
@@ -43,6 +46,7 @@
           ((= bank 3) (aref (Ram256-b3 ram) i))
           (else 0))))
 
+;; @DBT-ONLY-BEGIN
 (c-sig rv-dbt-flush ((Ptr Ram256)) -> Int)
 (define (rv-dbt-flush ram)
   (let ((g (+ (aref (Ram256-dbt-meta ram) 7) 1)))
@@ -70,6 +74,7 @@
               0)))
       0))
 
+;; @DBT-ONLY-END
 (c-sig rv-bb-flush ((Ptr Ram256)) -> Int)
 (define (rv-bb-flush ram)
   (let ((g (+ (aref (Ram256-tlb-meta ram) 5) 1)))
@@ -100,7 +105,9 @@
           (if (not (= (bitwise-and bm bit) 0))
               (begin
                 (aset! (Ram256-code-bm ram) wi (bitwise-and bm (bitwise-not bit)))
+;; @DBT-ONLY-BEGIN
                 (rv-dbt-store-check ram pg)
+;; @DBT-ONLY-END
                 (rv-bb-flush ram))
               0))
         0)
@@ -1012,7 +1019,9 @@
     (let flp ((cpa pa) (cnt 0))
       (if (or (>= cnt 32) (>= cpa pg-end))
           (begin
+;; @DBT-ONLY-BEGIN
             (if (not (= (aref (Ram256-bb-tag ram) blk) tag)) (aset! (Ram256-bb-hits ram) blk 0) 0)
+;; @DBT-ONLY-END
             (aset! (Ram256-bb-tag ram) blk tag)
             (aset! (Ram256-bb-gen ram) blk bgen)
             (aset! (Ram256-bb-len ram) blk cnt)
@@ -1023,7 +1032,9 @@
                 (let ((ilen (if (= (bitwise-and (aref (Ram256-bb-code ram) idx) 32768) 0) 2 4)))
                   (flp (+ cpa ilen) (+ cnt 1)))
                 (let ((tot (if (= kind 2) (+ cnt 1) cnt)))
+;; @DBT-ONLY-BEGIN
                   (if (not (= (aref (Ram256-bb-tag ram) blk) tag)) (aset! (Ram256-bb-hits ram) blk 0) 0)
+;; @DBT-ONLY-END
                   (aset! (Ram256-bb-tag ram) blk tag)
                   (aset! (Ram256-bb-gen ram) blk bgen)
                   (aset! (Ram256-bb-len ram) blk tot)
@@ -1339,9 +1350,12 @@
 (define (rv-bb-run-slice ram uart gs csrs pa pc-lo pc-hi priv bare-i tgen slice)
   (let ((bare (= bare-i 1))
         (bgen (let ((g (aref (Ram256-tlb-meta ram) 5)))
+;; @INTERP-ONLY                 (if (= g 0) (begin (aset! (Ram256-tlb-meta ram) 5 1) 1) g))))
+;; @DBT-ONLY-BEGIN
                 (if (= g 0) (begin (aset! (Ram256-tlb-meta ram) 5 1) 1) g)))
         (cgen (let ((cg (aref (Ram256-dbt-meta ram) 7)))
                 (if (= cg 0) (begin (aset! (Ram256-dbt-meta ram) 7 1) 1) cg))))
+;; @DBT-ONLY-END
     (let bstep ((done 0) (idx 0) (idx-end 0) (slo pc-lo) (shi pc-hi) (pc-pg (bitwise-and pc-lo 4294963200)) (pg-hi pc-hi) (pa-pg (bitwise-and pa 4294963200)) (blk-lo 0) (base0 0))
       (if (>= idx idx-end)
           (let* ((flo  (if (>= slo 4294967296) (- slo 4294967296) slo))
@@ -1378,6 +1392,12 @@
                              (off0 (- cpa 2147483648))
                              (blk  (bitwise-and (bitwise-xor (shift-right off0 1) (shift-right off0 13)) 4095))
                              (tag  (bitwise-ior (shift-left (shift-right off0 1) 2) priv)))
+;; @INTERP-ONLY                         (if (not (and (= (aref (Ram256-bb-gen ram) blk) bgen)
+;; @INTERP-ONLY                                       (= (aref (Ram256-bb-tag ram) blk) tag)))
+;; @INTERP-ONLY                             (rv-bb-fill ram cpa priv bgen blk tag)
+;; @INTERP-ONLY                             0)
+;; @INTERP-ONLY                         (let ((blen (aref (Ram256-bb-len ram) blk)))
+;; @DBT-ONLY-BEGIN
                         (if (and (= (aref (Ram256-bb-jit-gen ram) blk) cgen)
                                  (= (aref (Ram256-bb-jit-tag ram) blk) tag))
                             (let ((jdone (rv-dbt-run-block ram uart gs csrs (aref (Ram256-bb-jit-id ram) blk) cpa flo fhi priv bare-i tgen (- slice done) cgen)))
@@ -1417,6 +1437,7 @@
                                                 (aset! (Ram256-dbt-meta ram) 3 (+ ql 1))
                                                 (if (>= (+ ql 1) (aref (Ram256-dbt-meta ram) 2)) (aset! (Ram256-dbt-meta ram) 4 1) 0)) 0)) 0)) 0)
                               (let ((blen (aref (Ram256-bb-len ram) blk)))
+;; @DBT-ONLY-END
                           (if (= blen 0)
                               (if (> done 0)
                                   (begin
@@ -1430,7 +1451,10 @@
                               (let* ((rem  (- slice done))
                                      (nlim (if (< blen rem) blen rem))
                                      (base (shift-left blk 5)))
+;; @INTERP-ONLY                                 (bstep (+ done nlim) base (+ base nlim) flo fhi fvpg fhi npa-pg flo base)))))))))
+;; @DBT-ONLY-BEGIN
                                 (bstep (+ done nlim) base (+ base nlim) flo fhi fvpg fhi npa-pg flo base)))))))))))
+;; @DBT-ONLY-END
           (let* ((code (aref (Ram256-bb-code ram) idx))
                  (bop  (shift-right code 16))
                  (rd   (bitwise-and code 31))
@@ -1510,7 +1534,10 @@
                                (let ((ex (- done (- idx-end (+ idx 1))))
                                      (flo (if (>= nslo 4294967296) (- nslo 4294967296) nslo))
                                      (fhi (if (>= nslo 4294967296) (u32 (+ shi 1)) shi)))
+;; @INTERP-ONLY                                  (rv-bb-flush ram) (set-pc64 gs flo fhi)
+;; @DBT-ONLY-BEGIN
                                  (rv-dbt-store-check ram pg) (rv-bb-flush ram) (set-pc64 gs flo fhi)
+;; @DBT-ONLY-END
                                  (aset! gs 34 (+ (aref gs 34) ex)) (if (= priv 0) (aset! gs 83 (+ (aref gs 83) ex)) 0)
                                  (aset! gs 37 (+ (aref gs 37) ex)) (aset! gs 40 (+ (aref gs 40) ex)) ex)
                                (bstep done (+ idx 1) idx-end nslo shi pc-pg pg-hi pa-pg blk-lo base0)))
@@ -1762,11 +1789,17 @@
 (c-sig rv64-fs-run-batch ((Ptr Ram256) (Ptr (Array U8 65536)) (Ptr (Array Int 96)) (Ptr (Array Int 8192)) Int) -> Int)
 (define (rv64-fs-run-batch ram uart gs csrs max-insts)
   (let loop ((n 0))
+;; @INTERP-ONLY     (if (or (>= n max-insts) (not (= (aref gs 35) 0)))
+;; @DBT-ONLY-BEGIN
     (if (or (>= n max-insts) (not (= (aref gs 35) 0)) (not (= (aref (Ram256-dbt-meta ram) 4) 0)))
+;; @DBT-ONLY-END
         n
         (begin
           ;; Batch CLINT/Sstc timer IRQ polling every 2048 instructions
+;; @INTERP-ONLY           (if (= (bitwise-and n 2047) 0)
+;; @DBT-ONLY-BEGIN
           (if (= (bitwise-and (aref gs 34) 2047) 0)
+;; @DBT-ONLY-END
               (begin
                 (if (and (> (aref gs 38) 0) (>= (aref gs 37) (aref gs 38)))
                     (aset! csrs 836 (bitwise-ior (aref csrs 836) 128))
@@ -1818,7 +1851,10 @@
                                            (aset! (Ram256-tlb-meta ram) 4 tgen)
                                            tpa)
                                          tpa))))))
+;; @INTERP-ONLY                  (rem2k  (- 2048 (bitwise-and n 2047)))
+;; @DBT-ONLY-BEGIN
                  (rem2k  (- 2048 (bitwise-and (aref gs 34) 2047)))
+;; @DBT-ONLY-END
                  (remm   (- max-insts n))
                  (slice  (if (< rem2k remm) rem2k remm))
                  (bbex   (if (and (>= pa 2147483648) (< pa 2415919104))
@@ -1843,6 +1879,8 @@
           (ram-set32 ram idx (bitwise-ior (bitwise-and (ram-get32 ram idx) msk) (u32-shl b sh)))
           (loop (+ i 1))))))
 
+;; @INTERP-ONLY (c-export rv64-fs-run-batch rv64-load-bytes)
+;; @DBT-ONLY-BEGIN
 
 (c-sig rv64-dbt-get-meta ((Ptr Ram256) Int) -> Int)
 (define (rv64-dbt-get-meta ram idx) (aref (Ram256-dbt-meta ram) idx))
@@ -1893,3 +1931,4 @@
           rv64-dbt-qpa rv64-dbt-qpriv rv64-dbt-read-word
           rv64-dbt-ensure-bb rv64-dbt-read-bb-code rv64-dbt-read-bb-imm rv64-dbt-reg-block)
 
+;; @DBT-ONLY-END

@@ -10,8 +10,10 @@
 (export sim:arm64-fs-info
         arm64fs:load-engine!
         arm64fs:boot-real!
+        arm64fs:boot-real-dbt!
         arm64fs:boot-real-interp!
         arm64fs:boot-raw-program!
+        arm64fs:boot-raw-program-dbt!
         arm64fs:res-insts
         arm64fs:res-ms
         arm64fs:res-mips
@@ -31,44 +33,107 @@
 (define (sim:arm64-fs-info)
   (list "arm64_fs" "Real AArch64 EL1/EL0 + VMSAv8-64 MMU + PL011 + GICv3 + Generic Timer + PSCI + Online Guest-Block AOT DBT"))
 
+(define (arm64fs:str-prefix? s pre)
+  (let ((sl (string-length s)) (pl (string-length pre)))
+    (and (>= sl pl) (string=? (substring s 0 pl) pre))))
+
+;; Strip @DBT-ONLY blocks and uncomment @INTERP-ONLY lines so the default pure-interpreter
+;; hot loop compiles with zero DBT call/branch register pressure (matching baseline speed).
+(define (arm64fs:strip-dbt-hooks src)
+  (let ((n (string-length src)))
+    (let lp ((i 0) (in-dbt #f) (acc '()))
+      (if (>= i n)
+          (apply string-append (reverse acc))
+          (let ((j (let find-nl ((k i))
+                     (if (or (>= k n) (char=? (string-ref src k) #\newline)) k (find-nl (+ k 1))))))
+            (let* ((line (substring src i j))
+                   (next (if (< j n) (+ j 1) j))
+                   (nl   (if (< j n) "\n" "")))
+              (cond
+                ((string=? line ";; @DBT-ONLY-BEGIN") (lp next #t acc))
+                ((string=? line ";; @DBT-ONLY-END")   (lp next #f acc))
+                (in-dbt                               (lp next #t acc))
+                ((arm64fs:str-prefix? line ";; @INTERP-ONLY ")
+                 (lp next #f (cons nl (cons (substring line 16 (string-length line)) acc))))
+                (else
+                 (lp next #f (cons nl (cons line acc)))))))))))
+
 (define (arm64fs:load-engine! aura-bin cpu-aura-path cache-dir)
   (shell (string-append "mkdir -p '" cache-dir "'"))
   (cbuild-set-root! (string-append cache-dir "/cbuild"))
-  (let* ((tmp-aura (string-append cache-dir "/arm64_fs_cpu.aura"))
-         (tmp-c    (string-append cache-dir "/arm64_fs_cpu.c")))
-    (write-file tmp-aura (read-file cpu-aura-path))
+  (let* ((raw-src  (read-file cpu-aura-path))
+         (int-src  (arm64fs:strip-dbt-hooks raw-src))
+         (tmp-aura (string-append cache-dir "/arm64_fs_cpu_interp.aura"))
+         (tmp-c    (string-append cache-dir "/arm64_fs_cpu_interp.c")))
+    (write-file tmp-aura int-src)
     (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' '" tmp-c "' >/dev/null 2>&1"))))
       (if (not (= rc 0))
-          (error "arm64fs: aura --emit-c --no-runtime failed on arm64_fs_cpu.aura")
+          (error "arm64fs: aura --emit-c --no-runtime failed on arm64_fs_cpu_interp.aura")
           #t))
     (let* ((c-src    (read-file tmp-c))
-           (cpu-obj  (cbuild-object! c-src (string-append "-O3 -march=native -DAURA_SUB_NO_BOUNDS_CHECKS -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
-           (stub-obj (arm64dbt:compile-stub! aura-bin cache-dir))
-           (so       (cbuild-link! (list cpu-obj stub-obj) 'so))
+           (cpu-obj  (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
+           (so       (cbuild-link! (list cpu-obj) 'so))
            (lib      (c-load so))
            (libc     (c-load "libc.so.6")))
       (vector 'arm64fs-engine
               so
               lib
-              (c-func lib  "arm64_fs_run_batch"     "(Opaque Opaque Opaque Opaque Int) -> Int")
-              (c-func lib  "arm64_load_bytes"       "(Opaque Opaque Int Int) -> Int")
-              (c-func libc "fopen"                  "(String String) -> Opaque")
-              (c-func libc "fread"                  "(Opaque Int Int Opaque) -> Int")
-              (c-func libc "fclose"                 "(Opaque) -> Int")
-              (c-func libc "memset"                 "(Opaque Int Int) -> Opaque")
+              (c-func lib  "arm64_fs_run_batch" "(Opaque Opaque Opaque Opaque Int) -> Int")
+              (c-func lib  "arm64_load_bytes"   "(Opaque Opaque Int Int) -> Int")
+              (c-func libc "fopen"              "(String String) -> Opaque")
+              (c-func libc "fread"              "(Opaque Int Int Opaque) -> Int")
+              (c-func libc "fclose"             "(Opaque) -> Int")
+              (c-func libc "memset"             "(Opaque Int Int) -> Opaque")
               aura-bin
               cache-dir
-              cpu-obj
-              (c-func lib  "arm64_dbt_get_meta"     "(Opaque Int) -> Int")
-              (c-func lib  "arm64_dbt_set_meta"     "(Opaque Int Int) -> Int")
-              (c-func lib  "arm64_dbt_bgen"         "(Opaque) -> Int")
-              (c-func lib  "arm64_dbt_get_q_pa"     "(Opaque Int) -> Int")
-              (c-func lib  "arm64_dbt_get_q_el"     "(Opaque Int) -> Int")
-              (c-func lib  "arm64_dbt_read_word"    "(Opaque Int) -> Int")
-              (c-func lib  "arm64_dbt_ensure_bb"    "(Opaque Opaque Int Int) -> Int")
-              (c-func lib  "arm64_dbt_read_bb_code" "(Opaque Int Int) -> Int")
-              (c-func lib  "arm64_dbt_read_bb_imm"  "(Opaque Int Int) -> Int")
-              (c-func lib  "arm64_dbt_reg_block"    "(Opaque Int Int Int Int) -> Int")))))
+              cpu-aura-path
+              (vector #f)))))
+
+;; Lazily build & cache the DBT-instrumented CPU engine only when DBT is requested.
+(define (arm64fs:ensure-dbt-engine! eng)
+  (let ((cell (vector-ref eng 12)))
+    (if (vector-ref cell 0)
+        (vector-ref cell 0)
+        (let* ((aura-bin      (vector-ref eng 9))
+               (cache-dir     (vector-ref eng 10))
+               (cpu-aura-path (vector-ref eng 11))
+               (tmp-aura      (string-append cache-dir "/arm64_fs_cpu_dbt.aura"))
+               (tmp-c         (string-append cache-dir "/arm64_fs_cpu_dbt.c")))
+          (cbuild-set-root! (string-append cache-dir "/cbuild"))
+          (write-file tmp-aura (read-file cpu-aura-path))
+          (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime '" tmp-aura "' '" tmp-c "' >/dev/null 2>&1"))))
+            (if (not (= rc 0))
+                (error "arm64fs: aura --emit-c --no-runtime failed on arm64_fs_cpu_dbt.aura")
+                #t))
+          (let* ((c-src    (read-file tmp-c))
+                 (cpu-obj  (cbuild-object! c-src (string-append "-O3 -march=native -fno-plt -fomit-frame-pointer -fno-semantic-interposition -fPIC -I'" cache-dir "'")))
+                 (stub-obj (arm64dbt:compile-stub! aura-bin cache-dir))
+                 (so       (cbuild-link! (list cpu-obj stub-obj) 'so))
+                 (lib      (c-load so))
+                 (dbt-eng  (vector 'arm64fs-dbt-engine
+                                   so
+                                   lib
+                                   (c-func lib "arm64_fs_run_batch"     "(Opaque Opaque Opaque Opaque Int) -> Int")
+                                   (c-func lib "arm64_load_bytes"       "(Opaque Opaque Int Int) -> Int")
+                                   (vector-ref eng 5)
+                                   (vector-ref eng 6)
+                                   (vector-ref eng 7)
+                                   (vector-ref eng 8)
+                                   aura-bin
+                                   cache-dir
+                                   cpu-obj
+                                   (c-func lib "arm64_dbt_get_meta"     "(Opaque Int) -> Int")
+                                   (c-func lib "arm64_dbt_set_meta"     "(Opaque Int Int) -> Int")
+                                   (c-func lib "arm64_dbt_bgen"         "(Opaque) -> Int")
+                                   (c-func lib "arm64_dbt_get_q_pa"     "(Opaque Int) -> Int")
+                                   (c-func lib "arm64_dbt_get_q_el"     "(Opaque Int) -> Int")
+                                   (c-func lib "arm64_dbt_read_word"    "(Opaque Int) -> Int")
+                                   (c-func lib "arm64_dbt_ensure_bb"    "(Opaque Opaque Int Int) -> Int")
+                                   (c-func lib "arm64_dbt_read_bb_code" "(Opaque Int Int) -> Int")
+                                   (c-func lib "arm64_dbt_read_bb_imm"  "(Opaque Int Int) -> Int")
+                                   (c-func lib "arm64_dbt_reg_block"    "(Opaque Int Int Int Int) -> Int"))))
+            (vector-set! cell 0 dbt-eng)
+            dbt-eng)))))
 
 (define (arm64fs:load-file-at! eng ram-ptr byte-off path max-bytes)
   (let* ((c-fopen  (vector-ref eng 5))
@@ -133,9 +198,53 @@
                         (hash-set! seen-tbl key #t)
                         (lp (+ i 1) (cons (vector pa el blen ops words) acc)))))))))))
 
-;; Internal boot helper: dbt? = #t enables live online guest-block AOT compilation, #f = pure interpreter
-(define (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts dbt?)
-  (let* ((c-memset  (vector-ref eng 8))
+;; Pure-interpreter boot path (zero DBT hooks, zero register pressure, <= baseline speed)
+(define (arm64fs:boot-interp-core! eng img-path dtb-path initrd-path max-insts)
+  (let* ((run-batch (vector-ref eng 3))
+         (c-memset  (vector-ref eng 8))
+         (ram-bytes 270000000)
+         (ram       (c-alloc ram-bytes))
+         (uart      (c-alloc 65536))
+         (gs        (c-alloc (* 128 8)))
+         (sysr      (c-alloc (* 1024 8))))
+    (c-memset ram  0 ram-bytes)
+    (c-memset uart 0 65536)
+    (c-memset gs   0 (* 128 8))
+    (c-memset sysr 0 (* 1024 8))
+    (arm64fs:load-file-at! eng ram 2097152 img-path 67108864)
+    (if (> (string-length dtb-path) 0)
+        (arm64fs:load-file-at! eng ram 134217728 dtb-path 262144)
+        0)
+    (if (> (string-length initrd-path) 0)
+        (arm64fs:load-file-at! eng ram 135266304 initrd-path 8388608)
+        0)
+    (let ((gv (c-view gs 0 128 'i64)))
+      (c-view-set! gv 0  1207959552) ;; X0 = 0x48000000 (DTB PA)
+      (c-view-set! gv 32 1075838976) ;; PC = 0x40200000
+      (c-view-set! gv 80 0)
+      (c-view-set! gv 33 965)        ;; PSTATE = 0x3C5 (EL1h)
+      (let* ((t0       (current-time-ms))
+             (executed (run-batch ram uart gs sysr max-insts))
+             (t1       (current-time-ms))
+             (ms       (let ((d (- t1 t0))) (if (> d 0) d 1)))
+             (mips     (/ (/ executed 1000.0) ms))
+             (pc-lo    (c-view-ref gv 32))
+             (pc-hi    (c-view-ref gv 80))
+             (halted   (c-view-ref gv 35))
+             (bad-pc   (c-view-ref gv 40))
+             (bad-inst (c-view-ref gv 41))
+             (traps    (c-view-ref gv 39))
+             (el0      (c-view-ref gv 38))
+             (sctlr    (c-view-ref gv 93))
+             (ulen     (c-view-ref gv 36))
+             (out      (arm64fs:read-uart-str uart ulen)))
+        (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
+        (vector 'arm64fs-result executed ms mips pc-lo pc-hi halted bad-pc bad-inst traps el0 sctlr out 0 0 0)))))
+
+;; Live online profile-guided guest-block AOT DBT boot path
+(define (arm64fs:boot-dbt-core! base-eng img-path dtb-path initrd-path max-insts)
+  (let* ((eng       (arm64fs:ensure-dbt-engine! base-eng))
+         (c-memset  (vector-ref eng 8))
          (get-meta  (vector-ref eng 12))
          (set-meta  (vector-ref eng 13))
          (get-bgen  (vector-ref eng 14))
@@ -156,14 +265,11 @@
     (if (> (string-length initrd-path) 0)
         (arm64fs:load-file-at! eng ram 135266304 initrd-path 8388608)
         0)
-    (if dbt?
-        (begin
-          (set-meta ram 0 2)    ;; dbt_enabled = 2 (MMU-on steady-state profiling)
-          (set-meta ram 1 2048) ;; hot_threshold = 65536 hits
-          (set-meta ram 2 32))  ;; batch_size = 32 hot guest blocks
-        (set-meta ram 0 0))
+    (set-meta ram 0 2)    ;; dbt_enabled = 2 (MMU-on steady-state profiling)
+    (set-meta ram 1 2048) ;; hot_threshold
+    (set-meta ram 2 32)   ;; batch_size = 32 hot guest blocks
     (let ((gv (c-view gs 0 128 'i64))
-          (dbt-st (if dbt? (arm64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)) #f))
+          (dbt-st (arm64dbt:make-state (vector-ref eng 9) (vector-ref eng 10) (vector-ref eng 11)))
           (seen   (make-hash))
           (read-w (vector-ref eng 17))
           (all-cb '())
@@ -179,7 +285,7 @@
                      tot
                      (let* ((got (run-fn ram uart gs sysr (- max-insts tot)))
                             (ntot (+ tot got)))
-                       (if (and dbt? (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 4))
+                       (if (and (not (= (get-meta ram 4) 0)) (< (arm64dbt:state-batches dbt-st) 4))
                            (let* ((qlen    (get-meta ram 3))
                                   (entries (arm64fs:harvest-hot-batch eng ram gs qlen seen)))
                              (set-meta ram 3 0)
@@ -191,7 +297,6 @@
                                         (new-fn  (arm64dbt:link-engine! dbt-st))
                                         (bgen    (get-bgen ram))
                                         (base-id (+ (* bidx 64) 1)))
-                                   ;; If cgen bumped since last batch, re-verify RAM words of earlier blocks and re-register unchanged ones!
                                    (if (and (> last-cg 0) (not (= bgen last-cg)))
                                        (let rereg ((bs all-cb))
                                          (if (null? bs) #t
@@ -205,7 +310,6 @@
                                                (rereg (cdr bs)))))
                                        #t)
                                    (set! last-cg bgen)
-                                   ;; Register all newly compiled guest blocks and record for cgen re-verification
                                    (let rlp ((es entries) (i 0))
                                      (if (null? es) #t
                                          (let* ((e (car es)) (pa (vector-ref e 0)) (el (vector-ref e 1)) (jid (+ base-id i)))
@@ -228,8 +332,8 @@
              (sctlr      (c-view-ref gv 93))
              (ulen       (c-view-ref gv 36))
              (dbt-insts  (get-meta ram 5))
-             (compile-ms (if dbt? (arm64dbt:state-compile-ms dbt-st) 0))
-             (dbt-blocks (if dbt? (arm64dbt:state-blocks dbt-st) 0))
+             (compile-ms (arm64dbt:state-compile-ms dbt-st))
+             (dbt-blocks (arm64dbt:state-blocks dbt-st))
              (out        (arm64fs:read-uart-str uart ulen)))
         (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
         (vector 'arm64fs-result executed ms mips pc-lo pc-hi halted bad-pc bad-inst traps el0 sctlr out compile-ms dbt-insts dbt-blocks)))))
@@ -238,18 +342,20 @@
   (let ((v (getenv "AURA_SIM_DBT"))) (and v (string=? v "1"))))
 
 (define (arm64fs:boot-real! eng img-path dtb-path initrd-path max-insts)
-  (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts (arm64fs:dbt-enabled?)))
+  (if (arm64fs:dbt-enabled?)
+      (arm64fs:boot-dbt-core! eng img-path dtb-path initrd-path max-insts)
+      (arm64fs:boot-interp-core! eng img-path dtb-path initrd-path max-insts)))
 
 (define (arm64fs:boot-real-dbt! eng img-path dtb-path initrd-path max-insts)
-  (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts #t))
+  (arm64fs:boot-dbt-core! eng img-path dtb-path initrd-path max-insts))
 
 (define (arm64fs:boot-real-interp! eng img-path dtb-path initrd-path max-insts)
-  (arm64fs:boot-core! eng img-path dtb-path initrd-path max-insts #f))
+  (arm64fs:boot-interp-core! eng img-path dtb-path initrd-path max-insts))
 
 (define (arm64fs:boot-raw-program! eng words max-insts)
   (let* ((run-batch (vector-ref eng 3))
          (c-memset  (vector-ref eng 8))
-         (ram-bytes 274000000)
+         (ram-bytes 270000000)
          (ram       (c-alloc ram-bytes))
          (uart      (c-alloc 65536))
          (gs        (c-alloc (* 128 8)))
@@ -272,9 +378,9 @@
           (c-free ram) (c-free uart) (c-free gs) (c-free sysr)
           res)))))
 
-
-(define (arm64fs:boot-raw-program-dbt! eng words max-insts)
-  (let* ((run-batch (vector-ref eng 3))
+(define (arm64fs:boot-raw-program-dbt! base-eng words max-insts)
+  (let* ((eng       (arm64fs:ensure-dbt-engine! base-eng))
+         (run-batch (vector-ref eng 3))
          (c-memset  (vector-ref eng 8))
          (get-meta  (vector-ref eng 12))
          (set-meta  (vector-ref eng 13))
