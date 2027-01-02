@@ -31,7 +31,7 @@
 ;; Default microarchitecture config (matches calibrated 4-wide gem5 v24.1 ArmO3CPU)
 ;; (fw rob tb mp l1h l1m bp-mode l1d-sets)
 (define (sim:default-config)
-  (list "default_w4_r32_32k_trn" 4 32 3 12 6 60 2 128))
+  (list "default_w4_r32_32k_trn" 4 32 3 12 4 60 2 128))
 
 ;; Single-entry zero-flags simulation:
 ;;   (sim:run "workloads/arm64/coremark_1m.elf")

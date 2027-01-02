@@ -9,7 +9,7 @@
                                   "/tmp/aura-sim-ooocsub-cache"))
 
 ;; Same-config gem5 v24.1 ArmO3CPU parameters (4-wide, 32-ROB, 16-IQ, 16-SQ, TournamentBP + 128-BTB):
-(define cfg (list 4 32 3 12 6 60))
+(define cfg (list 4 32 3 12 4 60))
 
 (define r-cm1m  (ooocsub:bench-elf! eng "workloads/arm64/coremark_1m.elf"     5000000 1  cfg))
 (define r-sten  (ooocsub:bench-elf! eng "workloads/arm64/stencil_heldout.elf" 5000000 1  cfg))

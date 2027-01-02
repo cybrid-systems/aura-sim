@@ -20,7 +20,7 @@
 (define *ooo-eng*  (ooocsub:load-engine! *aura-bin* "lib/sim/ooo_csub_core.aura"  "/tmp/aura-sim-ooocsub-cache"))
 (define *feat-eng* (feat:load-engine!    *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
 (define *btc-eng*  (btc:load-engine!     *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
-(define *ooo-cfg*  (list 4 32 3 12 6 60))
+(define *ooo-cfg*  (list 4 32 3 12 4 60))
 
 (define *lt-model*
   (lt:train! (append (lt:collect-samples! *feat-eng* *btc-eng* "workloads/arm64/coremark_1m.elf" 60000 *ooo-cfg*)

@@ -19,7 +19,7 @@
     (if (and b (> (string-length b) 0)) b "aura")))
 
 (define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
-(define *ooo-cfg* (list 4 32 3 12 6 60))
+(define *ooo-cfg* (list 4 32 3 12 4 60))
 
 (define (run-full-ooo elf)
   (let* ((sess (feat:make-session *eng* elf *ooo-cfg*))

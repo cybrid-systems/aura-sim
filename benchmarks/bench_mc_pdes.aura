@@ -3,7 +3,7 @@
 
 (define *ab*  (let ((b (getenv "AURA_BIN"))) (if (and (string? b) (> (string-length b) 0)) b "aura")))
 (define *eng* (mcs:load-engine! *ab* "/tmp/aura-sim-mc-cache"))
-(define *cfg* (list 4 32 3 12 6 60))
+(define *cfg* (list 4 32 3 12 4 60))
 
 (display "=== Multicore Parallel Detailed Segments Benchmark (T=1 vs T=2 vs T=4) ===
 ")

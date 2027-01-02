@@ -20,7 +20,7 @@
 
 (define *feat-eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
 (define *btc-eng*  (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
-(define *ooo-cfg*  (list 4 32 3 12 6 60))
+(define *ooo-cfg*  (list 4 32 3 12 4 60))
 
 (define (run-pure-ooo elf cfg)
   (let* ((sess (feat:make-session *feat-eng* elf cfg))
@@ -97,7 +97,7 @@
   (lambda ()
     ;; Config switch: run cfg1 -> invalidate -> run cfg2 -> must match cold cfg2!
     (let* ((elf  "workloads/arm64/coremark_1m.elf")
-           (cfg1 (list 4 32 3 12 6 60))
+           (cfg1 (list 4 32 3 12 4 60))
            (cfg2 (list 2 32 4 18 4 18))
            (c-sw (btc:make 1))
            (_r1  (btc:run-memoized! *feat-eng* *btc-eng* c-sw elf 5000000 cfg1))
