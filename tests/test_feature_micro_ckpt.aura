@@ -1,0 +1,197 @@
+;; tests/test_feature_micro_ckpt.aura — Issue #89 acceptance tests
+;; Verifies:
+;;  1) 0-diff BBV between std/csub fast-forward and pure-Aura interpreter + exact instruction boundary
+;;  2) BBV throughput >= 70% of fast-forward on coremark_1m.elf (1.91M insts) + exact CM1M_CRC=0xa5eb
+;;  3) Memtrace + reuse-distance stats + EL0/EL1 interval signature
+;;  4) Microarchitectural checkpoint save/restore <= 50ms & 0-cycle divergence on live OOO resume
+;;  5) Legacy CKPT_VERSION=1 backward compatibility
+
+(require "lib/sim/test" all:)
+(require "lib/sim/memory" all:)
+(require "lib/sim/cpu_a64" all:)
+(require "lib/sim/full_system" all:)
+(require "lib/sim/checkpoint" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/micro_checkpoint" all:)
+
+(test:begin "test_feature_micro_ckpt")
+
+(define *aura-bin*
+  (let ((b (getenv "AURA_BIN")))
+    (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *eng* (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+
+;; Small 2-phase ARM64 program for exact 0-diff BBV comparison between csub and interpreter
+(define *prog-words*
+  (list
+    3531608768 3531603969                                ;; movz x0, #150; movz x1, #0
+    2432697410 2432697443 2432697476 2332033057          ;; add x2,x2,#1; add x3,x3,#1; add x4,x4,#1; add x1,x1,x0
+    4043310080 1426063201                                ;; subs x0,x0,#1; b.ne -20
+    3531608768 3531604005                                ;; movz x0, #150; movz x5, #1
+    2432697509 2432698533 2432699557 2432700581          ;; add x5,x5,#1..#4
+    4043310080 1426063201                                ;; subs x0,x0,#1; b.ne -20
+    3531604928 3556769793))                              ;; movz x8, #93 (exit); svc #0
+
+(define (make-interp-cpu)
+  (let* ((mem (mem:make))
+         (cpu (cpu:make mem)))
+    (let lp ((xs *prog-words*) (a 4096))
+      (if (pair? xs) (begin (mem:write-u32! mem a (car xs)) (lp (cdr xs) (+ a 4))) #t))
+    (cpu:set-pc! cpu 4096)
+    (cpu:set-syscall-handler! cpu (lambda (c imm) (cpu:halt! c 0)))
+    cpu))
+
+(define (make-csub-prog-session)
+  (let* ((c-ms   (vector-ref *eng* 13))
+         (ram    (c-alloc (* 4194304 8)))
+         (outbuf (c-alloc 65536))
+         (gs     (c-alloc (* 96 8)))
+         (ooo    (c-alloc (* 2048 8))))
+    (c-ms ram 0 (* 4194304 8))
+    (c-ms outbuf 0 65536)
+    (c-ms gs 0 (* 96 8))
+    (c-ms ooo 0 (* 2048 8))
+    (let ((ramv (c-view ram 0 4194304 'i64))
+          (gv   (c-view gs 0 96 'i64)))
+      (let lp ((xs *prog-words*) (widx 1024))
+        (if (pair? xs)
+            (begin (c-view-set! ramv widx (car xs)) (lp (cdr xs) (+ widx 1)))
+            #t))
+      (c-view-set! gv 31 15728640)
+      (c-view-set! gv 32 4096)
+      (vector 'feat-session *eng* ram outbuf gs ooo "prog" 4096 (list 4 64 3 14 4 14)))))
+
+(test:case "feat-bbv-zero-diff-csub-vs-interpreter-and-exact-boundary"
+  (lambda ()
+    (let* ((cpu   (make-interp-cpu))
+           (sess  (make-csub-prog-session))
+           (ri    (feat:collect-bbv-interp! cpu  150 32 5000 'EL0))
+           (rc    (feat:collect-bbv!        sess 150 32 5000 'EL0))
+           (iv-i  (cdr (assq 'intervals ri)))
+           (iv-c  (cdr (assq 'intervals rc))))
+      (test:assert-eq (cdr (assq 'total-insts rc)) (cdr (assq 'total-insts ri)) "same total instructions")
+      (test:assert-eq (length iv-c) (length iv-i) "same interval count")
+      ;; Every single interval's BBV vector must match 0-diff!
+      (let lp ((a iv-i) (b iv-c))
+        (if (pair? a)
+            (let ((va (cdr (assq 'bbv (car a))))
+                  (vb (cdr (assq 'bbv (car b)))))
+              (test:assert-eq (cdr (assq 'insts (car b))) (cdr (assq 'insts (car a))) "exact interval boundary insts")
+              (let klp ((k 0))
+                (if (< k 32)
+                    (begin
+                      (test:assert-eq (vector-ref vb k) (vector-ref va k) "0-diff BBV bucket")
+                      (klp (+ k 1)))
+                    #t))
+              (lp (cdr a) (cdr b)))
+            #t))
+      ;; Phase A (interval 0) vs Phase B (interval 7) signatures should be clearly distinct
+      (let* ((sig-a (feat:interval-signature (car iv-c)))
+             (sig-b (feat:interval-signature (list-ref iv-c 7)))
+             (dist  (feat:sig-l1-distance sig-a sig-b)))
+        (test:assert-eq (cdr (assq 'priv sig-a)) 'EL0 "EL0 priv tag preserved")
+        (test:assert-true (> dist 0.5) "distinct phases have L1 distance > 0.5"))
+      (feat:free-session! sess))))
+
+(test:case "feat-bbv-throughput-and-memtrace-on-coremark-1m"
+  (lambda ()
+    ;; Measure plain fast-forward throughput vs BBV-enabled throughput on coremark_1m.elf (1.91M insts)
+    (let* ((s-ff  (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (t0    (current-time-ms))
+           (n-ff  (feat:session-run-ff! s-ff 5000000))
+           (t1    (current-time-ms))
+           (ms-ff (let ((d (- t1 t0))) (if (> d 0) d 1)))
+           (mips-ff (/ (/ (* 1.0 n-ff) 1000.0) ms-ff))
+           (out-ff (feat:session-stdout s-ff))
+           (s-bbv (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (r-bbv (feat:collect-bbv! s-bbv 50000 64 5000000 'EL0))
+           (mips-bbv (cdr (assq 'mips r-bbv)))
+           (ratio (/ mips-bbv mips-ff)))
+      (display (string-append "  [feat-perf] coremark_1m: ff=" (number->string mips-ff)
+                              " MIPS, bbv=" (number->string mips-bbv)
+                              " MIPS, ratio=" (number->string (* 100.0 ratio)) "%
+"))
+      (test:assert-eq (cdr (assq 'total-insts r-bbv)) n-ff "BBV ran exact same insts as FF")
+      (test:assert-eq (cdr (assq 'stdout r-bbv)) out-ff "BBV stdout bit-exact with FF")
+      (test:assert-true (>= ratio 0.70) "BBV throughput >= 70% of fast-forward")
+      ;; Memtrace + reuse distance on first 50,000 insts of coremark_1m
+      (let* ((s-mt (feat:make-session *eng* "workloads/arm64/stencil_heldout.elf"))
+             (mt   (feat:collect-memtrace! s-mt 200000 8192))
+             (rd   (feat:reuse-distance-stats (cdr (assq 'entries mt)))))
+        (test:assert-eq (cdr (assq 'insts mt)) 200000 "exact memtrace boundary")
+        (test:assert-true (> (cdr (assq 'count mt)) 300) "memtrace captured accesses")
+        (test:assert-true (> (cdr (assq 'unique-lines rd)) 5) "reuse-distance unique cachelines > 5")
+        (feat:free-session! s-mt))
+      (feat:free-session! s-ff)
+      (feat:free-session! s-bbv))))
+
+(test:case "mckpt-zero-cycle-divergence-and-save-restore-latency"
+  (lambda ()
+    ;; Reference: uninterrupted detailed OOO for 1,000,000 insts on coremark_1m.elf
+    (let* ((s-ref (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (n-ref (feat:session-run-ooo! s-ref 1000000))
+           (ov-r  (c-view (feat:session-ooo s-ref) 0 2048 'i64))
+           (cyc-r (c-view-ref ov-r 0))
+           (bpm-r (c-view-ref ov-r 3))
+           (l1m-r (c-view-ref ov-r 5))
+           ;; Split run: 500,000 insts -> save micro-checkpoint -> restore into fresh session -> 500,000 insts!
+           (s-a   (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (n-a1  (feat:session-run-ooo! s-a 500000))
+           (path  "/tmp/test_mckpt_cm1m.bin")
+           (ts0   (current-time-ms))
+           (_sv   (mckpt:save-file! path s-a))
+           (ts1   (current-time-ms))
+           (save-ms (- ts1 ts0))
+           (s-b   (feat:make-session *eng* "workloads/arm64/coremark_1m.elf"))
+           (tl0   (current-time-ms))
+           (ver   (mckpt:load-file! path s-b))
+           (tl1   (current-time-ms))
+           (load-ms (- tl1 tl0))
+           (n-b2  (feat:session-run-ooo! s-b 500000))
+           (ov-b  (c-view (feat:session-ooo s-b) 0 2048 'i64))
+           (cyc-b (c-view-ref ov-b 0))
+           (bpm-b (c-view-ref ov-b 3))
+           (l1m-b (c-view-ref ov-b 5)))
+      (display (string-append "  [mckpt] save=" (number->string save-ms) "ms load=" (number->string load-ms)
+                              "ms ref_cyc=" (number->string cyc-r) " res_cyc=" (number->string cyc-b) "
+"))
+      (test:assert-eq ver MCKPT_VERSION "checkpoint version == 2")
+      (test:assert-eq (+ n-a1 n-b2) n-ref "total insts exact match")
+      (test:assert-eq cyc-b cyc-r "0-cycle divergence after micro-checkpoint restore")
+      (test:assert-eq bpm-b bpm-r "exact BP miss match after restore")
+      (test:assert-eq l1m-b l1m-r "exact L1D miss match after restore")
+      (test:assert-true (<= save-ms 50) "mckpt save <= 50ms")
+      (test:assert-true (<= load-ms 50) "mckpt load <= 50ms")
+      ;; Finish running s-b to completion and verify exact CM1M_CRC=0xa5eb!
+      (feat:session-run-ooo! s-b 2000000)
+      (test:assert-eq (feat:session-stdout s-b) "CM1M_CRC=0xa5eb
+" "resumed run produces exact CM1M_CRC=0xa5eb")
+      (feat:free-session! s-ref)
+      (feat:free-session! s-a)
+      (feat:free-session! s-b))))
+
+(test:case "mckpt-legacy-v1-backward-compatibility"
+  (lambda ()
+    (let* ((mach (fs:make-machine 1 134217728 32))
+           (p-v1 "/tmp/test_mckpt_legacy_v1.json")
+           (p-v2 "/tmp/test_mckpt_v2.json"))
+      (cpu:set-pc! (fs:cpu mach) 4096)
+      (cpu:set-x-int! (fs:cpu mach) 3 123456)
+      (ckpt:save-file! p-v1 mach)
+      (let* ((mach2 (fs:make-machine 1 134217728 32))
+             (st1   (mckpt:load-file! p-v1 mach2)))
+        (test:assert-eq st1 'restored-v1-compat "legacy v1 checkpoint loads cleanly")
+        (test:assert-eq (cpu:get-x-int (fs:cpu mach2) 3) 123456 "v1 reg state preserved"))
+      ;; Save v2 with micro-state segment
+      (let ((comps (make-hash)))
+        (hash-set! comps "bp" (let ((h (make-hash))) (hash-set! h "ghr" 42) h))
+        (mckpt:save-file! p-v2 mach comps))
+      (let* ((mach3 (fs:make-machine 1 134217728 32))
+             (got-ghr 0)
+             (st2   (mckpt:load-file! p-v2 mach3
+                      (lambda (ms) (set! got-ghr (hash-ref (hash-ref ms "bp") "ghr" 0))))))
+        (test:assert-eq st2 'restored-v2 "v2 checkpoint restores micro-state")
+        (test:assert-eq got-ghr 42 "v2 micro-state payload preserved")))))
+
+(test:finish)
