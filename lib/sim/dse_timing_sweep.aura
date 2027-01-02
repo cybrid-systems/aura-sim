@@ -1,0 +1,294 @@
+;; lib/sim/dse_timing_sweep.aura — Functional-Once / Timing-Many DSE Sweep & Relative Fidelity
+;; Pure Aura + std/csub, zero third-party dependencies.
+;; Executes guest functional simulation ONCE to capture a compact sampled micro-op trace (with continuous
+;; branch warming and 64-inst pipeline fill; full trace for short ELFs <= 100k insts), then replays
+;; timing across >= 12 microarchitecture configs (width 2/4/8, ROB 64/128/224, L1D 16/32/64KB, Local/BiMode/Tournament BP).
+
+(require "std/ffi" all:)
+(require "std/cbuild" all:)
+(require "lib/sim/elf" all:)
+
+(export dse:load-engine!
+        dse:default-12-configs
+        dse:gem5-12cfg-4elf-ref
+        dse:sweep-once!
+        dse:run-full-ooo!
+        dse:spearman
+        dse:direction-agreement
+        dse:top-k-names
+        dse:delta-max-err-ok?)
+
+(define (dse:load-engine! aura-bin cache-dir)
+  (shell (string-append "mkdir -p '" cache-dir "'"))
+  (let* ((src "lib/sim/dse_sweep_csub.aura")
+         (c-out (string-append cache-dir "/dse_sweep_csub.c"))
+         (so-out (string-append cache-dir "/dse_sweep_csub.so")))
+    (if (not (file-exists? so-out))
+        (let ((rc (shell (string-append "'" aura-bin "' --emit-c --no-runtime --emit-c-out '" c-out "' '" src "' >/dev/null 2>&1 || ("
+                                        "'" aura-bin "' --emit-c --no-runtime '" src "' >/dev/null 2>&1 && "
+                                        "mv lib/sim/dse_sweep_csub.c '" c-out "' && mv lib/sim/dse_sweep_csub.h '" cache-dir "/dse_sweep_csub.h' && rm -f lib/sim/dse_sweep_csub.map.json)"))))
+          (if (not (= rc 0))
+              (error "dse: aura --emit-c failed on lib/sim/dse_sweep_csub.aura")
+              (let ((rc2 (shell (string-append "gcc -O3 -shared -fPIC '" c-out "' -o '" so-out "'"))))
+                (if (not (= rc2 0)) (error "dse: gcc failed on dse_sweep_csub.c") #t))))
+        #t)
+    (let ((lib (c-load so-out)))
+      (vector 'dse-eng lib
+              (c-func lib "dse_ooo_init"          "(Opaque Int Int Int Int Int Int Int Int) -> Int")
+              (c-func lib "a64_dse_full_ooo_batch" "(Opaque Opaque Opaque Opaque Int) -> Int")
+              (c-func lib "a64_dse_capture_once"  "(Opaque Opaque Opaque Opaque Opaque Int Int Int Int) -> Int")
+              (c-func lib "a64_dse_replay_config" "(Opaque Int Opaque Opaque Int Int Int Int Int Int Int Int) -> Int")))))
+
+;; Exact 12 configs matching same-machine gem5 v24.1 ArmO3CPU sweep (/tmp/run_gem5_sweep.py):
+;; Each config: (list name fw rob tb mp l1h l1m bp-mode l1d-sets)
+;; bp-mode: 0=LocalBP, 1=BiModeBP, 2=TournamentBP; l1d-sets: 64=16KB, 128=32KB, 256=64KB
+(define (dse:default-12-configs)
+  (list
+    (list "c01_w2_r64_16k_loc"  2  64 3 12 6 60 0  64)
+    (list "c02_w2_r128_32k_bi"  2 128 3 12 6 60 1 128)
+    (list "c03_w2_r224_64k_trn" 2 224 3 12 6 60 2 256)
+    (list "c04_w4_r64_16k_loc"  4  64 3 12 6 60 0  64)
+    (list "c05_w4_r64_32k_bi"   4  64 3 12 6 60 1 128)
+    (list "c06_w4_r128_32k_bi"  4 128 3 12 6 60 1 128)
+    (list "c07_w4_r128_64k_trn" 4 128 3 12 6 60 2 256)
+    (list "c08_w4_r224_64k_trn" 4 224 3 12 6 60 2 256)
+    (list "c09_w8_r64_16k_loc"  8  64 3 12 6 60 0  64)
+    (list "c10_w8_r128_32k_bi"  8 128 3 12 6 60 1 128)
+    (list "c11_w8_r224_32k_trn" 8 224 3 12 6 60 2 128)
+    (list "c12_w8_r224_64k_trn" 8 224 3 12 6 60 2 256)))
+
+;; Real same-machine gem5.fast v24.1 ArmO3CPU IPCs for the 12 configs x 4 held-out ELFs
+(define (dse:gem5-12cfg-4elf-ref)
+  (list
+    (cons "workloads/arm64/coremark_1m.elf"
+          (list 1.250355 1.463327 1.530960 1.648651 1.876312 2.056089
+                2.164386 2.177808 1.775314 2.235895 2.366288 2.366288))
+    (cons "workloads/arm64/stencil_heldout.elf"
+          (list 1.567102 1.566407 1.567023 2.652341 2.649741 2.651757
+                2.652341 2.652327 3.608019 4.047576 4.053291 4.053291))
+    (cons "workloads/arm64/sieve_heldout.elf"
+          (list 1.356157 1.335553 1.339312 1.868389 1.831412 1.833754
+                1.841360 1.841428 2.435512 2.413577 2.425075 2.425075))
+    (cons "workloads/arm64/qsort_heldout.elf"
+          (list 0.825062 0.718122 0.774006 0.980619 0.797381 0.805496
+                0.889934 0.894011 1.039330 0.818784 0.906625 0.906625))))
+
+;; Internal: allocate & load ELF into ram/outbuf/gs
+(define *libc*        (c-load "libc.so.6"))
+(define *libc-fopen*  (c-func *libc* "fopen"  "(String String) -> Opaque"))
+(define *libc-fread*  (c-func *libc* "fread"  "(Opaque Int Int Opaque) -> Int"))
+(define *libc-fclose* (c-func *libc* "fclose" "(Opaque) -> Int"))
+(define *libc-memset* (c-func *libc* "memset" "(Opaque Int Int) -> Opaque"))
+
+(define (c-calloc n sz) (let ((p (c-alloc (* n sz)))) (*libc-memset* p 0 (* n sz)) p))
+(define (dse-u16 uv off) (+ (c-view-ref uv off) (* (c-view-ref uv (+ off 1)) 256)))
+(define (dse-u32 uv off) (+ (dse-u16 uv off) (* (dse-u16 uv (+ off 2)) 65536)))
+(define (dse-u64 uv off) (+ (dse-u32 uv off) (* (dse-u32 uv (+ off 4)) 4294967296)))
+
+(define (dse-load-guest! elf-path)
+  (let* ((ram    (c-calloc 4194304 8))
+         (outbuf (c-calloc 65536 1))
+         (gs     (c-calloc 96 8))
+         (buf    (c-alloc 2097152))
+         (fp     (*libc-fopen* elf-path "rb"))
+         (n      (*libc-fread* buf 1 2097152 fp)))
+    (*libc-fclose* fp)
+    (let* ((uv (c-view buf 0 n 'u8))
+           (entry (dse-u64 uv 24))
+           (phoff (dse-u64 uv 32))
+           (phent (dse-u16 uv 54))
+           (phnum (dse-u16 uv 56))
+           (ramv  (c-view ram 0 4194304 'i64)))
+      (let ph-lp ((i 0))
+        (when (< i phnum)
+          (let* ((poff (+ phoff (* i phent)))
+                 (ptype (dse-u32 uv poff))
+                 (foff (dse-u64 uv (+ poff 8)))
+                 (vaddr (dse-u64 uv (+ poff 16)))
+                 (filesz (dse-u64 uv (+ poff 32))))
+            (when (= ptype 1)
+              (let cp ((k 0))
+                (when (< k filesz)
+                  (let* ((addr (+ vaddr k))
+                         (widx (quotient addr 4))
+                         (sh (* (remainder addr 4) 8))
+                         (old (c-view-ref ramv widx))
+                         (b (c-view-ref uv (+ foff k)))
+                         (msk (bitwise-and (bitwise-not (arithmetic-shift 255 sh)) 4294967295)))
+                    (c-view-set! ramv widx (bitwise-ior (bitwise-and old msk) (arithmetic-shift b sh)))
+                    (cp (+ k 1)))))))
+          (ph-lp (+ i 1))))
+      (c-free buf)
+      (let ((gv (c-view gs 0 96 'i64)))
+        (c-view-set! gv 31 15728640)
+        (c-view-set! gv 32 entry))
+      (vector ram outbuf gs entry))))
+
+
+
+
+;; Helper: unpack 12-config tuple: (list name fw rob tb mp l1h l1m bp-mode l1d-sets)
+(define (dse:cfg-name c)     (list-ref c 0))
+(define (dse:cfg-fw c)       (list-ref c 1))
+(define (dse:cfg-rob c)      (list-ref c 2))
+(define (dse:cfg-tb c)       (list-ref c 3))
+(define (dse:cfg-mp c)       (list-ref c 4))
+(define (dse:cfg-l1h c)      (list-ref c 5))
+(define (dse:cfg-l1m c)      (list-ref c 6))
+(define (dse:cfg-bp-mode c)  (list-ref c 7))
+(define (dse:cfg-l1d-sets c) (list-ref c 8))
+
+;; Functional-Once / Timing-Many DSE sweep:
+;; Captures the dynamic instruction stream ONCE (full if period=0, else SMARTS stride k=period, u=meas, w=warm),
+;; then replays all N microarchitecture configs against the in-memory trace.
+(define (dse:sweep-once! eng elf-path configs max-insts period warm-len meas-len)
+  (let* ((capture-fn (vector-ref eng 4))
+         (replay-fn  (vector-ref eng 5))
+         (guest      (dse-load-guest! elf-path))
+         (ram        (vector-ref guest 0))
+         (outbuf     (vector-ref guest 1))
+         (gs         (vector-ref guest 2))
+         (tr         (c-calloc 4194304 8))
+         (meta       (c-calloc 16 8))
+         (ooo        (c-calloc 8192 8))
+         (out-res    (c-calloc 16 8))
+         (metav      (c-view meta 0 16 'i64))
+         (resv       (c-view out-res 0 16 'i64))
+         (t0         (current-time-ms))
+         (tot-insts  (capture-fn ram outbuf gs tr meta period meas-len warm-len max-insts))
+         (n-uops     (c-view-ref metav 0))
+         (t1         (current-time-ms))
+         (results
+           (map (lambda (cfg)
+                  (replay-fn tr n-uops ooo out-res
+                             (dse:cfg-fw cfg) (dse:cfg-rob cfg) (dse:cfg-tb cfg) (dse:cfg-mp cfg)
+                             (dse:cfg-l1h cfg) (dse:cfg-l1m cfg) (dse:cfg-bp-mode cfg) (dse:cfg-l1d-sets cfg))
+                  (let* ((det-i (c-view-ref resv 0))
+                         (det-c (let ((c (c-view-ref resv 1))) (if (> c 0) c 1)))
+                         (ipc   (/ (* 1.0 det-i) (* 1.0 det-c))))
+                    (list (cons 'name      (dse:cfg-name cfg))
+                          (cons 'ipc       ipc)
+                          (cons 'insts     det-i)
+                          (cons 'cycles    det-c)
+                          (cons 'br-mis    (c-view-ref resv 2))
+                          (cons 'br-cnt    (c-view-ref resv 3))
+                          (cons 'l1d-miss  (c-view-ref resv 4))
+                          (cons 'l1d-acc   (c-view-ref resv 5))
+                          (cons 'br-stall  (c-view-ref resv 6))
+                          (cons 'mem-stall (c-view-ref resv 7)))))
+                configs))
+         (t2         (current-time-ms)))
+    (c-free tr) (c-free meta) (c-free ooo) (c-free out-res)
+    (c-free ram) (c-free outbuf) (c-free gs)
+    (list (cons 'elf elf-path)
+          (cons 'total-insts tot-insts)
+          (cons 'trace-uops n-uops)
+          (cons 'capture-ms (- t1 t0))
+          (cons 'replay-ms (- t2 t1))
+          (cons 'total-ms (- t2 t0))
+          (cons 'configs results))))
+
+;; Single full-OOO execution (every instruction modeled) for exact ground-truth comparison
+(define (dse:run-full-ooo! eng elf-path cfg max-insts)
+  (let* ((init-fn (vector-ref eng 2))
+         (run-fn  (vector-ref eng 3))
+         (guest   (dse-load-guest! elf-path))
+         (ram     (vector-ref guest 0))
+         (outbuf  (vector-ref guest 1))
+         (gs      (vector-ref guest 2))
+         (ooo     (c-calloc 8192 8))
+         (ov      (c-view ooo 0 32 'i64)))
+    (init-fn ooo (dse:cfg-fw cfg) (dse:cfg-rob cfg) (dse:cfg-tb cfg) (dse:cfg-mp cfg)
+             (dse:cfg-l1h cfg) (dse:cfg-l1m cfg) (dse:cfg-bp-mode cfg) (dse:cfg-l1d-sets cfg))
+    (let* ((n-insts (run-fn ram outbuf gs ooo max-insts))
+           (cycles  (let ((c (c-view-ref ov 0))) (if (> c 0) c 1)))
+           (ipc     (/ (* 1.0 n-insts) (* 1.0 cycles)))
+           (row     (list (cons 'name (dse:cfg-name cfg))
+                          (cons 'ipc ipc)
+                          (cons 'insts n-insts)
+                          (cons 'cycles cycles)
+                          (cons 'br-cnt (c-view-ref ov 2))
+                          (cons 'br-mis (c-view-ref ov 3))
+                          (cons 'l1d-acc (c-view-ref ov 4))
+                          (cons 'l1d-miss (c-view-ref ov 5)))))
+      (c-free ooo) (c-free ram) (c-free outbuf) (c-free gs)
+      row)))
+
+;; --- Statistical fidelity helpers ---
+(define (dse-ranks xs)
+  (let* ((n (length xs))
+         (indexed (let lp ((i 0) (l xs) (acc '()))
+                    (if (null? l) (reverse acc)
+                        (lp (+ i 1) (cdr l) (cons (cons i (car l)) acc))))))
+    (let ((ranks (make-vector n 0.0)))
+      (for-each
+        (lambda (p)
+          (let ((idx (car p)) (val (cdr p)))
+            (let lp ((l indexed) (lt 0) (eq 0))
+              (if (null? l)
+                  (vector-set! ranks idx (+ 1.0 (* 1.0 lt) (* 0.5 (- (* 1.0 eq) 1.0))))
+                  (let ((v2 (cdar l)))
+                    (cond ((< v2 val) (lp (cdr l) (+ lt 1) eq))
+                          ((= v2 val) (lp (cdr l) lt (+ eq 1)))
+                          (else       (lp (cdr l) lt eq))))))))
+        indexed)
+      (let lp ((i 0) (acc '()))
+        (if (= i n) (reverse acc) (lp (+ i 1) (cons (vector-ref ranks i) acc)))))))
+
+(define (dse:spearman xs ys)
+  (let* ((rx (dse-ranks xs))
+         (ry (dse-ranks ys))
+         (n  (length rx))
+         (mx (/ (apply + rx) (* 1.0 n)))
+         (my (/ (apply + ry) (* 1.0 n))))
+    (let lp ((a rx) (b ry) (num 0.0) (dx 0.0) (dy 0.0))
+      (if (null? a)
+          (let ((den (sqrt (* dx dy))))
+            (if (> den 1e-12) (/ num den) 1.0))
+          (let ((vx (- (car a) mx)) (vy (- (car b) my)))
+            (lp (cdr a) (cdr b) (+ num (* vx vy)) (+ dx (* vx vx)) (+ dy (* vy vy))))))))
+
+;; Pairwise direction consistency over all pairs where |ref_j - ref_i| / ref_i >= min-rel-diff
+(define (dse:direction-agreement pred ref min-rel-diff)
+  (let ((n (length ref)))
+    (let lp-i ((i 0) (ok 0) (tot 0))
+      (if (>= i n)
+          (cons (if (> tot 0) (/ (* 1.0 ok) (* 1.0 tot)) 1.0) (cons ok tot))
+          (let lp-j ((j (+ i 1)) (ok ok) (tot tot))
+            (if (>= j n)
+                (lp-i (+ i 1) ok tot)
+                (let* ((ri (list-ref ref i)) (rj (list-ref ref j))
+                       (pi (list-ref pred i)) (pj (list-ref pred j))
+                       (rel (if (> ri 0.0) (/ (abs (- rj ri)) ri) 0.0)))
+                  (if (< rel min-rel-diff)
+                      (lp-j (+ j 1) ok tot)
+                      (let ((same (or (and (> rj ri) (> pj pi))
+                                      (and (< rj ri) (< pj pi)))))
+                        (lp-j (+ j 1) (if same (+ ok 1) ok) (+ tot 1)))))))))))
+
+;; Delta magnitude check vs baseline (config 0):
+;; |delta_pred - delta_ref| <= max(0.005, 0.10 * |delta_ref|) where delta = (ipc_i - ipc_0) / ipc_0
+(define (dse:delta-max-err-ok? pred ref)
+  (let ((p0 (car pred)) (r0 (car ref)))
+    (let lp ((p (cdr pred)) (r (cdr ref)) (all-ok #t) (max-ex 0.0))
+      (if (null? p)
+          (cons all-ok max-ex)
+          (let* ((dp (/ (- (car p) p0) p0))
+                 (dr (/ (- (car r) r0) r0))
+                 (err (abs (- dp dr)))
+                 (lim (let ((t (* 0.10 (abs dr)))) (if (> t 0.005) t 0.005)))
+                 (ex  (- err lim)))
+            (lp (cdr p) (cdr r) (and all-ok (<= err lim)) (if (> ex max-ex) ex max-ex)))))))
+
+(define (dse:top-k-names names vals k)
+  (let* ((pairs (map cons names vals))
+         (sorted (let ins-sort ((l pairs) (acc '()))
+                   (if (null? l) acc
+                       (ins-sort (cdr l)
+                                 (let ins ((x (car l)) (s acc))
+                                   (if (or (null? s) (> (cdr x) (cdar s)))
+                                       (cons x s)
+                                       (cons (car s) (ins x (cdr s))))))))))
+    (let take ((l sorted) (i 0) (acc '()))
+      (if (or (null? l) (= i k)) (reverse acc)
+          (take (cdr l) (+ i 1) (cons (caar l) acc))))))

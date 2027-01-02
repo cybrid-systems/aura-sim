@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ELF="${1:-workloads/arm64/coremark_1m.elf}"
+AURA="${AURA_BIN:-aura}"
+exec env AURA_SIM_ELF="$ELF" AURA_BIN="$AURA" "$AURA" \
+  --grant macro,ffi,exec,read:/tmp/,read:/workspace/,write:/tmp/ \
+  "$(dirname "$0")/aura-sim.aura"

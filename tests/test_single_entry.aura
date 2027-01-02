@@ -1,0 +1,70 @@
+;; Deterministic CI test for single-entry zero-flags sim:run & architect report.
+;; Zero wall-clock assertions.
+
+(require "lib/sim/run" all:)
+
+(define *pass* 0)
+(define *fail* 0)
+
+(define (check! name ok? detail)
+  (if ok?
+      (begin (set! *pass* (+ *pass* 1))
+             (display (string-append "  [PASS] " name " (" detail ")
+")))
+      (begin (set! *fail* (+ *fail* 1))
+             (display (string-append "  [FAIL] " name " (" detail ")
+")))))
+
+(define (str-contains? hay needle)
+  (let ((hl (string-length hay)) (nl (string-length needle)))
+    (let lp ((i 0))
+      (cond ((> (+ i nl) hl) #f)
+            ((string=? (substring hay i (+ i nl)) needle) #t)
+            (else (lp (+ i 1)))))))
+
+(display "=== Single-Entry Zero-Flags CI (sim:run) ===
+")
+
+(let ((err-sum 0.0) (cnt 0))
+  (for-each
+    (lambda (item)
+      (let* ((elf     (list-ref item 0))
+             (chk     (list-ref item 1))
+             (g5-ipc  (list-ref item 2))
+             (r       (sim:run elf))
+             (ipc     (cdr (assq 'ipc r)))
+             (cpi     (cdr (assq 'cpi r)))
+             (cpi-sum (+ (cdr (assq 'cpi-compute r))
+                         (cdr (assq 'cpi-branch-stall r))
+                         (cdr (assq 'cpi-mem-stall r))))
+             (l1h     (cdr (assq 'l1d-hit-rate-pct r)))
+             (bpm     (cdr (assq 'bp-mispred-pct r)))
+             (err-pct (* 100.0 (/ (abs (- ipc g5-ipc)) g5-ipc)))
+             (sout    (cdr (assq 'stdout r)))
+             (txt     (sim:format-report r)))
+        (set! err-sum (+ err-sum err-pct))
+        (set! cnt (+ cnt 1))
+        (check! (string-append elf ": byte-exact stdout/CRC")
+                (str-contains? sout chk)
+                (string-append "expected=" chk))
+        (check! (string-append elf ": CPI breakdown sums to total CPI")
+                (< (abs (- cpi-sum cpi)) 0.001)
+                (string-append "cpi=" (number->string cpi)))
+        (check! (string-append elf ": L1D hit rate & BP mispred rate in [0,100]")
+                (and (>= l1h 0.0) (<= l1h 100.0) (>= bpm 0.0) (<= bpm 100.0))
+                (string-append "l1d=" (number->string l1h) "% bp=" (number->string bpm) "%"))
+        (check! (string-append elf ": architect report includes error bar & single MIPS")
+                (and (str-contains? txt "gem5 O3 Error Bar:") (str-contains? txt "MIPS (default fastest accurate path)"))
+                (string-append "ipc=" (number->string ipc) " err=" (number->string err-pct) "%"))))
+    (list (list "workloads/arm64/coremark_1m.elf"    "CM1M_CRC=0xa5eb"      1.809)
+          (list "workloads/arm64/stencil_heldout.elf" "STENCIL_CHK=0x1d32"  2.356)
+          (list "workloads/arm64/sieve_heldout.elf"   "SIEVE_CHK=0x8c4c"    1.832)
+          (list "workloads/arm64/qsort_heldout.elf"   "QSORT_CHK=0xa7befbd5" 0.876)))
+  (let ((mape (/ err-sum (* 1.0 cnt))))
+    (check! "4-heldout mean MAPE vs gem5 v24.1 O3 <= 3.5%"
+            (<= mape 3.5)
+            (string-append "MAPE=" (number->string mape) "%"))))
+
+(display (string-append "SUMMARY: " (number->string *pass*) " passed, " (number->string *fail*) " failed
+"))
+(if (> *fail* 0) (error "test_single_entry failed") #t)

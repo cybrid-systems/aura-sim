@@ -1,0 +1,8 @@
+;; bin/aura-sim.aura — Single-entry zero-flags CLI runner
+(require "lib/sim/run" all:)
+
+(define *elf*
+  (let ((p (getenv "AURA_SIM_ELF")))
+    (if (and p (> (string-length p) 0)) p "workloads/arm64/coremark_1m.elf")))
+
+(display (sim:format-report (sim:run *elf*)))

@@ -1,0 +1,94 @@
+;; Deterministic CI test for functional-once/timing-many DSE sweep & relative fidelity.
+;; Zero wall-clock assertions: verifies deterministic microarchitecture fidelity only.
+;; Covers 12 configs x 4 held-out ELFs against both Full OOO and same-machine gem5 v24.1 ArmO3CPU.
+
+(require "lib/sim/dse_timing_sweep" all:)
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/learned_timing" all:)
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *eng*      (dse:load-engine! *aura-bin* "/tmp/aura-sim-dse-cache"))
+(define *cfgs*     (dse:default-12-configs))
+(define *names*    (map car *cfgs*))
+(define *g5ref*    (dse:gem5-12cfg-4elf-ref))
+
+(define *pass* 0)
+(define *fail* 0)
+
+(define (check! name ok? detail)
+  (if ok?
+      (begin (set! *pass* (+ *pass* 1))
+             (display (string-append "  [PASS] " name " (" detail ")
+")))
+      (begin (set! *fail* (+ *fail* 1))
+             (display (string-append "  [FAIL] " name " (" detail ")
+")))))
+
+(display "=== DSE Relative Fidelity CI (12 configs x 4 held-out ELFs) ===
+")
+
+(for-each
+  (lambda (item)
+    (let* ((elf     (car item))
+           (long?   (cadr item))
+           (g5      (cdr (assoc elf *g5ref*)))
+           (sw      (dse:sweep-once! *eng* elf *cfgs* 5000000 (if long? 40000 0) 1600 2000))
+           (sw-ipcs (map (lambda (r) (cdr (assq 'ipc r))) (cdr (assq 'configs sw))))
+           (fo-rows (map (lambda (c) (dse:run-full-ooo! *eng* elf c 5000000)) *cfgs*))
+           (fo-ipcs (map (lambda (r) (cdr (assq 'ipc r))) fo-rows))
+           (sp-fo   (dse:spearman sw-ipcs fo-ipcs))
+           (sp-g5   (dse:spearman sw-ipcs g5))
+           (da-fo   (dse:direction-agreement sw-ipcs fo-ipcs 0.01))
+           (da-g5   (dse:direction-agreement sw-ipcs g5 0.01))
+           (dm-fo   (dse:delta-max-err-ok? sw-ipcs fo-ipcs))
+           (top-sw  (dse:top-k-names *names* sw-ipcs 3))
+           (top-fo  (dse:top-k-names *names* fo-ipcs 3)))
+      (display (string-append "-- " elf " --
+"))
+      (check! (string-append elf ": vs Full OOO Spearman >= 0.95")
+              (>= sp-fo 0.95)
+              (string-append "rho=" (number->string sp-fo)))
+      (check! (string-append elf ": vs Full OOO Direction = 100%")
+              (>= (car da-fo) 1.0)
+              (string-append (number->string (cadr da-fo)) "/" (number->string (cddr da-fo))))
+      (check! (string-append elf ": vs Full OOO Delta magnitude <= max(0.5pp, 10%)")
+              (car dm-fo)
+              (string-append "max_excess=" (number->string (cdr dm-fo))))
+      (check! (string-append elf ": vs Full OOO Top-3 set identical")
+              (equal? top-sw top-fo)
+              (string-append "top3=" (json-encode top-sw)))
+      (check! (string-append elf ": vs gem5 v24.1 O3 Spearman >= 0.90")
+              (>= sp-g5 0.90)
+              (string-append "rho=" (number->string sp-g5)))
+      (check! (string-append elf ": vs gem5 v24.1 O3 Direction >= 90%")
+              (>= (car da-g5) 0.90)
+              (string-append (number->string (* 100.0 (car da-g5))) "% ("
+                             (number->string (cadr da-g5)) "/" (number->string (cddr da-g5)) ")"))))
+  (list (list "workloads/arm64/coremark_1m.elf" #t)
+        (list "workloads/arm64/stencil_heldout.elf" #t)
+        (list "workloads/arm64/sieve_heldout.elf" #t)
+        (list "workloads/arm64/qsort_heldout.elf" #f)))
+
+;; Verify reuse-rate auto-gating for learned timing path
+(display "-- Auto-gating learned path by reuse rate --
+")
+(let* ((feng (feat:load-engine! *aura-bin* "/tmp/aura-sim-m10-feat-cache"))
+       (beng (btc:load-engine!  *aura-bin* "/tmp/aura-sim-m10-btc-cache"))
+       (cfg  (list 4 128 3 12 6 60))
+       (c1   (btc:make 1))
+       (r-cm (lt:run-auto! feng beng c1 "workloads/arm64/coremark_1m.elf" 5000000 cfg 0.25))
+       (c2   (btc:make 1))
+       (r-qs (lt:run-auto! feng beng c2 "workloads/arm64/qsort_heldout.elf" 5000000 cfg 0.25)))
+  (check! "coremark_1m high-reuse auto-enables learned path"
+          (cdr (assq 'auto-enabled r-cm))
+          (string-append "probe_reuse=" (number->string (cdr (assq 'probe-reuse r-cm)))))
+  (check! "qsort_heldout low-reuse auto-disables learned overhead"
+          (not (cdr (assq 'auto-enabled r-qs)))
+          (string-append "probe_reuse=" (number->string (cdr (assq 'probe-reuse r-qs)))))
+  (btc:free! c1)
+  (btc:free! c2))
+
+(display (string-append "SUMMARY: " (number->string *pass*) " passed, " (number->string *fail*) " failed
+"))
+(if (> *fail* 0) (error "test_dse_relative_fidelity failed") #t)

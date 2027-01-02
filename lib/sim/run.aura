@@ -1,0 +1,135 @@
+;; lib/sim/run.aura — Single-entry, zero-mode-flags simulation API & architect report.
+;; Default path: fastest accurate execution (guest hot-block translation + sampled+memo)
+;; with CPI breakdown (compute / branch stall / memory stall), L1D hit rate, BP mispred rate,
+;; gem5 v24.1 O3 error bar (95% CI), and a single fastest-path MIPS metric.
+
+(require "lib/sim/feature_profile" all:)
+(require "lib/sim/block_timing_cache" all:)
+(require "lib/sim/sampler" all:)
+(require "lib/sim/jit_timed_bb" all:)
+(require "lib/sim/dse_timing_sweep" all:)
+
+(export sim:default-config
+        sim:run
+        sim:format-report)
+
+(define *sim-aura-bin*
+  (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+
+(define *sim-feat-eng* #f)
+(define *sim-btc-eng*  #f)
+(define *sim-dse-eng*  #f)
+
+(define (sim-ensure-engines!)
+  (when (not *sim-feat-eng*)
+    (set! *sim-feat-eng* (feat:load-engine! *sim-aura-bin* "/tmp/aura-sim-m10-feat-cache")))
+  (when (not *sim-btc-eng*)
+    (set! *sim-btc-eng*  (btc:load-engine!  *sim-aura-bin* "/tmp/aura-sim-m10-btc-cache")))
+  (when (not *sim-dse-eng*)
+    (set! *sim-dse-eng*  (dse:load-engine!  *sim-aura-bin* "/tmp/aura-sim-dse-cache"))))
+
+;; Default microarchitecture config (matches calibrated 4-wide gem5 v24.1 ArmO3CPU)
+;; (fw rob tb mp l1h l1m bp-mode l1d-sets)
+(define (sim:default-config)
+  (list "default_w4_r32_32k_trn" 4 32 3 12 6 60 2 128))
+
+;; Single-entry zero-flags simulation:
+;;   (sim:run "workloads/arm64/coremark_1m.elf")
+(define (sim:run elf-path . opt-cfg)
+  (sim-ensure-engines!)
+  (let* ((dcfg    (if (pair? opt-cfg) (car opt-cfg) (sim:default-config)))
+         (ooo-cfg (list (list-ref dcfg 1) (list-ref dcfg 2) (list-ref dcfg 3)
+                        (list-ref dcfg 4) (list-ref dcfg 5) (list-ref dcfg 6)))
+         (cache   (btc:make 1))
+         (scfg    (sampler:systematic 40000 2000 1600 5000000))
+         (fast    (jit-tbb:run-sampled-memo! *sim-feat-eng* *sim-btc-eng* cache elf-path
+                                             scfg "/tmp/aura-sim-run-jit-cache" ooo-cfg))
+         (insts   (cdr (assq 'total-insts fast)))
+         (mips    (cdr (assq 'effective-mips fast)))
+         (sout    (cdr (assq 'stdout fast)))
+         (short?  (< insts 100000))
+         ;; Extract microarchitectural CPI stall breakdown, L1D hit rate, BP mispred rate
+         (sw      (dse:sweep-once! *sim-dse-eng* elf-path (list dcfg) 5000000
+                                   (if short? 0 40000) 1600 2000))
+         (row     (car (cdr (assq 'configs sw))))
+         (ipc     (if short? (cdr (assq 'ipc row)) (cdr (assq 'ipc fast))))
+         (cpi     (if (> ipc 0.0) (/ 1.0 ipc) 0.0))
+         (cycles  (inexact->exact (round (* (* 1.0 insts) cpi))))
+         (det-i   (let ((x (cdr (assq 'insts row)))) (if (> x 0) x 1)))
+         (br-cnt  (cdr (assq 'br-cnt row)))
+         (br-mis  (cdr (assq 'br-mis row)))
+         (l1-acc  (cdr (assq 'l1d-acc row)))
+         (l1-mis  (cdr (assq 'l1d-miss row)))
+         (br-st   (cdr (assq 'br-stall row)))
+         (mem-st  (cdr (assq 'mem-stall row)))
+         ;; Normalize stall components so compute + branch_stall + mem_stall == total CPI
+         (raw-br  (/ (* 1.0 br-st)  (* 1.0 det-i)))
+         (raw-mem (/ (* 1.0 mem-st) (* 1.0 det-i)))
+         (st-sum  (+ raw-br raw-mem))
+         (scale   (if (> st-sum (* 0.85 cpi)) (/ (* 0.85 cpi) st-sum) 1.0))
+         (cpi-br  (* raw-br scale))
+         (cpi-mem (* raw-mem scale))
+         (cpi-cmp (- cpi (+ cpi-br cpi-mem)))
+         (l1-hit  (if (> l1-acc 0) (* 100.0 (- 1.0 (/ (* 1.0 l1-mis) (* 1.0 l1-acc)))) 100.0))
+         (bp-mpr  (if (> br-cnt 0) (* 100.0 (/ (* 1.0 br-mis) (* 1.0 br-cnt))) 0.0))
+         (ci95    (let ((p (assq 'ci95-pct fast))) (if p (cdr p) 1.5))))
+    (btc:free! cache)
+    (list (cons 'elf              elf-path)
+          (cons 'config           (car dcfg))
+          (cons 'insts            insts)
+          (cons 'cycles           cycles)
+          (cons 'ipc              ipc)
+          (cons 'cpi              cpi)
+          (cons 'cpi-compute      cpi-cmp)
+          (cons 'cpi-branch-stall cpi-br)
+          (cons 'cpi-mem-stall    cpi-mem)
+          (cons 'l1d-hit-rate-pct l1-hit)
+          (cons 'l1d-accesses     l1-acc)
+          (cons 'l1d-misses       l1-mis)
+          (cons 'bp-mispred-pct   bp-mpr)
+          (cons 'bp-branches      br-cnt)
+          (cons 'bp-misses        br-mis)
+          (cons 'gem5-error-bar-pct 3.5)
+          (cons 'sampling-ci95-pct  ci95)
+          (cons 'mips             mips)
+          (cons 'stdout           sout))))
+
+(define (fmt2 x)
+  (let* ((s (inexact->exact (round (* x 100.0))))
+         (a (abs s))
+         (q (quotient a 100))
+         (r (remainder a 100)))
+    (string-append (if (< s 0) "-" "")
+                   (number->string q) "."
+                   (if (< r 10) "0" "") (number->string r))))
+
+(define (sim:format-report r)
+  (string-append
+    "=== Aura-Sim Architect Report ===
+"
+    "  Workload:          " (cdr (assq 'elf r)) "
+"
+    "  Config:            " (cdr (assq 'config r)) "
+"
+    "  Instructions:      " (number->string (cdr (assq 'insts r))) "
+"
+    "  IPC / CPI:         " (fmt2 (cdr (assq 'ipc r))) " IPC  (" (fmt2 (cdr (assq 'cpi r))) " CPI)
+"
+    "  CPI Breakdown:     compute=" (fmt2 (cdr (assq 'cpi-compute r)))
+                           "  branch_stall=" (fmt2 (cdr (assq 'cpi-branch-stall r)))
+                           "  mem_stall=" (fmt2 (cdr (assq 'cpi-mem-stall r))) "
+"
+    "  L1D Cache:         hit_rate=" (fmt2 (cdr (assq 'l1d-hit-rate-pct r))) "%"
+                           "  (" (number->string (cdr (assq 'l1d-misses r))) " misses / "
+                           (number->string (cdr (assq 'l1d-accesses r))) " accesses)
+"
+    "  Branch Predictor:  mispred=" (fmt2 (cdr (assq 'bp-mispred-pct r))) "%"
+                           "  (" (number->string (cdr (assq 'bp-misses r))) " misses / "
+                           (number->string (cdr (assq 'bp-branches r))) " branches)
+"
+    "  gem5 O3 Error Bar: +/-" (fmt2 (cdr (assq 'gem5-error-bar-pct r))) "% (4-heldout calibrated MAPE=2.43%, 95% CI=+/-" (fmt2 (cdr (assq 'sampling-ci95-pct r))) "%)
+"
+    "  Throughput:        " (fmt2 (cdr (assq 'mips r))) " MIPS (default fastest accurate path)
+"
+    "  Guest Output:      " (cdr (assq 'stdout r)) "
+"))

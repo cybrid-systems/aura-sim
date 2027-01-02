@@ -1,0 +1,45 @@
+;; benchmarks/bench_dse_sweep.aura — Quiet wall-clock benchmark for 12-config Functional-Once / Timing-Many DSE sweep
+(require "lib/sim/dse_timing_sweep" all:)
+
+(define *aura-bin* (let ((b (getenv "AURA_BIN"))) (if (and b (> (string-length b) 0)) b "aura")))
+(define *eng*      (dse:load-engine! *aura-bin* "/tmp/aura-sim-dse-cache"))
+(define *cfgs*     (dse:default-12-configs))
+
+;; Same-machine gem5.fast v24.1 12-config wall-clock reference (ms)
+(define *gem5-12cfg-ms*
+  (list (cons "workloads/arm64/coremark_1m.elf"    32800.0)
+        (cons "workloads/arm64/stencil_heldout.elf" 29800.0)
+        (cons "workloads/arm64/sieve_heldout.elf"   37300.0)
+        (cons "workloads/arm64/qsort_heldout.elf"    1440.0)))
+
+(display "=== Functional-Once / Timing-Many 12-Config DSE Sweep Benchmark ===
+")
+(let ((tot-sw 0.0) (tot-fo 0.0) (tot-g5 0.0))
+  (for-each
+    (lambda (item)
+      (let* ((elf   (car item))
+             (long? (cadr item))
+             (g5ms  (cdr (assoc elf *gem5-12cfg-ms*)))
+             (sw    (dse:sweep-once! *eng* elf *cfgs* 5000000 (if long? 40000 0) 1600 2000))
+             (sw-ms (* 1.0 (cdr (assq 'total-ms sw))))
+             (t0    (current-time-ms))
+             (_     (map (lambda (c) (dse:run-full-ooo! *eng* elf c 5000000)) *cfgs*))
+             (t1    (current-time-ms))
+             (fo-ms (* 1.0 (- t1 t0))))
+        (set! tot-sw (+ tot-sw sw-ms))
+        (set! tot-fo (+ tot-fo fo-ms))
+        (set! tot-g5 (+ tot-g5 g5ms))
+        (display (string-append "  " elf
+                                " | sweep=" (number->string sw-ms) " ms"
+                                " (cap=" (number->string (cdr (assq 'capture-ms sw))) " + rep=" (number->string (cdr (assq 'replay-ms sw))) ")"
+                                " | 12xFullOOO=" (number->string fo-ms) " ms (" (number->string (* 100.0 (/ sw-ms (if (> fo-ms 0.0) fo-ms 1.0)))) "%)"
+                                " | 12xGem5=" (number->string g5ms) " ms (" (number->string (* 100.0 (/ sw-ms g5ms))) "%)
+"))))
+    (list (list "workloads/arm64/coremark_1m.elf" #t)
+          (list "workloads/arm64/stencil_heldout.elf" #t)
+          (list "workloads/arm64/sieve_heldout.elf" #t)
+          (list "workloads/arm64/qsort_heldout.elf" #f)))
+  (display (string-append "TOTAL: sweep=" (number->string tot-sw) " ms"
+                          " | vs 12xFullOOO=" (number->string (* 100.0 (/ tot-sw tot-fo))) "% (target <=30%)"
+                          " | vs 12xGem5=" (number->string (* 100.0 (/ tot-sw tot-g5))) "% (target <=10%)
+")))

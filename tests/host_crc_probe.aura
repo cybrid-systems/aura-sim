@@ -1,0 +1,15 @@
+;; Deterministic probe executed under host interp / --jit / aot for CRC consistency matrix.
+(require "lib/sim/dse_timing_sweep" all:)
+(define *ab* (let ((b (getenv "AURA_BIN"))) (if (and (string? b) (> (string-length b) 0)) b "aura")))
+(define *e*  (dse:load-engine! *ab* "/tmp/aura-sim-dse-cache"))
+(define *c*  (car (dse:default-12-configs)))
+(for-each
+  (lambda (elf)
+    (let ((r (dse:run-full-ooo! *e* elf *c* 5000000)))
+      (display elf)
+      (display ":insts=") (display (cdr (assq 'insts r)))
+      (display ":cyc=")   (display (cdr (assq 'cycles r)))
+      (display ":brmis=") (display (cdr (assq 'br-mis r)))
+      (newline)))
+  (list "workloads/arm64/coremark_1m.elf"
+        "workloads/arm64/qsort_heldout.elf"))

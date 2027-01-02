@@ -17,6 +17,7 @@
         lt:model-weights
         lt:collect-samples!
         lt:run-learned!
+        lt:run-auto!
         lt:set-weights!
         lt:eval-block-wape)
 
@@ -254,3 +255,21 @@
                        (cons 'stdout (feat:session-stdout sess)))))
         (feat:free-session! sess)
         res))))
+
+
+;; Auto-gate learned path by block reuse rate (hits / (hits + misses)) and workload size:
+;; Low-reuse or short workloads (e.g., qsort_heldout) automatically bypass learned overhead.
+(define (lt:run-auto! feat-eng btc-eng cache elf-path max-insts ooo-cfg min-reuse)
+  (let* ((probe-n (if (< max-insts 120000) max-insts 120000))
+         (probe   (btc:run-memoized! feat-eng btc-eng cache elf-path probe-n ooo-cfg))
+         (st      (btc:stats cache))
+         (hits    (cdr (assq 'hits st)))
+         (misses  (cdr (assq 'misses st)))
+         (tot     (+ hits misses))
+         (reuse   (if (> tot 0) (/ (* 1.0 hits) (* 1.0 tot)) 0.0))
+         (pi      (cdr (assq 'insts probe)))
+         ;; Enable learned/memo path only when workload exceeds probe window (>=60k insts) AND has >= min-reuse
+         (enable? (and (>= pi 120000) (>= reuse min-reuse)))
+         (res     (lt:run-learned! feat-eng btc-eng cache elf-path max-insts ooo-cfg enable?)))
+    (append res (list (cons 'auto-enabled enable?)
+                      (cons 'probe-reuse reuse)))))
