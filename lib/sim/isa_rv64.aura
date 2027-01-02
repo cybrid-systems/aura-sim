@@ -23,7 +23,15 @@
         (- val (shift-left 1 bits))
         val)))
 
+;; Logical right shift of a 64-bit register held as a signed integer.
+;; For negative a, SRL = SRA + 2^(64-sh); exact whenever the result is representable.
+(define (rv64-srl a sh)
+  (if (= sh 0) a
+      (let ((r (shift-right a sh)))
+        (if (< a 0) (+ r (shift-left 1 (- 64 sh))) r))))
+
 ;; RV64 CPU layout:
+
 ;;   0: 'rv64-cpu
 ;;   1: mem
 ;;   2: xregs (vector 32 int, x0 hardwired 0)
@@ -268,7 +276,7 @@
                        ((= f3 6) (bitwise-ior a imm-i))
                        ((= f3 7) (bitwise-and a imm-i))
                        ((= f3 1) (shift-left a sh))
-                       ((= f3 5) (shift-right a sh))
+                       ((= f3 5) (if (= (bitwise-and (shift-right w 30) 1) 1) (shift-right a sh) (rv64-srl a sh)))
                        (else 0)))
                    (rv64:set-pc! cpu next-pc)))
                 ((= opcode 51) ;; OP (RV64I + RV64M)
@@ -288,7 +296,7 @@
                            ((= f3 1) (shift-left a (bitwise-and b 63)))
                            ((= f3 2) (if (< a b) 1 0))
                            ((= f3 4) (bitwise-xor a b))
-                           ((= f3 5) (shift-right a (bitwise-and b 63)))
+                           ((= f3 5) (if (= f7 32) (shift-right a (bitwise-and b 63)) (rv64-srl a (bitwise-and b 63))))
                            ((= f3 6) (bitwise-ior a b))
                            ((= f3 7) (bitwise-and a b))
                            (else 0))))
